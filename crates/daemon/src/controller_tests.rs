@@ -866,6 +866,21 @@ fn a_server_cannot_extend_a_sign_in_for_ever() {
 }
 
 #[test]
+fn asking_again_does_not_extend_a_sign_in() {
+    let mut lab = Lab::new();
+    lab.connect().unwrap();
+    let begun = Instant::now().checked_sub(Duration::from_secs(8 * 60)).unwrap();
+    let session = lab.c.session.as_mut().unwrap();
+    (session.begun, session.started) = (begun, begun);
+    for _ in 0..3 {
+        lab.event(BackendEvent::AuthPending { timeout_secs: Some(600) });
+        sign_in_page(&mut lab, "https://sso.example/");
+    }
+    let started = lab.c.session.as_ref().unwrap().started;
+    assert_eq!(started + CONNECT_TIMEOUT, begun + MAX_PENDING_TIME);
+}
+
+#[test]
 fn a_sign_in_page_that_is_not_a_web_address_ends_the_attempt() {
     let mut lab = Lab::new();
     lab.connect().unwrap();
@@ -901,7 +916,12 @@ fn the_users_name_servers_and_mtu_reach_a_split_tunnel_through_it() {
     assert_eq!((config.dns.servers.as_slice(), config.mtu), ([chosen].as_slice(), Some(1350)));
     assert!(config.routes.contains(&IpNet::from(chosen)));
     assert_eq!(config.excluded, ["10.0.0.0/8".parse().unwrap()]);
-    // Nothing is added to a full tunnel, and nothing changes without settings.
+    // Also through a full tunnel: the address may be on the local network.
+    let mut config = full();
+    let local = ProfileOptions { dns: vec!["192.168.1.2".parse().unwrap()], ..Default::default() };
+    adjust(&mut config, &local).unwrap();
+    assert!(config.routes.contains(&"192.168.1.2/32".parse().unwrap()));
+    // Nothing changes without settings.
     let mut config = full();
     adjust(&mut config, &ProfileOptions::default()).unwrap();
     assert_eq!(config, full());
@@ -965,4 +985,14 @@ fn a_split_tunnel_that_takes_over_all_lookups_warns() {
     };
     assert!(warned(false));
     assert!(!warned(true));
+}
+
+#[test]
+fn the_warning_about_all_lookups_also_follows_a_pause() {
+    let mut lab = Lab::new();
+    lab.connected();
+    lab.command(Command::Pause { duration_secs: None, dormant: false }).unwrap();
+    lab.event(BackendEvent::Tunnel { id: 3, config: Box::new(TunnelConfig { full_ipv4: false, ..full() }) });
+    lab.command(Command::Resume).unwrap();
+    assert!(lab.c.status().session.unwrap().warnings.iter().any(|w| w == ALL_LOOKUPS));
 }

@@ -56,7 +56,10 @@ struct Session {
     id: u64,
     profile: ProfileInfo,
     backend: Box<dyn TunnelSession>,
+    /// When the connect timeout counts from; a sign-in moves it.
     started: Instant,
+    /// When the attempt really began.
+    begun: Instant,
     /// When the session first came up.
     connected: Option<Instant>,
     /// Whether the server connection is up right now.
@@ -462,6 +465,7 @@ impl<B: Backend> Controller<B> {
             profile: info,
             backend,
             started: now,
+            begun: now,
             connected: None,
             up: false,
             detail: "Starting".into(),
@@ -597,6 +601,12 @@ impl<B: Backend> Controller<B> {
         if pause.dormant {
             s.backend.set_dormant(false);
         }
+        // A tunnel that came up during the pause has set no name servers yet.
+        let warn = takes_all_lookups(&self.net, s.tunnel.as_ref()) && !s.details.warnings.iter().any(|w| w == ALL_LOOKUPS);
+        if warn {
+            s.details.warnings.push(ALL_LOOKUPS.into());
+            self.log(Severity::Warning, ALL_LOOKUPS);
+        }
         self.log(Severity::Info, "Resumed: traffic uses the VPN");
         Ok(())
     }
@@ -666,8 +676,7 @@ impl<B: Backend> Controller<B> {
                 describe(&mut s.details, &config);
                 s.intrusions.clear(); // to be reported for the new configuration
                 s.tunnel = Some(*config);
-                let split = s.tunnel.as_ref().is_some_and(|t| !t.full_ipv4 && !t.dns.servers.is_empty());
-                if split && result.is_ok() && self.net.dns_cannot_split() {
+                if result.is_ok() && takes_all_lookups(&self.net, s.tunnel.as_ref()) {
                     s.details.warnings.push(ALL_LOOKUPS.into());
                 }
                 let warnings = if warned { Vec::new() } else { s.details.warnings.clone() };
@@ -725,7 +734,7 @@ impl<B: Backend> Controller<B> {
             BackendEvent::AuthPending { timeout_secs } => {
                 let wait = timeout_secs.map_or(PENDING_TIME, Duration::from_secs).min(MAX_PENDING_TIME);
                 if s.connected.is_none() {
-                    s.started = Instant::now() + wait.saturating_sub(CONNECT_TIMEOUT);
+                    s.allow_sign_in(wait);
                     s.detail = "Waiting for the sign-in to be approved".into();
                 }
             }
@@ -753,7 +762,7 @@ impl<B: Backend> Controller<B> {
         let message = format!("The server asks you to sign in with your browser at {host}");
         let now = Instant::now();
         if s.connected.is_none() {
-            s.started = s.started.max(now + PENDING_TIME.saturating_sub(CONNECT_TIMEOUT));
+            s.allow_sign_in(PENDING_TIME);
         }
         s.sign_in = Some((url, now + PENDING_TIME.max(s.started.saturating_duration_since(now) + CONNECT_TIMEOUT)));
         self.log(Severity::Info, &message);
@@ -947,6 +956,15 @@ impl<B: Backend> Controller<B> {
     }
 }
 
+impl Session {
+    /// Give the attempt `wait` from now for a sign-in. The server asks for this
+    /// as often as it likes, so it is counted from when the attempt began.
+    fn allow_sign_in(&mut self, wait: Duration) {
+        let asked = Instant::now() + wait.saturating_sub(CONNECT_TIMEOUT);
+        self.started = self.started.max(asked.min(self.begun + (MAX_PENDING_TIME - CONNECT_TIMEOUT)));
+    }
+}
+
 /// Give the tunnel the name servers and MTU that the user chose for it.
 fn adjust(config: &mut TunnelConfig, options: &ProfileOptions) -> Result<()> {
     if let Some(mtu) = options.mtu {
@@ -960,15 +978,20 @@ fn adjust(config: &mut TunnelConfig, options: &ProfileOptions) -> Result<()> {
         if !carried(server.is_ipv6()) {
             bail!("the chosen name server {server} cannot be reached: this VPN carries no such addresses");
         }
-        // Into the tunnel, also in a split one.
-        let full = if server.is_ipv6() { config.full_ipv6 } else { config.full_ipv4 };
-        if !full && !config.routes.iter().any(|r| r.contains(&server)) {
+        // Into the tunnel. Also in a full one, where a local or excluded
+        // network with this address would otherwise be more specific.
+        if !config.routes.contains(&IpNet::from(server)) {
             config.routes.push(IpNet::from(server));
         }
         config.excluded.retain(|net| net.prefix_len() < IpNet::from(server).prefix_len() || !net.contains(&server));
     }
     config.dns.servers.clone_from(&options.dns);
     Ok(())
+}
+
+/// Whether a split tunnel's name servers answer for the whole system.
+fn takes_all_lookups<B: Backend>(net: &NetManager<B>, tunnel: Option<&TunnelConfig>) -> bool {
+    tunnel.is_some_and(|t| !t.full_ipv4 && !t.dns.servers.is_empty()) && net.dns_cannot_split()
 }
 
 /// Enough to read, and small enough to send with every status.
