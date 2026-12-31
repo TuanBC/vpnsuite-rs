@@ -729,11 +729,19 @@ fn combine(errors: Vec<anyhow::Error>) -> Result<()> {
     bail!(errors.iter().map(|e| format!("{e:#}")).collect::<Vec<_>>().join("; "))
 }
 
+/// The program that filters name for its own lookups of a server's address. The
+/// name lets it send to port 53 of those name servers and nothing else, and the
+/// installed service runs only from Program Files.
+fn this_program() -> std::io::Result<PathBuf> {
+    // nosemgrep: rust.lang.security.current-exe.current-exe
+    std::env::current_exe()
+}
+
 impl WindowsBackend {
     fn fence(&self, rows: &[Row], interfaces: &[Interface]) -> Vec<Filter> {
         let firewall = self.firewall.as_ref();
         let tunnel = firewall.and_then(|f| find_interface(&f.tunnel));
-        let this = std::env::current_exe().map_or(0, |path| fingerprint(&path));
+        let this = this_program().map_or(0, |path| fingerprint(&path));
         fence(&with_borrowed(rows, &self.borrowed), interfaces, firewall, tunnel, this)
     }
 
@@ -741,7 +749,7 @@ impl WindowsBackend {
         let mut programs: Vec<PathBuf> = self.firewall.iter().filter_map(|f| f.helper.program.clone()).collect();
         // Filters that name this program ask for it only during a lookup.
         if self.firewall.as_ref().is_some_and(|f| !f.lookups.is_empty()) {
-            programs.push(std::env::current_exe().context("cannot find this program")?);
+            programs.push(this_program().context("cannot find this program")?);
         }
         windows_filter::set(&self.fence(rows, interfaces), &programs)
     }
