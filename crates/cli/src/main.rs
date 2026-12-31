@@ -44,8 +44,8 @@ enum Action {
         profile: String,
         #[arg(long, short)]
         username: Option<String>,
-        /// Read the password from the first line of standard input, and each
-        /// one-time code that is asked for from the next one
+        /// Read from standard input, one per line and as needed: the password,
+        /// the one-time code, the key passphrase, and codes the server asks for
         #[arg(long)]
         password_stdin: bool,
         /// Return immediately
@@ -386,7 +386,8 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             if profile.needs_key_passphrase {
-                credentials.key_passphrase = prompt_secret("Private key passphrase")?;
+                let ask = || prompt_secret("Private key passphrase");
+                credentials.key_passphrase = if password_stdin { read_secret()? } else { ask()? };
             }
             if no_wait {
                 call(&mut client, Command::Connect { profile_id: profile.id.clone(), credentials }).await?
