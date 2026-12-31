@@ -35,7 +35,15 @@
         "do_not_enforce_on_create": false,
         "required_status_checks": [
           {
+            "context": "Build and test / Linux code",
+            "integration_id": 15368
+          },
+          {
             "context": "Build and test / Linux",
+            "integration_id": 15368
+          },
+          {
+            "context": "Build and test / Windows code",
             "integration_id": 15368
           },
           {

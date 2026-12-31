@@ -17,3 +17,5 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/package.yml
+    with:
+      cache: true
