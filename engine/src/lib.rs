@@ -211,7 +211,8 @@ struct Helper {
 /// Longest line accepted from the engine. A tunnel configuration with thousands
 /// of routes stays well below it.
 const MAX_LINE: usize = 1024 * 1024;
-/// Longest text passed on from a log line or an event.
+/// Longest text of an event. Log lines may be as long as a line, because the core
+/// lists everything a server sends in one of them.
 const MAX_TEXT: usize = 16 * 1024;
 
 /// The next line of `reader`, without holding more than `max` bytes of it. What
@@ -547,7 +548,7 @@ pub fn fuzz_line(line: &str) {
 
 fn parse(line: &str) -> Vec<Event> {
     match serde_json::from_str(line) {
-        Ok(Wire::Log { text }) => log(shorten(text, MAX_TEXT)),
+        Ok(Wire::Log { text }) => log(text), // as long as a line may be
         Ok(Wire::Event { name, info, fatal }) => progress(&shorten(name, 100), &shorten(info, MAX_TEXT), fatal),
         Ok(Wire::Protect { id, ip }) => vec![Event::Protect { id, ip }],
         Ok(Wire::Tun { id, dev, config }) => {
@@ -562,7 +563,7 @@ fn parse(line: &str) -> Vec<Event> {
         }
         Ok(Wire::Exit { error, message }) => vec![Event::Exit(error.then_some(message))],
         Err(_) if line.trim().is_empty() => vec![],
-        Err(_) => vec![Event::Log(shorten(line.to_owned(), MAX_TEXT))],
+        Err(_) => vec![Event::Log(line.to_owned())],
     }
 }
 
@@ -775,8 +776,7 @@ mod tests {
         assert_eq!(lines, ["one", dropped, "two", "", "bad \u{fffd}", dropped, "\u{fffd}", "last"]);
 
         let huge = "é".repeat(MAX_TEXT);
-        let [Event::Log(text)] = &parse(&huge)[..] else { panic!() };
-        assert!(text.len() < MAX_TEXT + 20 && text.ends_with("[shortened]"));
+        assert!(shorten(huge.clone(), MAX_TEXT).ends_with("é [shortened]"));
         let line = serde_json::json!({"t": "event", "name": "INFO", "info": huge, "fatal": true}).to_string();
         let texts = parse(&line).into_iter().map(|e| match e {
             Event::Log(t) => t.len(),
