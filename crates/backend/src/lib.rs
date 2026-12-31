@@ -7,6 +7,7 @@
 
 use std::net::IpAddr;
 use vpnsuite_core_net::{ProcessRef, TunnelConfig};
+use vpnsuite_protocol::{Challenge, Secret};
 
 /// Reported by a running session, in order.
 #[derive(Debug)]
@@ -15,6 +16,13 @@ pub enum BackendEvent {
     Progress(Progress),
     /// The session ends by itself soon, for this reason.
     Fatal(Failure),
+    /// The server wants an answer from the user. Without a `cookie` it goes to
+    /// [`TunnelSession::respond`]. With one, this session is over and the next
+    /// one needs the answer and the cookie.
+    Challenge {
+        question: Challenge,
+        cookie: Option<Secret>,
+    },
     /// About to contact this server. Waits for [`TunnelSession::ack`].
     Protect {
         id: u64,
@@ -98,6 +106,8 @@ pub trait TunnelSession: Send {
     fn stop(&mut self);
     /// End it by force, after `stop` had no effect.
     fn kill(&mut self);
+    /// The user's answer to a [`BackendEvent::Challenge`] without a cookie.
+    fn respond(&mut self, _answer: &Secret) {}
     /// Whether [`Self::set_dormant`] works.
     fn supports_dormant(&self) -> bool {
         false

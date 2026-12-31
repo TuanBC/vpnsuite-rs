@@ -55,8 +55,12 @@ restores the network.
 | Windows: service, named pipe, OpenVPN 3 engine, WireGuardNT | **built**, never run on Windows. Under Wine the pipe works, and the engine runs a complete session with a real server through a stand-in for `wintun.dll` (`tests/windows-engine/run.sh`) |
 | Windows: installer, CI job | written, never built or run. `tests/windows-package.ps1` checks an installation |
 
-Known gaps: the UI uses about 30 MB of memory, above the 9–17 MB goal. One-time codes, browser sign-in, proxies, tap and
-PKCS#12 are not supported.
+Known gaps: the UI uses about 30 MB of memory, above the 9–17 MB goal. Browser sign-in, proxies, tap and PKCS#12 are not
+supported.
+
+One-time codes (`static-challenge`, the dynamic challenge `CRV1`, and `CR_TEXT` questions during sign-in) are **built**. On
+2026-12-31 the daemon, `vpnctl` and the engine passed a session of each kind with an OpenVPN 2.6 server, run by hand on
+Linux, and the app's dialogs were checked against a stand-in for the daemon. **Open:** a group in `tests/integration.sh`.
 
 ### Old OpenVPN profiles
 

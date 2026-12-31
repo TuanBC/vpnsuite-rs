@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use vpnsuite_protocol::profile::inline_external_files;
 use vpnsuite_protocol::transport::{self, Client};
 use vpnsuite_protocol::{
-    Command, Credentials, Egress, Event, LogLine, ProfileInfo, ProfileKind, Reply, Secret, ServerMsg, State, Status,
+    Challenge, Command, Credentials, Egress, Event, LogLine, ProfileInfo, ProfileKind, Reply, Secret, ServerMsg, State,
+    Status, printable,
 };
 
 #[derive(Parser)]
@@ -43,7 +44,8 @@ enum Action {
         profile: String,
         #[arg(long, short)]
         username: Option<String>,
-        /// Read the password from the first line of standard input
+        /// Read the password from the first line of standard input, and each
+        /// one-time code that is asked for from the next one
         #[arg(long)]
         password_stdin: bool,
         /// Return immediately
@@ -51,6 +53,9 @@ enum Action {
         no_wait: bool,
     },
     Disconnect,
+    /// Answer the server's question, such as for a one-time code, while it
+    /// waits
+    Respond,
     /// Bypass the VPN but keep the session, e.g. `pause 15m`
     Pause {
         /// Resume automatically after this long: 30s, 15m, 2h
@@ -107,19 +112,36 @@ async fn profiles(client: &mut Client) -> Result<Vec<ProfileInfo>> {
     }
 }
 
-/// Read a line from the terminal without showing it.
-fn prompt_secret(label: &str) -> Result<Secret> {
+fn read_secret() -> Result<Secret> {
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(Secret(line.trim_end_matches(['\r', '\n']).to_owned()))
+}
+
+/// Ask on the terminal. Without `echo`, what is typed is not shown.
+fn prompt(label: &str, echo: bool) -> Result<Secret> {
     if !std::io::stdin().is_terminal() {
         bail!("{label} needed; use --password-stdin when not running in a terminal");
     }
     eprint!("{label}: ");
     std::io::stderr().flush()?;
-    let hidden = echo::Hidden::new();
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
-    drop(hidden);
-    eprintln!();
-    Ok(Secret(line.trim_end_matches(['\r', '\n']).to_owned()))
+    let hidden = (!echo).then(echo::Hidden::new);
+    let line = read_secret()?;
+    if hidden.is_some() {
+        drop(hidden);
+        eprintln!();
+    }
+    Ok(line)
+}
+
+fn prompt_secret(label: &str) -> Result<Secret> {
+    prompt(label, false)
+}
+
+fn answer(challenge: &Challenge, from_stdin: bool) -> Result<Secret> {
+    // The words of the server or profile, in quotes so they do not pass as ours.
+    let label = format!("The VPN asks \"{}\"", printable(&challenge.text));
+    if from_stdin { read_secret() } else { prompt(&label, challenge.echo) }
 }
 
 #[cfg(unix)]
@@ -198,6 +220,13 @@ fn print_status(s: &Status) {
             Some(s.pause_remaining_secs.map_or("when you run `vpnctl resume`".into(), |t| format!("in {t} s"))),
         );
     }
+    if let Some(c) = &s.challenge {
+        let how = match s.state {
+            State::Disconnected | State::Blocked => "connect again to answer",
+            _ => "answer with `vpnctl respond`",
+        };
+        show("Asked", Some(format!("\"{}\" ({how})", printable(&c.text))));
+    }
     if s.state == State::Blocked {
         show("Traffic", Some("blocked; `vpnctl disconnect` allows normal traffic".into()));
     }
@@ -257,13 +286,58 @@ async fn all_logs(client: &mut Client) -> Result<Vec<LogLine>> {
     }
 }
 
-async fn wait_connected(client: &mut Client) -> Result<Status> {
+/// What `connect` waits for.
+enum Progress {
+    Up(Box<Status>),
+    /// The server's question, and whether the session still waits for it.
+    Asked(Challenge, bool),
+}
+
+/// `answered` is the question that was just answered; older news may still show it.
+fn progress(status: &Status, answered: &mut Option<Challenge>) -> Result<Option<Progress>> {
+    let over = matches!(status.state, State::Disconnected | State::Blocked);
+    match &status.challenge {
+        Some(c) if answered.as_ref() != Some(c) => {
+            *answered = Some(c.clone());
+            return Ok(Some(Progress::Asked(c.clone(), !over)));
+        }
+        Some(_) => return Ok(None),
+        None => *answered = None,
+    }
+    match status.state {
+        State::Connected | State::Paused => Ok(Some(Progress::Up(Box::new(status.clone())))),
+        _ if over => bail!(status.last_error.clone().unwrap_or_else(|| "disconnected".into())),
+        _ => Ok(None),
+    }
+}
+
+/// Send `Connect` and follow the session, answering what it asks.
+async fn connect_and_wait(
+    client: &mut Client,
+    profile_id: &str,
+    mut credentials: Credentials,
+    from_stdin: bool,
+) -> Result<Status> {
+    let connect = |credentials: &Credentials| Command::Connect {
+        profile_id: profile_id.to_owned(),
+        credentials: credentials.clone(),
+    };
+    call(client, connect(&credentials)).await?;
     let Reply::Status(mut status) = call(client, Command::Subscribe).await? else { bail!("unexpected reply") };
+    let mut answered = None;
     loop {
-        match status.state {
-            State::Connected | State::Paused => return Ok(*status),
-            State::Disconnected | State::Blocked => bail!(status.last_error.unwrap_or_else(|| "disconnected".into())),
-            _ => {}
+        match progress(&status, &mut answered)? {
+            Some(Progress::Up(status)) => return Ok(*status),
+            Some(Progress::Asked(challenge, live)) => {
+                let response = answer(&challenge, from_stdin)?;
+                if live {
+                    call(client, Command::Respond { response }).await?;
+                } else {
+                    credentials.response = Some(response);
+                    call(client, connect(&credentials)).await?;
+                }
+            }
+            None => {}
         }
         loop {
             if let ServerMsg::Event { event: Event::Status(s) } = client.recv().await? {
@@ -306,19 +380,29 @@ async fn run(cli: Cli) -> Result<()> {
             let mut credentials = Credentials::default();
             if profile.needs_credentials {
                 credentials.username = username.context("this profile needs --username")?;
-                credentials.password = if password_stdin {
-                    let mut line = String::new();
-                    std::io::stdin().lock().read_line(&mut line)?;
-                    Secret(line.trim_end_matches(['\r', '\n']).to_owned())
-                } else {
-                    prompt_secret("Password")?
-                };
+                credentials.password = if password_stdin { read_secret()? } else { prompt_secret("Password")? };
+                if let Some(challenge) = &profile.static_challenge {
+                    credentials.response = Some(answer(challenge, password_stdin)?);
+                }
             }
             if profile.needs_key_passphrase {
                 credentials.key_passphrase = prompt_secret("Private key passphrase")?;
             }
-            let reply = call(&mut client, Command::Connect { profile_id: profile.id.clone(), credentials }).await?;
-            if no_wait { reply } else { Reply::Status(Box::new(wait_connected(&mut client).await?)) }
+            if no_wait {
+                call(&mut client, Command::Connect { profile_id: profile.id.clone(), credentials }).await?
+            } else {
+                let status = connect_and_wait(&mut client, &profile.id, credentials, password_stdin).await?;
+                Reply::Status(Box::new(status))
+            }
+        }
+        Action::Respond => {
+            let Reply::Status(status) = call(&mut client, Command::Status).await? else { bail!("unexpected reply") };
+            let over = matches!(status.state, State::Disconnected | State::Blocked);
+            let Some(challenge) = status.challenge.as_ref().filter(|_| !over) else {
+                bail!("the VPN is not waiting for an answer");
+            };
+            let response = answer(challenge, false)?;
+            call(&mut client, Command::Respond { response }).await?
         }
         Action::Disconnect => {
             call(&mut client, Command::Subscribe).await?;
@@ -447,6 +531,25 @@ mod tests {
         for bad in ["", "m", "5d", "-3", "99999999999999999999h"] {
             assert!(parse_duration(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn each_question_is_answered_once() {
+        let question = Challenge { text: "Code".into(), echo: false };
+        let status =
+            |state, challenge: Option<&Challenge>| Status { state, challenge: challenge.cloned(), ..Status::default() };
+        let mut answered = None;
+        let mut next = |status: Status| progress(&status, &mut answered);
+        let waiting = status(State::Connecting, Some(&question));
+        assert!(matches!(next(waiting.clone()), Ok(Some(Progress::Asked(_, true)))));
+        assert!(matches!(next(waiting.clone()), Ok(None))); // older news
+        assert!(matches!(next(status(State::Connecting, None)), Ok(None)));
+        // Asked again, for example after a wrong code.
+        let ended = status(State::Disconnected, Some(&question));
+        assert!(matches!(next(ended), Ok(Some(Progress::Asked(_, false)))));
+        assert!(matches!(next(status(State::Connecting, None)), Ok(None)));
+        assert!(matches!(next(status(State::Connected, None)), Ok(Some(Progress::Up(_)))));
+        assert!(next(status(State::Disconnected, None)).is_err());
     }
 
     #[test]

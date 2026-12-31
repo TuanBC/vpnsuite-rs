@@ -60,6 +60,23 @@ pub struct Credentials {
     pub password: Secret,
     /// Passphrase of an encrypted private key, if the profile has one.
     pub key_passphrase: Secret,
+    /// The answer to a [`Challenge`] of the profile ([`ProfileInfo::static_challenge`])
+    /// or of the server ([`Status::challenge`]), such as a one-time code. It is
+    /// only good once: never keep it.
+    pub response: Option<Secret>,
+    /// What the server needs to match the answer to its question. Only the
+    /// daemon has it and sets it; it never crosses the socket.
+    #[serde(skip)]
+    pub challenge_cookie: Secret,
+}
+
+/// A question that only the user can answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Challenge {
+    /// The server's or profile's words, not ours.
+    pub text: String,
+    /// Whether the answer may be shown while it is typed.
+    pub echo: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +104,11 @@ pub enum Command {
         credentials: Credentials,
     },
     Disconnect,
+    /// Answer [`Status::challenge`] while the session that asked is running. If
+    /// it has ended, connect again with [`Credentials::response`].
+    Respond {
+        response: Secret,
+    },
     /// Send traffic outside the tunnel while keeping the session alive.
     /// `None` pauses until an explicit resume.
     Pause {
@@ -170,6 +192,10 @@ pub struct Status {
     pub last_error: Option<String>,
     /// The last failure was a rejected username, password or passphrase.
     pub auth_failed: bool,
+    /// The server waits for an answer. Disconnected or blocked, it takes a new
+    /// [`Command::Connect`]; otherwise [`Command::Respond`].
+    #[serde(default)]
+    pub challenge: Option<Challenge>,
     pub session: Option<SessionDetails>,
 }
 
@@ -241,6 +267,9 @@ pub struct ProfileInfo {
     pub transport: String,
     pub needs_credentials: bool,
     pub needs_key_passphrase: bool,
+    /// Ask this together with the username and password, every time.
+    #[serde(default)]
+    pub static_challenge: Option<Challenge>,
     /// See [`profile::Profile::weaknesses`].
     #[serde(default)]
     pub weaknesses: Vec<String>,
@@ -315,9 +344,11 @@ mod tests {
                 credentials: Credentials {
                     username: "u".into(),
                     password: Secret("p\"\n".into()),
+                    response: Some(Secret("123456".into())),
                     ..Default::default()
                 },
             },
+            Command::Respond { response: Secret("123456".into()) },
         ] {
             let json = serde_json::to_string(&Request { id: 7, command }).unwrap();
             assert!(!json.contains('\n'));
@@ -359,8 +390,18 @@ mod tests {
             username: "u".into(),
             password: Secret("hunter2".into()),
             key_passphrase: Secret("k3y".into()),
+            response: Some(Secret("424242".into())),
+            challenge_cookie: Secret("CRV1:cookie".into()),
         };
-        let s = format!("{c:?}");
-        assert!(!s.contains("hunter2") && !s.contains("k3y"));
+        let s = format!("{c:?} {:?}", Command::Respond { response: Secret("424242".into()) });
+        assert!(!s.contains("hunter2") && !s.contains("k3y") && !s.contains("424242") && !s.contains("CRV1"));
+    }
+
+    #[test]
+    fn a_client_cannot_set_or_see_the_cookie() {
+        let sent = Credentials { challenge_cookie: Secret("CRV1:cookie".into()), ..Default::default() };
+        assert!(!serde_json::to_string(&sent).unwrap().contains("cookie"));
+        let received: Credentials = serde_json::from_str(r#"{"challenge_cookie":"CRV1:forged"}"#).unwrap();
+        assert!(received.challenge_cookie.0.is_empty());
     }
 }

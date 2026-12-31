@@ -63,11 +63,18 @@ component Overlay inherits Rectangle {
 
 component SignIn inherits Overlay {
     init => {
-        if !AppState.asking-for.needs-credentials { passphrase-first(); }
+        if AppState.code-only { code-first(); }
+        else if !AppState.asking-for.needs-credentials { passphrase-first(); }
         else if AppState.username == "" { user.focus(); }
+        else if AppState.asking-code && (AppState.password != "" || !AppState.ask-password) { code-first(); }
         else { pass.focus(); }
     }
     function passphrase-first() { key.focus(); }
+    function code-first() { code.focus(); }
+    function next() {
+        if AppState.asking-code { code.focus(); }
+        else { AppState.submit-credentials(); }
+    }
 
     Text { text: "Sign in"; color: Theme.text; font-size: 18px; font-weight: 600; }
     Text { text: AppState.asking-for.name; color: Theme.text-soft; font-size: 13px; overflow: elide; }
@@ -77,7 +84,7 @@ component SignIn inherits Overlay {
         Text { horizontal-stretch: 1; text: AppState.asking-error; color: Theme.text; font-size: 13px; wrap: word-wrap; }
     }
     VerticalLayout {
-        visible: AppState.asking-for.needs-credentials;
+        visible: AppState.asking-for.needs-credentials && !AppState.code-only;
         height: self.visible ? self.preferred-height : 0px;
         spacing: 6px;
         Text { text: "Username"; color: Theme.text; font-size: 13px; }
@@ -86,16 +93,21 @@ component SignIn inherits Overlay {
             accessible-label: "Username";
             accepted => { pass.focus(); }
         }
-        Text { text: "Password"; color: Theme.text; font-size: 13px; }
-        pass := LineEdit {
-            text <=> AppState.password;
-            input-type: password;
-            accessible-label: "Password";
-            accepted => { AppState.submit-credentials(); }
+        VerticalLayout {
+            visible: AppState.ask-password;
+            height: self.visible ? self.preferred-height : 0px;
+            spacing: 6px;
+            Text { text: "Password"; color: Theme.text; font-size: 13px; }
+            pass := LineEdit {
+                text <=> AppState.password;
+                input-type: password;
+                accessible-label: "Password";
+                accepted => { root.next(); }
+            }
         }
     }
     VerticalLayout {
-        visible: AppState.asking-for.needs-passphrase;
+        visible: AppState.asking-for.needs-passphrase && !AppState.code-only;
         height: self.visible ? self.preferred-height : 0px;
         spacing: 6px;
         Text { text: "Private key passphrase"; color: Theme.text; font-size: 13px; }
@@ -103,18 +115,34 @@ component SignIn inherits Overlay {
             text <=> AppState.passphrase;
             input-type: password;
             accessible-label: "Private key passphrase";
+            accepted => { root.next(); }
+        }
+    }
+    VerticalLayout {
+        visible: AppState.asking-code;
+        height: self.visible ? self.preferred-height : 0px;
+        spacing: 6px;
+        Text { text: "The VPN asks:"; color: Theme.text-soft; font-size: 12px; }
+        Text { text: AppState.code-question; color: Theme.text; font-size: 13px; wrap: word-wrap; }
+        code := LineEdit {
+            text <=> AppState.code;
+            input-type: AppState.code-echo ? InputType.text : InputType.password;
+            accessible-label: "Answer to: " + AppState.code-question;
             accepted => { AppState.submit-credentials(); }
         }
     }
-    CheckBox { text: "Remember in the system keychain"; checked <=> AppState.remember; }
+    if !AppState.code-only && AppState.ask-password: CheckBox {
+        text: "Remember in the system keychain";
+        checked <=> AppState.remember;
+    }
     HorizontalLayout {
         spacing: 10px;
         ActionButton { text: "Cancel"; horizontal-stretch: 1; clicked => { AppState.cancel-credentials(); } }
         ActionButton {
-            text: "Connect";
+            text: AppState.code-only ? "Send" : "Connect";
             primary: true;
             horizontal-stretch: 1;
-            enabled: !AppState.asking-for.needs-credentials || AppState.username != "";
+            enabled: AppState.code-only || !AppState.asking-for.needs-credentials || AppState.username != "";
             clicked => { AppState.submit-credentials(); }
         }
     }

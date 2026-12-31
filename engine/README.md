@@ -16,6 +16,9 @@ compiles and was partly run under Wine, but never on Windows.
 See the documentation at the top of [src/lib.rs](src/lib.rs), and [examples/connect.rs](examples/connect.rs) for a small
 client:
 
+One-time codes work: give the answer to `static-challenge` in `Config::response`, and handle `Event::Challenge` for what the
+server asks (`CRV1` and `CR_TEXT`).
+
 ```bash
 sudo VPN_PASSWORD=... target/debug/examples/connect build/ovpn3-engine office.ovpn alice
 ```
@@ -34,7 +37,7 @@ Install it so that ordinary users cannot change it, because it starts as root.
 
 ## Not supported
 
-Bridged (tap) and static-key profiles, `fragment`, one-time codes, signing in with a browser, external certificate stores,
+Bridged (tap) and static-key profiles, `fragment`, signing in with a browser, external certificate stores,
 and data channel offload.
 
 ## Licence

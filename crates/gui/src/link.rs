@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use vpnsuite_protocol::profile::inline_external_files;
 use vpnsuite_protocol::transport::{self, Client};
 use vpnsuite_protocol::{
-    Command, Credentials, Event, LogLine, ProfileInfo, ProfileKind, Reply, Sample, ServerMsg, Status,
+    Challenge, Command, Credentials, Event, LogLine, ProfileInfo, ProfileKind, Reply, Sample, ServerMsg, Status,
 };
 
 const RETRY: Duration = Duration::from_secs(2);
@@ -18,6 +18,12 @@ pub enum ToLink {
     Command(Command),
     /// Connect with remembered credentials, or ask for them.
     Connect(ProfileInfo),
+    /// The server asked and the session ended: ask the user, with what is
+    /// remembered filled in.
+    Ask {
+        profile: ProfileInfo,
+        question: Challenge,
+    },
     /// Remember or forget credentials, then connect.
     SignIn {
         profile: ProfileInfo,
@@ -47,7 +53,8 @@ pub enum ToUi {
     Notice(String),
     AskCredentials {
         profile: ProfileInfo,
-        known: Credentials,
+        known: Box<Credentials>,
+        question: Option<Challenge>,
     },
     /// Another copy of the program was started.
     Raise,
@@ -154,12 +161,25 @@ async fn session(
                         let (tx, deliver) = (tx.clone(), deliver.clone());
                         tokio::spawn(async move {
                             match keychain::load(&profile.id).await {
-                                Ok(Some(credentials)) => {
+                                // A one-time code has to be asked for every time.
+                                Ok(Some(credentials)) if profile.static_challenge.is_none() => {
                                     let command = Command::Connect { profile_id: profile.id, credentials };
                                     let _ = tx.send(ToLink::Command(command));
                                 }
-                                _ => deliver(ToUi::AskCredentials { profile, known: Credentials::default() }),
+                                known => {
+                                    let known = known.ok().flatten().unwrap_or_default();
+                                    let known = Box::new(known);
+                                    deliver(ToUi::AskCredentials { profile, known, question: None });
+                                }
                             }
+                        });
+                    }
+                    ToLink::Ask { profile, question } => {
+                        let deliver = deliver.clone();
+                        tokio::spawn(async move {
+                            let known = keychain::load(&profile.id).await.ok().flatten().unwrap_or_default();
+                            let known = Box::new(known);
+                            deliver(ToUi::AskCredentials { profile, known, question: Some(question) });
                         });
                     }
                     ToLink::SignIn { profile, credentials, remember } => {

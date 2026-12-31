@@ -11,7 +11,13 @@ pub async fn load(profile_id: &str) -> Result<Option<Credentials>> {
 }
 
 pub async fn save(profile_id: &str, credentials: &Credentials) -> Result<()> {
-    system::save(profile_id, &Zeroizing::new(serde_json::to_vec(credentials)?)).await
+    system::save(profile_id, &kept(credentials)?).await
+}
+
+/// What is remembered: never an answer to a question, such as a one-time code.
+fn kept(credentials: &Credentials) -> Result<Zeroizing<Vec<u8>>> {
+    let kept = Credentials { response: None, ..credentials.clone() };
+    Ok(Zeroizing::new(serde_json::to_vec(&kept)?))
 }
 
 pub async fn forget(profile_id: &str) -> Result<()> {
@@ -80,5 +86,25 @@ mod system {
             Err(Error::NoEntry) => Ok(()),
             other => Ok(other?),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vpnsuite_protocol::Secret;
+
+    #[test]
+    fn one_time_codes_are_not_remembered() {
+        let credentials = Credentials {
+            username: "u".into(),
+            password: Secret("p".into()),
+            response: Some(Secret("123456".into())),
+            ..Default::default()
+        };
+        let stored = String::from_utf8(kept(&credentials).unwrap().to_vec()).unwrap();
+        assert!(stored.contains(r#""password":"p""#) && !stored.contains("123456"), "{stored}");
+        let back: Credentials = serde_json::from_str(&stored).unwrap();
+        assert!(back.response.is_none());
     }
 }

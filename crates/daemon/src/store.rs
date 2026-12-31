@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use vpnsuite_backend_wireguard::Config as WireGuardConfig;
 use vpnsuite_core_net::write_atomic;
 use vpnsuite_protocol::profile::{MAX_PROFILE_BYTES, Profile as OpenVpnProfile};
-use vpnsuite_protocol::{ProfileInfo, ProfileKind, printable};
+use vpnsuite_protocol::{Challenge, ProfileInfo, ProfileKind, printable};
 
 const MAX_PROFILES: usize = 200;
 
@@ -66,6 +66,10 @@ fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
                 needs_credentials: profile.needs_credentials(),
                 needs_key_passphrase: profile.needs_key_passphrase(),
                 weaknesses: profile.weaknesses(),
+                static_challenge: profile
+                    .static_challenge()
+                    .filter(|_| profile.needs_credentials())
+                    .map(|c| Challenge { text: printable(&c.text), echo: c.echo }),
             }
         }
         Profile::WireGuard(config) => ProfileInfo {
@@ -77,6 +81,7 @@ fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
             needs_credentials: false,
             needs_key_passphrase: false,
             weaknesses: Vec::new(),
+            static_challenge: None,
         },
     }
 }
@@ -173,6 +178,15 @@ mod tests {
         assert_eq!((b.name.as_str(), b.server.as_str(), b.transport.as_str()), ("b", "h:443", "TCP"));
         assert!(b.needs_credentials);
         assert!(b.weaknesses[0].contains("server"), "{:?}", b.weaknesses);
+        assert_eq!(b.static_challenge, None);
+        let code = "client\nremote h\nauth-user-pass\nstatic-challenge \"Code\u{202e}?\" 1\n";
+        let (c, _) = store.import("c", code).unwrap();
+        assert_eq!(c.static_challenge, Some(Challenge { text: "Code?".into(), echo: true }));
+        // Without a username and password it is never used.
+        let (d, _) = store.import("d", "client\nremote h\nstatic-challenge Code 1\n").unwrap();
+        assert_eq!(d.static_challenge, None);
+        store.remove(&c.id).unwrap();
+        store.remove(&d.id).unwrap();
         assert_eq!(store.list().iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["A", "b"]);
         assert!(store.import("A", "client\nremote h\n").is_err());
         for bad in ["../../etc/passwd", "", "0123456789abcdef", "0123456789abcde/"] {

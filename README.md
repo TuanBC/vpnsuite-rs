@@ -6,6 +6,7 @@ signed in, so resuming takes milliseconds and never asks for your password. Paus
 ![Connection, telemetry, paused and log views](docs/images/views.png)
 
 - **OpenVPN** servers, including older ones (AES-128-CBC), and **WireGuard**, in the kernel or in user space.
+- One-time codes: asked for by the profile, or by the server during sign-in.
 - Live speed graph, session details, log viewer, tray icon, light and dark theme.
 - Full tunnels cover DNS, and block IPv6 when the VPN cannot carry it. `vpnctl leak-check` shows where traffic goes.
 - After a crash or `kill -9`, routes and DNS are restored when the service restarts.
@@ -50,7 +51,7 @@ made: [docs/RELEASING.md](docs/RELEASING.md).
 
 See the commands in [CLAUDE.md](CLAUDE.md). `packaging/linux/build-deb.sh` builds the package.
 
-Not supported yet: one-time codes and browser sign-in, proxies, PKCS#12 files. Not planned: bridged (tap) and static-key
+Not supported yet: browser sign-in, proxies, PKCS#12 files. Not planned: bridged (tap) and static-key
 profiles, `fragment`, and Blowfish or 3DES encryption.
 Commands in profiles (`up`, `PostUp`, plugins) are never run.
 

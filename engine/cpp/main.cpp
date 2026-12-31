@@ -11,8 +11,9 @@
 //   Windows  ovpn3-engine DEV
 //
 // Protocol: one JSON object per line.
-//   stdin   {"cmd":"start","config":..,"username":..,"password":..,
-//            "key_passphrase":..,"allow_legacy_ciphers":bool}
+//   stdin   {"cmd":"start","config":..,"username":..,"password":..,"response":..,
+//            "cookie":..,"key_passphrase":..,"allow_legacy_ciphers":bool}
+//           {"cmd":"respond","text":..}         answers a CR_TEXT event
 //           {"cmd":"ack","id":N,"ok":bool}
 //           {"cmd":"reconnect"}   {"cmd":"stop"}   end of file also stops
 //   stdout  {"t":"log","text":..}
@@ -141,6 +142,8 @@ int run(platform::Device &device)
     config.guiVersion = start["client"].asString();
     config.tunPersist = true; // also caches resolved server addresses
     config.info = true;
+    // Let the server ask for a one-time code while it signs us in (CR_TEXT).
+    config.ssoMethods = "crtext";
     // Old servers compress, and then nothing would get through. Accept what they
     // send, but never compress our own data: its size would reveal its content.
     config.compressionMode = "asym";
@@ -167,6 +170,9 @@ int run(platform::Device &device)
         api::ProvideCreds creds;
         creds.username = start["username"].asString();
         creds.password = start["password"].asString();
+        // Answers of static and dynamic challenges; both may be empty.
+        creds.response = start["response"].asString();
+        creds.dynamicChallengeCookie = start["cookie"].asString();
         const api::Status status = client.provide_creds(creds);
         if (status.error)
         {
@@ -185,6 +191,8 @@ int run(platform::Device &device)
             const std::string cmd = m["cmd"].isString() ? m["cmd"].asString() : "";
             if (cmd == "ack" && m["id"].isInt() && m["ok"].isBool())
                 acks.resolve(m["id"].asInt(), m["ok"].asBool());
+            else if (cmd == "respond" && m["text"].isString())
+                client.post_cc_msg("CR_RESPONSE," + openvpn::base64->encode(m["text"].asString()));
             else if (cmd == "reconnect")
                 client.reconnect(0);
             else if (cmd == "stop")

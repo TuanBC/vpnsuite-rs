@@ -188,6 +188,18 @@ fn valid_dns(tokens: &[String]) -> bool {
     }
 }
 
+/// `static-challenge`: ask the user for more than a password, such as a one-time
+/// code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticChallenge {
+    /// What to ask, in the profile's words.
+    pub text: String,
+    /// Whether the answer may be shown while it is typed.
+    pub echo: bool,
+    /// The answer goes right after the password, instead of beside it.
+    pub concat: bool,
+}
+
 /// A profile reduced to directives that are safe for a privileged process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Profile {
@@ -406,6 +418,15 @@ impl Profile {
                 "ns-cert-type" if !matches!(&tokens[1..], [kind] if kind == "server" || kind == "client") => {
                     return err("\"ns-cert-type\" must be \"server\" or \"client\"");
                 }
+                "static-challenge"
+                    if !matches!(&tokens[1..], [text, rest @ ..]
+                        if text.len() <= 256
+                            && rest.first().is_none_or(|echo| echo == "0" || echo == "1")
+                            && rest.get(1).is_none_or(|format| format == "scrv1" || format == "concat")
+                            && rest.len() <= 2) =>
+                {
+                    return err("\"static-challenge\" is invalid");
+                }
                 "tls-remote" if !matches!(&tokens[1..], [server] if !server.is_empty()) => {
                     return err("\"tls-remote\" needs the name of the server");
                 }
@@ -605,6 +626,16 @@ impl Profile {
 
     pub fn needs_credentials(&self) -> bool {
         self.has("auth-user-pass")
+    }
+
+    /// Only used together with a username and password.
+    pub fn static_challenge(&self) -> Option<StaticChallenge> {
+        let tokens = self.directives().filter(|t| t[0] == "static-challenge").last()?;
+        Some(StaticChallenge {
+            text: tokens.get(1)?.clone(),
+            echo: tokens.get(2).is_some_and(|echo| echo == "1"),
+            concat: tokens.get(3).is_some_and(|format| format == "concat"),
+        })
     }
 
     pub fn needs_key_passphrase(&self) -> bool {
@@ -851,6 +882,28 @@ mod tests {
         }
         for fine in ["tls-version-min 1.2\n", "tls-cert-profile preferred\n", "cipher AES-128-CBC\nauth SHA1\n"] {
             assert!(weak(&format!("{checked}{fine}")).is_empty(), "{fine}");
+        }
+    }
+
+    #[test]
+    fn static_challenges_are_read() {
+        let challenge = |extra: &str| parse(extra).0.static_challenge();
+        assert_eq!(challenge(""), None);
+        let asked = challenge("static-challenge \"Enter your code\" 1\n").unwrap();
+        assert_eq!((asked.text.as_str(), asked.echo, asked.concat), ("Enter your code", true, false));
+        assert!(!challenge("static-challenge PIN 0\n").unwrap().echo);
+        assert!(!challenge("static-challenge PIN\n").unwrap().echo);
+        assert!(challenge("static-challenge PIN 0 concat\n").unwrap().concat);
+        assert!(!challenge("static-challenge PIN 0 scrv1\n").unwrap().concat);
+        let long = format!("static-challenge {} 1\n", "x".repeat(200));
+        assert!(challenge(&long).is_some());
+        for bad in [
+            "static-challenge\n",
+            "static-challenge a 2\n",
+            "static-challenge a 1 b\n",
+            "static-challenge a 1 scrv1 x\n",
+        ] {
+            assert!(Profile::parse(&format!("{BASE}{bad}")).is_err(), "{bad}");
         }
     }
 
