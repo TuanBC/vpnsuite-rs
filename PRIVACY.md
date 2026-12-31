@@ -63,7 +63,8 @@ program offers no way to read the keys back.
 ## Removing everything
 
 - **One profile:** delete it in the app, which also forgets its saved sign-in. `vpnctl remove` does **not** remove a saved
-  sign-in; delete the entry "VPN Suite sign-in" (Linux) or `vpnsuite` (Windows) in your keychain.
+  sign-in; delete it in your keychain. There is one entry per profile: "VPN Suite sign-in" (Linux), or in Windows Credential
+  Manager a generic credential whose name is the profile's identifier followed by `.vpnsuite`.
 - **Linux:** `sudo apt purge vpnsuite` deletes `/var/lib/vpnsuite`. It does not delete keychain entries, exported logs or
   old lines in the system journal.
 - **Windows:** the uninstaller asks whether to delete the profiles. A silent uninstall with `/SUPPRESSMSGBOXES` deletes

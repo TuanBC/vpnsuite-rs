@@ -91,8 +91,11 @@ In the app choose **Import profile** and pick an `.ovpn` or a WireGuard `.conf` 
 vpnctl import office.ovpn
 ```
 
-Certificates and keys that the profile names must be in the same folder or below it. Settings that are left out are listed
-after the import. Commands in profiles (`up`, `PostUp`, plugins) are never run.
+Certificates and keys that the profile names must be in the same folder or below it. Settings that VPN Suite does not
+support are left out and listed after the import. Some common OpenVPN settings are left out without being listed, among them
+`dev`, `verb`, `persist-tun`, `setenv`, `block-outside-dns`, `register-dns`, `resolv-retry` and `route-delay`; so is the name
+of a password file after `auth-user-pass`, as you are asked instead. Commands in profiles (`up`, `PostUp`, plugins) are never
+run.
 
 ### Connect, pause, disconnect
 
