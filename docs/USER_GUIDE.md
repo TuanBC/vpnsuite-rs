@@ -69,6 +69,7 @@ Needs 64-bit Windows 10 version 2004 or later, or Windows 11.
 4. Start **VPN Suite** from the Start menu. You do not need to sign out.
 
 To let one more person in, run `net localgroup vpnsuite NAME /add` as administrator; they then sign out and in again.
+`net localgroup vpnsuite NAME /delete` takes the right away at once.
 
 `vpnctl.exe` is in `C:\Program Files\VPN Suite`, which the setup adds to the `PATH`.
 

@@ -1,5 +1,6 @@
 //! Security descriptors, user ids and the data directory.
 
+use crate::ipc::Identity;
 use anyhow::{Context, Result, bail};
 use std::ffi::OsStr;
 use std::io;
@@ -16,6 +17,7 @@ use windows_sys::Win32::Security::Authorization::*;
 use windows_sys::Win32::Security::*;
 use windows_sys::Win32::Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT};
 use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+use windows_sys::Win32::System::SystemServices::SE_GROUP_ENABLED;
 use windows_sys::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 
 /// Full control for the system and administrators, nothing for others. Applies
@@ -164,8 +166,9 @@ pub fn local_group_members(name: &str) -> Vec<String> {
     members
 }
 
-/// The user at the other end of a pipe.
-pub fn pipe_client(pipe: &impl AsRawHandle) -> Option<String> {
+/// The user at the other end of a pipe, with the groups of the process that
+/// opened it.
+pub fn pipe_client(pipe: &impl AsRawHandle) -> Option<Identity> {
     let mut pid = 0;
     // SAFETY: the pipe is open.
     if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
@@ -184,17 +187,35 @@ pub fn pipe_client(pipe: &impl AsRawHandle) -> Option<String> {
         }
         OwnedHandle::from_raw_handle(token)
     };
-    let mut buffer = [0u64; 32]; // a pointer and a SID; u64 for the alignment
+    let user = token_information(&token, TokenUser)?;
+    // SAFETY: the buffer starts with a TOKEN_USER whose SID lies inside it.
+    let user = unsafe { sid_to_string((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid) }?;
+    let buffer = token_information(&token, TokenGroups)?;
+    // SAFETY: the buffer holds a TOKEN_GROUPS with `GroupCount` entries, whose
+    // SIDs lie inside it.
+    let groups = unsafe {
+        let list = buffer.as_ptr().cast::<TOKEN_GROUPS>();
+        let first = (&raw const (*list).Groups).cast::<SID_AND_ATTRIBUTES>();
+        std::slice::from_raw_parts(first, (*list).GroupCount as usize)
+            .iter()
+            // Not those that are only there to refuse, as "Administrators"
+            // of a program that is not elevated.
+            .filter(|g| g.Attributes & (SE_GROUP_ENABLED as u32) != 0)
+            .filter_map(|g| sid_to_string(g.Sid))
+            .collect()
+    };
+    Some(Identity { user, groups })
+}
+
+/// One fact about a token, as Windows lays it out.
+fn token_information(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> Option<Vec<u64>> {
     let mut size = 0;
-    // SAFETY: the buffer is as large as stated, and on success starts with a
-    // TOKEN_USER whose SID lies inside the buffer.
-    unsafe {
-        let (data, length) = (buffer.as_mut_ptr().cast(), size_of_val(&buffer) as u32);
-        if GetTokenInformation(token.as_raw_handle(), TokenUser, data, length, &mut size) == 0 {
-            return None;
-        }
-        sid_to_string((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid)
-    }
+    // SAFETY: without a buffer, the call only says how large it has to be.
+    unsafe { GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &mut size) };
+    let mut buffer = vec![0u64; (size as usize).div_ceil(8)]; // u64 for the alignment
+    // SAFETY: the buffer is at least as large as stated.
+    let ok = unsafe { GetTokenInformation(token.as_raw_handle(), class, buffer.as_mut_ptr().cast(), size, &mut size) };
+    (ok != 0 && !buffer.is_empty()).then_some(buffer)
 }
 
 /// Whether the directory belongs to the system or to administrators.
