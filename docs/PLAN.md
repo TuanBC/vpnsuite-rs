@@ -76,6 +76,10 @@ reveal its content. Blowfish (`BF-CBC`), 3DES and the like stay unsupported (own
 profile warns, connecting works if the server also offers AES, and otherwise the reason is given. `fragment`, bridged (tap)
 and static-key profiles are refused at import with the reason. The group `old` in `tests/integration.sh` covers this.
 
+OpenVPN 3 does not enforce `ns-cert-type`: it also accepts a certificate without the Netscape type. A profile whose only
+server check this is, is refused at import; beside `remote-cert-tls`, `verify-x509-name` or the like it is left out with a
+warning (unit tests). Old PKIs that need it have to name the server with `verify-x509-name`.
+
 ### Security checks
 
 `scripts/security-scan.sh` runs the same checks locally and in CI, on every push and weekly: Semgrep (public rules plus

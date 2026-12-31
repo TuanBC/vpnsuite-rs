@@ -38,7 +38,6 @@ const ALLOWED: &[&str] = &[
     "mssfix",
     "ncp-ciphers",
     "nobind",
-    "ns-cert-type",
     "peer-fingerprint",
     "ping",
     "ping-exit",
@@ -452,9 +451,6 @@ impl Profile {
                 return err(reason);
             }
             match name {
-                "ns-cert-type" if !matches!(&tokens[1..], [kind] if kind == "server" || kind == "client") => {
-                    return err("\"ns-cert-type\" must be \"server\" or \"client\"");
-                }
                 "static-challenge"
                     if !matches!(&tokens[1..], [text, rest @ ..]
                         if text.len() <= 256
@@ -535,6 +531,14 @@ impl Profile {
         }
 
         let profile = Self { items };
+        // OpenVPN 3 also accepts a certificate without the Netscape type that this
+        // asks for, so it is left out (not in ALLOWED). Alone it must not be.
+        if dropped.contains("ns-cert-type") && !profile.checks_server() {
+            return err(
+                "this profile checks the server only with \"ns-cert-type\", which OpenVPN 3 cannot do; ask for a profile \
+                 that uses \"remote-cert-tls server\" or \"verify-x509-name\" instead",
+            );
+        }
         let bundles = profile.items.iter().filter(|i| matches!(i, Item::Inline { tag, .. } if tag == "pkcs12")).count();
         if bundles > 1 || bundles == 1 && (profile.has_inline("cert") || profile.has_inline("key")) {
             return err("use either one \"pkcs12\" bundle or \"cert\" and \"key\"");
@@ -585,16 +589,6 @@ impl Profile {
             .iter()
             .filter_map(|name| self.value(name))
             .any(|list| list.split(':').any(|c| c.trim_start_matches('?').eq_ignore_ascii_case("none")));
-        let checks_server = [
-            "ns-cert-type",
-            "peer-fingerprint",
-            "remote-cert-eku",
-            "remote-cert-ku",
-            "remote-cert-tls",
-            "tls-remote",
-            "verify-x509-name",
-        ];
-        let checks_server = checks_server.iter().any(|name| self.has(name)) || self.has_inline("peer-fingerprint");
         let found = [
             (no_cipher, "allows sending traffic without encryption (cipher none)"),
             (
@@ -606,13 +600,28 @@ impl Profile {
                 self.value("tls-cert-profile") == Some("insecure"),
                 "accepts certificates with broken signatures (tls-cert-profile insecure)",
             ),
+            // Without a check of its own, OpenVPN 3 still refuses a certificate
+            // that is marked for something else, but not an unmarked one.
             (
-                !checks_server,
-                "does not check that the certificate it gets is a server's, so anybody with another certificate of \
-                 this VPN could pose as the server",
+                !self.checks_server(),
+                "does not require the server's certificate to be marked for servers, so another certificate of this \
+                 VPN that has no stated purpose could pose as the server",
             ),
         ];
         found.into_iter().filter(|(applies, _)| *applies).map(|(_, text)| text.to_owned()).collect()
+    }
+
+    /// Whether the profile says how to tell the server's certificate from others.
+    fn checks_server(&self) -> bool {
+        let checks = [
+            "peer-fingerprint",
+            "remote-cert-eku",
+            "remote-cert-ku",
+            "remote-cert-tls",
+            "tls-remote",
+            "verify-x509-name",
+        ];
+        checks.iter().any(|name| self.has(name)) || self.has_inline("peer-fingerprint")
     }
 
     pub fn render(&self) -> String {
@@ -841,13 +850,17 @@ mod tests {
 
     #[test]
     fn server_checks_are_kept_or_the_profile_is_refused() {
-        let (p, w) = parse("ns-cert-type server\ntls-remote vpn.example.com\n");
+        let (p, w) = parse("tls-remote vpn.example.com\n");
         assert!(w.is_empty(), "{w:?}");
-        assert!(p.render().contains("ns-cert-type server\n") && p.render().contains("tls-remote vpn.example.com\n"));
+        assert!(p.render().contains("tls-remote vpn.example.com\n"));
         for (extra, want) in [
+            // Alone it would pass for a check that is not made.
+            ("ns-cert-type server\n", "ns-cert-type"),
+            ("--ns-cert-type server\n", "ns-cert-type"),
+            ("ns-cert-type client\n", "ns-cert-type"),
             ("ns-cert-type\n", "ns-cert-type"),
-            ("ns-cert-type nobody\n", "ns-cert-type"),
-            ("ns-cert-type server client\n", "ns-cert-type"),
+            ("<ns-cert-type>\nserver\n</ns-cert-type>\n", "ns-cert-type"),
+            ("<connection>\nremote b\nns-cert-type server\n</connection>\n", "ns-cert-type"),
             ("tls-remote\n", "tls-remote"),
             ("verify-hash AB:CD\n", "verify-hash"),
             ("--verify-hash AB:CD SHA256\n", "verify-hash"),
@@ -857,6 +870,23 @@ mod tests {
         ] {
             let e = Profile::parse(&format!("{BASE}{extra}")).unwrap_err().to_string();
             assert!(e.contains(want), "{extra}: {e}");
+        }
+    }
+
+    #[test]
+    fn ns_cert_type_beside_a_real_check_is_reported_as_left_out() {
+        for check in [
+            "remote-cert-tls server\n",
+            "remote-cert-eku \"TLS Web Server Authentication\"\n",
+            "remote-cert-ku a0\n",
+            "verify-x509-name a name\n",
+            "tls-remote a\n",
+            "peer-fingerprint AB:CD\n",
+            "<peer-fingerprint>\nAB:CD\n</peer-fingerprint>\n",
+        ] {
+            let (p, w) = parse(&format!("ns-cert-type server\n{check}"));
+            assert_eq!(w, ["ignored: ns-cert-type"], "{check}");
+            assert!(!p.render().contains("ns-cert-type") && p.weaknesses().is_empty(), "{check}");
         }
     }
 
@@ -910,10 +940,9 @@ mod tests {
         let checked = "remote-cert-tls server\n";
         assert!(weak(checked).is_empty());
         assert_eq!(weak("").len(), 1);
-        assert!(weak("")[0].contains("pose as the server"));
-        for check in
-            ["verify-x509-name a name\n", "peer-fingerprint AB:CD\n", "ns-cert-type server\n", "tls-remote a\n"]
-        {
+        // OpenVPN 3 refuses certificates marked for clients anyway: claim no more.
+        assert!(weak("")[0].contains("no stated purpose could pose as the server"));
+        for check in ["verify-x509-name a name\n", "peer-fingerprint AB:CD\n", "tls-remote a\n"] {
             assert!(weak(check).is_empty(), "{check}");
         }
         assert!(weak("<peer-fingerprint>\nAB:CD\n</peer-fingerprint>\n").is_empty());
