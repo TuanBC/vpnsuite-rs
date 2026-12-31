@@ -64,7 +64,8 @@ Details that matter:
   tunnel. [SECURITY.md](../SECURITY.md#while-connected-or-blocked) says exactly which interfaces count.
 - On Linux, what a **bridge** only switches between its ports, such as the traffic of a virtual machine bridged onto the
   local network.
-- Loopback, DHCP, IPv6 neighbor discovery, and on Linux local multicast.
+- Loopback, DHCP, IPv6 neighbor discovery, and on Linux local multicast and broadcast. On Windows a full tunnel refuses
+  multicast and broadcast to the local network, so discovering and casting to devices does not work there.
 
 ## Differences between the platforms
 

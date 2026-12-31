@@ -662,6 +662,8 @@ mod tests {
         assert!(ok(ETH, "198.51.100.7"), "an excluded network");
         assert!(ok(ETH, "192.168.1.20") && ok(ETH, "fe80::1") && !ok(ETH, "192.168.2.20") && !ok(ETH, "224.0.0.251"));
         assert!(ok(LO, "127.0.0.1") && ok(LO, "::1"));
+        // Discovery on the local network, as the documentation says.
+        assert!(!ok(ETH, "239.255.255.250") && !ok(ETH, "ff02::fb"));
         assert!(allowed(&filters, ETH, "255.255.255.255", Some((68, 67))));
         assert!(!allowed(&filters, ETH, "255.255.255.255", Some((5000, 67))));
         assert!(filters.iter().any(|f| f.inbound && !f.permit && !f.ipv6));

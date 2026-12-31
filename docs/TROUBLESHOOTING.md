@@ -169,6 +169,10 @@ past it.
   such as your router, are refused. Add `dhcp-option DNS <address>` (OpenVPN) or `DNS = <address>` (WireGuard) to the
   profile and import it again.
 - **Names of local devices are not found in a full tunnel:** for the same reason. Use their addresses, or pause.
+- **Windows, full tunnel: devices are not discovered, and casting does not find them.** Multicast and broadcasts to
+  `255.255.255.255` (as mDNS, SSDP, WSD, LLMNR and some Wake-on-LAN tools send them) are refused, also while Blocked;
+  Linux lets them through. Reach the device by its address, for example add a printer by IP address and not as a
+  discovered (WSD) device, or pause.
 - **A device with a public address on your network is unreachable:** only private and link-local ranges count as local.
 - **Another VPN no longer connects:** its connection to its servers is held like other traffic, and on Linux only the
   private networks it already leads to stay reachable.

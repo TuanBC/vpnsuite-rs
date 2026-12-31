@@ -148,9 +148,10 @@ shutting down the computer removes the VPN and its protection.
 
 A packet filter refuses traffic that would go around the tunnel, also from programs bound to a network card. With a full
 tunnel this includes name lookups to your router or another server on your local network; printers and other local devices
-stay reachable by address. On Linux, containers, virtual machines and the private networks of another VPN stay reachable,
-but the other VPN's own connection to its servers goes through this tunnel or is refused. That was tested with stand-ins,
-not with a container runtime, a virtual machine or another VPN product.
+stay reachable by address. On Windows a full tunnel also stops multicast and broadcast to the local network, so devices are
+not discovered and casting does not find them; Linux lets those through. On Linux, containers, virtual machines and the
+private networks of another VPN stay reachable, but the other VPN's own connection to its servers goes through this tunnel
+or is refused. That was tested with stand-ins, not with a container runtime, a virtual machine or another VPN product.
 
 A virtual machine or container that is **bridged** onto your local network is a machine of its own there. Its traffic does
 not go through this computer's VPN, and the VPN does not protect it.
