@@ -4,6 +4,7 @@
 //! daemon answers with [`ServerMsg`]s. Events are only sent after
 //! [`Command::Subscribe`].
 
+pub mod crash;
 pub mod profile;
 pub mod transport;
 

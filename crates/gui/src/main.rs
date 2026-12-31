@@ -537,6 +537,10 @@ fn tray() -> Option<AppTray> {
 }
 
 fn main() -> anyhow::Result<()> {
+    let records = vpnsuite_protocol::crash::user_dir();
+    if let Some(dir) = &records {
+        vpnsuite_protocol::crash::install("vpn-gui", dir.clone());
+    }
     let mut hidden = false;
     let mut file = None;
     // Only options and a profile to open, all chosen by the user who runs this.
@@ -585,6 +589,12 @@ fn main() -> anyhow::Result<()> {
         log_rows,
         held_back: vec![],
     }));
+
+    // Not at every start: only after the program was not closed properly.
+    if let Some((_, file)) = records.and_then(|dir| vpnsuite_protocol::crash::take_new(&dir, "vpn-gui")) {
+        let message = format!("VPN Suite closed unexpectedly last time. What happened is in {}", file.display());
+        deliver(ToUi::Error(message));
+    }
 
     let clock = slint::Timer::default();
     clock.start(slint::TimerMode::Repeated, Duration::from_millis(500), || {

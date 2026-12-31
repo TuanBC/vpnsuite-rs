@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
+use vpnsuite_protocol::crash;
 use vpnsuite_protocol::profile::inline_external_files;
 use vpnsuite_protocol::transport::{self, Client};
 use vpnsuite_protocol::{
@@ -563,6 +564,9 @@ async fn run(cli: Cli) -> Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
+    if let Some(dir) = crash::user_dir() {
+        crash::install("vpnctl", dir);
+    }
     match run(Cli::parse()).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {

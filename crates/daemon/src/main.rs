@@ -15,7 +15,7 @@ use controller::{Controller, Msg, Programs};
 use std::path::Path;
 use tokio::sync::{broadcast, mpsc};
 use vpnsuite_core_net::{NetManager, SystemBackend};
-use vpnsuite_protocol::{Severity, VERSION};
+use vpnsuite_protocol::{Severity, VERSION, crash};
 
 fn main() -> Result<()> {
     platform::main()
@@ -53,6 +53,7 @@ fn block_on_daemon(
     shutdown: impl Future<Output = ()> + Send + 'static,
     ready: impl FnOnce(),
 ) -> Result<()> {
+    crash::install("vpn-daemon", state_dir.to_owned());
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
         let store = store::Store::open(state_dir.join("profiles"))?;
@@ -66,6 +67,9 @@ fn block_on_daemon(
         let mut controller = Controller::new(net, store, tunnels, dev.to_owned(), tx.clone(), events.clone());
         controller.recover();
         controller.log(Severity::Info, &format!("vpn-daemon {VERSION} started"));
+        if let Some((what, file)) = crash::take_new(state_dir, "vpn-daemon") {
+            controller.log(Severity::Warning, &format!("Earlier, {what}. Details are in {}", file.display()));
+        }
 
         let listener = listen()?;
         tokio::spawn(ipc::listen(listener, ipc::Hub { commands: tx.clone(), events }));

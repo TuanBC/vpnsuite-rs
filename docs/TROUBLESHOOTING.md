@@ -189,6 +189,14 @@ past it.
 computer removes VPN Suite's routes, filters and DNS rules; with the portable version, start and close it once more
 afterwards.
 
+## A program or the service crashed
+
+A crash of the service, the app or `vpnctl` is recorded on your computer, and nothing is sent anywhere: the version, the
+place in the source code, the error message and a call trace. The service says so in its log when it starts again, the app
+when you next open it. The service keeps its record next to its state (`/var/lib/vpnsuite`, or `C:\ProgramData\VPN Suite`);
+the app and `vpnctl` keep theirs in `~/.local/state/vpnsuite`, or `%LOCALAPPDATA%\VPN Suite`, as `*-crash*.txt`. Release
+programs carry no debugging symbols, so the trace shows little more than addresses. The OpenVPN engine is not covered.
+
 ## Reporting a problem
 
 Include the version (`vpnctl --version`), your operating system, how you installed it, OpenVPN or WireGuard, and the output
