@@ -157,7 +157,7 @@ The journal contains the addresses of VPN servers and your DNS settings. Remove 
 GNOME Keyring, KWallet or KeePassXC with that integration on. Without one the app simply asks every time.
 
 The app uses a saved sign-in without asking; where the profile wants a one-time code, it still asks for that. To forget
-it, delete the profile in the app, or remove its entry yourself. There is one per profile: "VPN Suite sign-in" (Linux), or
+it, or to sign in as somebody else, use the **…** button of the profile, or remove its entry yourself. There is one per profile: "VPN Suite sign-in" (Linux), or
 in Windows Credential Manager a generic credential named after the profile's identifier and ending in `.vpnsuite`.
 
 ## Something on the local network or another VPN stopped working while connected

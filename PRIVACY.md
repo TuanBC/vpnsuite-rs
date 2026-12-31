@@ -36,6 +36,7 @@ leave it.
 | Imported profiles: name, server, settings, certificates and **private keys** | `/var/lib/vpnsuite/profiles/`, root only | `C:\ProgramData\VPN Suite\profiles\`, system and administrators only |
 | Crash-recovery journal: routes (with the VPN server's address), the DNS settings to restore, the engine's process id | `/var/lib/vpnsuite/journal.json` | `C:\ProgramData\VPN Suite\journal.json` |
 | Saved sign-in, only if you tick "Remember in the system keychain": user name, password, key passphrase | Your Secret Service keyring (GNOME Keyring, KWallet, KeePassXC) | Windows Credential Manager |
+| App settings: theme and switches, and the identifier of the last connected profile; with **Start when I sign in**, an autostart entry | `~/.config/vpnsuite/gui.json`, `~/.config/autostart/vpnsuite.desktop` | `%APPDATA%\VPN Suite\gui.json`, the user's `Run` registry key |
 | Logs | The systemd journal | Not written to disk; only a failure of the service goes to the event log |
 
 - Profiles are **not encrypted** by VPN Suite; file permissions protect them. A private key that had a passphrase keeps it.
@@ -66,8 +67,8 @@ program offers no way to read the keys back.
 
 ## Removing everything
 
-- **One profile:** delete it in the app, which also forgets its saved sign-in. `vpnctl remove` does **not** remove a saved
-  sign-in; delete it in your keychain. There is one entry per profile: "VPN Suite sign-in" (Linux), or in Windows Credential
+- **One profile:** delete it in the app, which also forgets its saved sign-in. `vpnctl remove` removes it only if the app
+  is running and sees the profile go; otherwise delete it in your keychain. There is one entry per profile: "VPN Suite sign-in" (Linux), or in Windows Credential
   Manager a generic credential whose name is the profile's identifier followed by `.vpnsuite`.
 - **Linux:** `sudo apt purge vpnsuite` deletes `/var/lib/vpnsuite`. If your DNS settings could not be restored, it keeps
   `journal.json`, which holds the original, and says so. It does not delete keychain entries, exported logs or old lines in

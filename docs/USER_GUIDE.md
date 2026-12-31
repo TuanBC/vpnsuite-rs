@@ -33,7 +33,7 @@ sudo usermod -aG vpnsuite "$USER"      # then sign out and in again
 ```
 
 The service `vpnsuite` starts with the computer. It does **not** connect by itself. Open **VPN Suite** from the menu, or run
-`vpn-gui`; `vpn-gui --hidden` starts in the tray, if you want to add it to your desktop's autostart.
+`vpn-gui`. It can start with your session and connect the last profile, if you turn that on in **Settings**.
 
 The service needs `nftables`, which the package depends on. Without a working packet filter it does not connect.
 
@@ -100,6 +100,10 @@ In the app choose **Import profile** and pick an `.ovpn` or a WireGuard `.conf` 
 vpnctl import office.ovpn
 ```
 
+Profile files can also be opened with VPN Suite from the file manager (on Windows under **Open with**), and several can be
+chosen at once. If the name is taken, the profile is imported under a numbered one. The **…** button of a profile renames
+it (`vpnctl rename office work`), signs in as somebody else, forgets the saved sign-in or deletes it.
+
 Certificates, keys and PKCS#12 bundles (`.p12`) that the profile names must be in the same folder or below it. Settings
 that VPN Suite does not support are left out and listed after the import. Some common OpenVPN settings are left out
 without being listed, among them `dev`, `verb`, `persist-tun`, `setenv`, `block-outside-dns`, `register-dns`,
@@ -119,8 +123,9 @@ vpnctl resume
 vpnctl disconnect
 ```
 
-In the app you can tick **Remember in the system keychain** when signing in. It is off by default. A one-time code is never
-remembered.
+In the app you can tick **Remember in the system keychain** when signing in. It is off by default. The password is stored
+only once the server has accepted it. A one-time code is never remembered. A sign-in is also forgotten when the app sees its
+profile deleted; if a profile is deleted with `vpnctl` while the app is closed, its keychain entry stays.
 
 ### One-time codes
 
@@ -141,8 +146,29 @@ server only. Signing in with a browser is not supported.
   new tunnel is up. See [how to leave it](TROUBLESHOOTING.md#blocked-nothing-gets-through).
 - **Connecting:** unless you were Blocked, traffic still uses your normal network until the tunnel is up.
 
-Closing the window leaves the app in the tray. **Quit** closes the app only; the VPN stays as it is. Stopping the service or
-shutting down the computer removes the VPN and its protection.
+**Pause** pauses until you resume, unless you choose a length for the button in **Settings**. The other buttons, the field
+under them (`45` minutes, `2h`, `1h30`) and the tray menu pause for a set time; while such a pause runs, **Pause 15 minutes
+longer** extends it.
+
+Closing the window leaves the app in the tray. Where the desktop shows no tray icons (GNOME without an extension), or if
+you turn **Stay in the tray** off, closing the window ends the app. **Quit** closes the app only; the VPN stays as it is.
+Stopping the service or shutting down the computer removes the VPN and its protection.
+
+### Tray, notifications and settings
+
+The tray menu connects (the last profile, another one, or again after a block), pauses, resumes, disconnects and quits.
+While blocked, its **Stop blocking (unprotected)** is the same as **Use the normal connection**.
+
+Notifications say when the connection is lost (with a button to connect again), when reconnecting takes long, when a timed
+pause is about to end or has ended, and every half hour while a pause without an end goes on. **Settings** turns them off.
+No notification button opens unprotected traffic.
+
+**Settings** also has the theme, **Start when I sign in** (not in the portable version) and **Connect the last profile on
+start**; both are off by default. The settings are kept in `~/.config/vpnsuite/gui.json` (Linux) or
+`%APPDATA%\VPN Suite\gui.json` (Windows). `vpn-gui --hidden` starts in the tray.
+
+Keyboard: Tab and Enter or Space reach the controls, Ctrl+1 to Ctrl+5 change the view, Ctrl+O imports, Ctrl+Q quits, and
+Escape closes a dialog. Screen readers have not been tried.
 
 ### What else is held while connected
 
@@ -158,6 +184,8 @@ not go through this computer's VPN, and the VPN does not protect it.
 
 ### Check where traffic goes
 
+**Details → Run leak test** in the app, or:
+
 ```bash
 vpnctl leak-check
 ```
@@ -170,7 +198,8 @@ full tunnel a server on your local network is refused: add `dhcp-option DNS <add
 
 ### Logs
 
-The **Logs** view in the app, with **Export**, or `vpnctl logs` (`-f` to follow). On Linux also
+The **Logs** view in the app, with search, **Copy** and **Export**, or `vpnctl logs` (`-f` to follow). Exported and printed
+lines carry the local date, time and offset from UTC. On Linux also
 `journalctl -u vpnsuite`. Logs can contain server names, addresses and your user name; see [PRIVACY.md](../PRIVACY.md#logs).
 
 ## Not supported
