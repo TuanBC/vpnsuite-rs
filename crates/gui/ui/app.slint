@@ -199,13 +199,15 @@ export component AppTray inherits SystemTrayIcon {
     in property <bool> can-pause;
     in property <bool> can-resume;
     in property <bool> can-disconnect;
+    in property <bool> blocked;
     callback open();
     callback pause(int);
     callback resume();
     callback disconnect();
     callback quit();
 
-    icon: root.can-resume ? @image-url("icons/tray-paused.svg")
+    icon: root.blocked ? @image-url("icons/tray-blocked.svg")
+        : root.can-resume ? @image-url("icons/tray-paused.svg")
         : root.can-pause ? @image-url("icons/tray-on.svg") : @image-url("icons/tray-off.svg");
     title: "VPN Suite";
     tooltip: "VPN Suite: " + root.status;

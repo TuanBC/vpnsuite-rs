@@ -11,6 +11,7 @@ use crate::telemetry::{self, Telemetry};
 use anyhow::{Context, Result, bail};
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use vpnsuite_backend::{BackendEvent, EventSink, Progress, TunnelSession};
@@ -21,13 +22,14 @@ use vpnsuite_backend_wireguard::{Options as WireGuardOptions, WireGuard};
 use vpnsuite_core_net::{NetManager, NetworkChange, TunnelConfig};
 use vpnsuite_protocol::{
     Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_PAUSE_SECS, PROTOCOL_VERSION,
-    ProfileInfo, Reply, SessionDetails, Severity, State, Status,
+    ProfileInfo, Reply, SessionDetails, Severity, State, Status, printable,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const ROLLBACK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_WAITING_LOGS: usize = 5000;
 const LOG_FLUSH_DELAY: Duration = Duration::from_millis(100);
 
 /// Public resolvers, used only to ask the kernel which way it would route.
@@ -62,6 +64,8 @@ struct Session {
     error: Option<String>,
     auth_failed: bool,
     stopping: Option<Instant>,
+    /// The user wants it to end, so unprotected traffic is fine afterwards.
+    wanted: bool,
     next_network_check: Instant,
 }
 
@@ -102,6 +106,10 @@ pub struct Controller {
     tx: mpsc::UnboundedSender<Msg>,
     events: broadcast::Sender<Event>,
     session: Option<Session>,
+    /// The profile of a session that ended by itself. Its traffic is refused.
+    blocked: Option<ProfileInfo>,
+    /// Log lines from the session that are waiting to be processed.
+    waiting_logs: Arc<AtomicUsize>,
     sessions_started: u64,
     last_error: Option<String>,
     auth_failed: bool,
@@ -135,6 +143,8 @@ impl Controller {
             tx,
             events,
             session: None,
+            blocked: None,
+            waiting_logs: Arc::default(),
             sessions_started: 0,
             last_error: None,
             auth_failed: false,
@@ -177,10 +187,17 @@ impl Controller {
                     Some(Msg::Backend { session, event }) if self.session.as_ref().is_some_and(|s| s.id == session) => {
                         self.backend_event(event);
                     }
-                    Some(Msg::Backend { .. }) => {}
+                    // From a session that has already ended.
+                    Some(Msg::Backend { event, .. }) => {
+                        if matches!(event, BackendEvent::Log(_)) {
+                            self.waiting_logs.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
                     Some(Msg::Shutdown) | None => {
                         self.shutting_down = true;
-                        self.stop();
+                        if let Err(e) = self.disconnect() {
+                            self.log(Severity::Error, &format!("{e:#}"));
+                        }
                     }
                 },
                 () = tokio::time::sleep_until(wake.into()) => {}
@@ -199,6 +216,9 @@ impl Controller {
             self.log_flush = None;
             if self.logs.has_unsent() {
                 let _ = self.events.send(Event::Logs(self.logs.take_unsent()));
+                if self.logs.has_unsent() {
+                    self.log_flush = Some(now); // the rest did not fit
+                }
             }
         }
         if self.next_tick > now {
@@ -206,7 +226,7 @@ impl Controller {
         }
         let Some(s) = &mut self.session else {
             self.next_tick = now + ROLLBACK_RETRY_INTERVAL;
-            if self.net.needs_recovery() {
+            if self.blocked.is_none() && self.net.needs_recovery() {
                 match self.net.recover() {
                     Ok(_) => self.log(Severity::Info, "Network settings restored"),
                     Err(e) => self.log(Severity::Error, &format!("Cannot restore network settings: {e:#}")),
@@ -277,7 +297,7 @@ impl Controller {
                 Reply::Ok
             }
             Command::Disconnect => {
-                self.stop();
+                self.disconnect()?;
                 Reply::Ok
             }
             Command::Pause { duration_secs, dormant } => {
@@ -309,6 +329,7 @@ impl Controller {
         if info.needs_credentials && credentials.username.is_empty() {
             bail!("this profile needs a username and password");
         }
+        self.blocked = None;
         self.net.recover().context("cannot clean up after the previous session")?;
         let dev = self.programs.dev(&profile);
         if dev != self.dev {
@@ -325,7 +346,14 @@ impl Controller {
         self.log(Severity::Info, &format!("Connecting to \"{}\" ({})", info.name, info.server));
 
         let tx = self.tx.clone();
-        let events: EventSink = Arc::new(move |event| drop(tx.send(Msg::Backend { session: id, event })));
+        let waiting = self.waiting_logs.clone();
+        let events: EventSink = Arc::new(move |event| {
+            if matches!(event, BackendEvent::Log(_)) && waiting.fetch_add(1, Ordering::Relaxed) >= MAX_WAITING_LOGS {
+                waiting.fetch_sub(1, Ordering::Relaxed);
+                return; // a flood; the log keeps only so much anyway
+            }
+            let _ = tx.send(Msg::Backend { session: id, event });
+        });
         let backend: Box<dyn TunnelSession> = match profile {
             Profile::OpenVpn(profile) => match &self.programs.openvpn {
                 #[cfg(unix)]
@@ -352,8 +380,22 @@ impl Controller {
             error: None,
             auth_failed: false,
             stopping: None,
+            wanted: false,
             next_network_check: now,
         });
+        Ok(())
+    }
+
+    /// End the session, or the blocking after it, and allow normal traffic.
+    fn disconnect(&mut self) -> Result<()> {
+        if let Some(s) = &mut self.session {
+            s.wanted = true;
+            self.stop();
+        } else if self.blocked.take().is_some() {
+            self.last_error = None;
+            self.net.teardown().context("cannot restore all network settings, will retry")?;
+            self.log(Severity::Info, "Disconnected");
+        }
         Ok(())
     }
 
@@ -413,7 +455,10 @@ impl Controller {
     fn backend_event(&mut self, event: BackendEvent) {
         let Some(s) = &mut self.session else { return };
         match event {
-            BackendEvent::Log(text) => self.log(classify(&text), &text),
+            BackendEvent::Log(text) => {
+                self.waiting_logs.fetch_sub(1, Ordering::Relaxed);
+                self.log(classify(&text), &text);
+            }
             BackendEvent::Process(process) => {
                 if let Err(e) = self.net.set_engine(Some(process)) {
                     self.fail(&format!("{e:#}"));
@@ -450,12 +495,16 @@ impl Controller {
                 s.tunnel = Some(*config);
                 self.answer(id, result);
             }
-            BackendEvent::Connected { endpoint, transport } => {
+            BackendEvent::Connected { endpoint, transport, servers } => {
+                if let Err(e) = self.net.keep_protected(&servers) {
+                    self.log(Severity::Warning, &format!("{e:#}"));
+                }
+                let Some(s) = &mut self.session else { return };
                 s.up = true;
                 s.connected.get_or_insert_with(Instant::now);
                 s.detail.clear();
-                s.details.endpoint = Some(endpoint.clone());
-                s.details.transport = Some(transport);
+                s.details.endpoint = Some(printable(&endpoint));
+                s.details.transport = Some(printable(&transport));
                 self.log(Severity::Info, &format!("Connected to {endpoint}"));
             }
             BackendEvent::Cipher { data, control } => {
@@ -499,6 +548,17 @@ impl Controller {
         if let Some(e) = self.last_error.clone() {
             self.log(Severity::Error, &format!("Session ended: {e}"));
         }
+        // Anyone on the way to the server can end a session, for example with a
+        // wrong certificate. That must not turn protected traffic into open traffic.
+        if !s.wanted && s.connected.is_some() && s.pause.is_none() && self.net.is_protecting() {
+            self.last_error.get_or_insert_with(|| "The VPN connection ended".into());
+            self.blocked = Some(s.profile);
+            match self.net.hold() {
+                Ok(()) => self.log(Severity::Warning, "Traffic is blocked until you connect again or disconnect"),
+                Err(e) => self.log(Severity::Error, &format!("Traffic is blocked, with errors: {e:#}")),
+            }
+            return;
+        }
         match self.net.teardown() {
             Ok(()) => self.log(Severity::Info, "Disconnected"),
             Err(e) => self.log(Severity::Error, &format!("Cannot restore all network settings, will retry: {e:#}")),
@@ -508,11 +568,18 @@ impl Controller {
     fn status(&self) -> Status {
         let mut status = Status {
             protocol: PROTOCOL_VERSION,
-            last_error: self.last_error.clone(),
+            last_error: self.last_error.as_deref().map(printable),
             auth_failed: self.auth_failed,
             ..Status::default()
         };
-        let Some(s) = &self.session else { return status };
+        let Some(s) = &self.session else {
+            if let Some(profile) = &self.blocked {
+                status.state = State::Blocked;
+                status.profile_id = Some(profile.id.clone());
+                status.profile_name = Some(profile.name.clone());
+            }
+            return status;
+        };
         status.state = match (s.stopping, s.connected, &s.pause) {
             (Some(_), ..) => State::Disconnecting,
             (_, None, _) => State::Connecting,
@@ -575,6 +642,10 @@ impl Controller {
                     problems.push(format!("DNS queries to {} leave through {dev} instead of the tunnel", d.server));
                 }
             }
+        } else if self.blocked.is_some() {
+            if let Egress::Direct(dev) = &ipv4 {
+                problems.push(format!("traffic should be blocked, but leaves through {dev}"));
+            }
         } else if !self.net.is_active() {
             if ipv4 == Egress::Tunnel || ipv6 == Egress::Tunnel {
                 problems.push("traffic still enters the tunnel although the VPN is paused or off".into());
@@ -604,6 +675,7 @@ fn describe(details: &mut SessionDetails, config: &TunnelConfig) {
         dns: config.dns.servers.iter().map(ToString::to_string).collect(),
         search_domains: config.dns.search.iter().chain(&config.dns.split_domains).cloned().collect(),
         mtu: config.mtu,
+        excluded: config.excluded.iter().map(ToString::to_string).collect(),
         full_tunnel: config.full_ipv4,
         ipv6_mode: match config {
             c if c.full_ipv6 => Ipv6Mode::Tunneled,

@@ -5,7 +5,7 @@ signed in, so resuming takes milliseconds and never asks for your password. Paus
 
 ![Connection, telemetry, paused and log views](docs/images/views.png)
 
-- Works with OpenVPN servers, including older ones (AES-128-CBC). WireGuard is planned: see [docs/PLAN.md](docs/PLAN.md).
+- **OpenVPN** servers, including older ones (AES-128-CBC), and **WireGuard**, in the kernel or in user space.
 - Live speed graph, session details, log viewer, tray icon, light and dark theme.
 - Full tunnels cover DNS, and block IPv6 when the VPN cannot carry it. `vpnctl leak-check` shows where traffic goes.
 - After a crash or `kill -9`, routes and DNS are restored when the service restarts.
@@ -23,7 +23,7 @@ vpn-gui
 Or from a terminal:
 
 ```bash
-vpnctl import office.ovpn
+vpnctl import office.ovpn            # or a WireGuard .conf file
 vpnctl connect office -u alice
 vpnctl pause 15m
 vpnctl resume
@@ -32,12 +32,17 @@ vpnctl resume
 While paused your traffic is **not** protected. If the connection drops by itself, traffic is held back instead, until the
 VPN is back or you pause or disconnect.
 
+## Security and releases
+
+How the program protects itself and how to report a problem: [SECURITY.md](SECURITY.md). How versions and nightly builds are
+made: [docs/RELEASING.md](docs/RELEASING.md).
+
 ## Build
 
 See the commands in [CLAUDE.md](CLAUDE.md). `packaging/linux/build-deb.sh` builds the package.
 
 Not supported yet: one-time codes and browser sign-in, proxies, bridged (tap) and static-key profiles, PKCS#12 files.
-Commands in profiles (`up`, `down`, plugins) are never run.
+Commands in profiles (`up`, `PostUp`, plugins) are never run.
 
 ## Licence
 

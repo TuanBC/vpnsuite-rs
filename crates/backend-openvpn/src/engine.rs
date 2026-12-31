@@ -4,7 +4,7 @@ use crate::{BROWSER, ONE_TIME_CODE, PASSWORD_FORGOTTEN, REJECTED, valid_domain};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -45,13 +45,14 @@ impl OpenVpn {
             events(BackendEvent::Process(process));
         }
 
-        let (lines_tx, mut lines) = mpsc::unbounded_channel();
+        // Bounded, so that a flood of output waits in the engine, not in our memory.
+        let (lines_tx, mut lines) = mpsc::channel(256);
         for stream in [Box::new(stdout) as Box<dyn tokio::io::AsyncRead + Send + Unpin>, Box::new(stderr)] {
             let tx = lines_tx.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stream).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
-                    let _ = tx.send(line);
+                    let _ = tx.send(line).await;
                 }
             });
         }
@@ -212,7 +213,10 @@ fn parse(line: &str) -> Vec<BackendEvent> {
         Ok(Wire::Tun { id, dev, config }) => {
             vec![BackendEvent::Tunnel { id, config: Box::new(tunnel_config(dev, *config)) }]
         }
-        Ok(Wire::Connected { endpoint, proto }) => vec![BackendEvent::Connected { endpoint, transport: proto }],
+        Ok(Wire::Connected { endpoint, proto }) => {
+            let servers = endpoint.parse::<SocketAddr>().map(|a| a.ip()).into_iter().collect();
+            vec![BackendEvent::Connected { endpoint, transport: proto, servers }]
+        }
         Ok(Wire::Stats { rx, tx }) => {
             vec![BackendEvent::Stats(Stats { rx_bytes: rx, tx_bytes: tx, last_handshake_secs: None })]
         }
@@ -222,22 +226,22 @@ fn parse(line: &str) -> Vec<BackendEvent> {
     }
 }
 
-/// Text after `marker` up to the next comma or line end.
-fn field<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
-    let value = text.split_once(marker)?.1.split([',', '\n']).next()?.trim();
-    (!value.is_empty()).then_some(value)
-}
-
-/// The core reports ciphers only in its log.
+/// The core reports ciphers only in its log. Servers influence other log lines,
+/// so only accept the exact form and position in which the core writes them.
 fn log(text: String) -> Vec<BackendEvent> {
     let mut events = Vec::new();
-    if let Some(cipher) = field(&text, "data channel: cipher ") {
-        events.push(BackendEvent::Cipher { data: Some(cipher.to_owned()), control: None });
+    let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    if text.starts_with("PROTOCOL OPTIONS:") {
+        let line = text.lines().find_map(|l| l.strip_prefix("  data channel: cipher "));
+        let cipher = line.and_then(|l| l.split(',').next()).filter(|c| c.chars().all(name));
+        events.extend(cipher.map(|c| BackendEvent::Cipher { data: Some(c.to_owned()), control: None }));
     }
-    if text.contains("SSL Handshake: ") {
-        // "cipher: TLS_AES_256_GCM_SHA384   TLSv1.3 Kx=any ..."
-        let words = field(&text, "cipher: ").map(|c| c.split_whitespace().take(2).collect::<Vec<_>>().join(" "));
-        events.push(BackendEvent::Cipher { data: None, control: words });
+    if text.starts_with("SSL Handshake: ") {
+        // "..., cipher: TLS_AES_256_GCM_SHA384   TLSv1.3 Kx=any ...". The last one,
+        // because the name in the certificate comes before it.
+        let words = text.rsplit_once(", cipher: ").map(|(_, c)| c.split_whitespace().take(2).collect::<Vec<_>>());
+        let words = words.filter(|w| w.iter().all(|w| w.chars().all(name)));
+        events.extend(words.map(|w| BackendEvent::Cipher { data: None, control: Some(w.join(" ")) }));
     }
     events.push(BackendEvent::Log(text));
     events
@@ -295,6 +299,22 @@ mod tests {
         let want: Vec<IpAddr> = vec!["10.8.0.1".parse().unwrap(), "10.8.0.3".parse().unwrap()];
         assert_eq!(config.dns.servers, want);
         assert_eq!(config.dns.search, ["corp.example"]);
+    }
+
+    #[test]
+    fn a_server_cannot_forge_the_cipher() {
+        let ciphers = |text: &str| {
+            let find = |e| match e {
+                BackendEvent::Cipher { data, control } => data.or(control),
+                _ => None,
+            };
+            log(text.to_owned()).into_iter().find_map(find)
+        };
+        let real = "SSL Handshake: peer certificate: CN=x, cipher: FAKE TLSv9, 256 bit EC, cipher: TLS_AES_256_GCM_SHA384   TLSv1.3 Kx=any";
+        assert_eq!(ciphers(real).unwrap(), "TLS_AES_256_GCM_SHA384 TLSv1.3");
+        assert_eq!(ciphers("PROTOCOL OPTIONS:\n  data channel: cipher AES-256-GCM, peer-id 0").unwrap(), "AES-256-GCM");
+        assert_eq!(ciphers("OPTIONS:\n0 [setenv-safe] [SSL Handshake: , cipher: FAKE TLSv9]"), None);
+        assert_eq!(ciphers("OPTIONS:\n  data channel: cipher FAKE, x"), None);
     }
 
     #[test]

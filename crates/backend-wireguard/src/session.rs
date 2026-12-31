@@ -1,7 +1,9 @@
 use crate::conf::{Config, Endpoint};
 use anyhow::{Context, Result, anyhow, bail};
+use ipnet::IpNet;
+use socket2::{Domain, Socket, Type};
 use std::collections::HashMap;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -125,6 +127,23 @@ impl Drop for WireGuard {
     }
 }
 
+/// An address inside the tunnel that an empty packet may be sent to.
+fn nudge_target(dns: &[IpAddr], allowed: &[IpNet]) -> Option<Ipv4Addr> {
+    let v4 = |ip: IpAddr| match ip {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    };
+    let server = dns.iter().find(|ip| allowed.iter().any(|net| net.contains(*ip))).copied();
+    server.and_then(v4).or_else(|| {
+        allowed.iter().find_map(|net| match net {
+            // "Everything": an address reserved for documentation reaches nobody.
+            IpNet::V4(net) if net.prefix_len() == 0 => Some(Ipv4Addr::new(192, 0, 2, 1)),
+            IpNet::V4(net) => net.hosts().next(),
+            IpNet::V6(_) => None,
+        })
+    })
+}
+
 struct Stopped;
 
 /// Why a session ends.
@@ -220,6 +239,8 @@ impl Session {
             return Err(End::Stopped); // the daemon knows the reason
         }
 
+        self.nudge();
+
         self.progress(Progress::Securing);
         let mut link = Link::Waiting(Instant::now() + RETRY);
         let mut announced = false;
@@ -258,7 +279,11 @@ impl Session {
                         }
                     }
                     let endpoint = self.addresses.values().next().map(ToString::to_string).unwrap_or_default();
-                    self.shared.emit(BackendEvent::Connected { endpoint, transport: "UDP".into() });
+                    self.shared.emit(BackendEvent::Connected {
+                        endpoint,
+                        transport: "UDP".into(),
+                        servers: self.addresses.values().map(SocketAddr::ip).collect(),
+                    });
                     Link::Up(None)
                 }
                 Link::Waiting(until) if now >= until => {
@@ -354,8 +379,11 @@ impl Session {
         Err(anyhow!("User-space WireGuard did not start").into())
     }
 
-    /// Forget all sessions and shake hands again. The short keepalive makes
-    /// WireGuard begin at once instead of waiting for traffic.
+    /// Forget all sessions and shake hands again.
+    ///
+    /// WireGuard would wait for traffic first. In the kernel, a short keepalive
+    /// starts it at once. boringtun cannot change a peer later, so there the
+    /// interval has to be the final one, and [`Self::nudge`] starts it.
     fn recreate_peers(&mut self) -> Result<()> {
         self.count_and_reset();
         let peers: Vec<PeerConfigBuilder> = self
@@ -368,16 +396,44 @@ impl Session {
                     p = p.set_preshared_key(Key(key.0));
                 }
                 if let Some(address) = self.addresses.get(&peer.public_key) {
-                    p = p.set_endpoint(*address).set_persistent_keepalive_interval(1);
+                    p = p.set_endpoint(*address);
+                    let probe = (self.backend == Backend::Kernel).then_some(1);
+                    if let Some(secs) = probe.or(peer.keepalive) {
+                        p = p.set_persistent_keepalive_interval(secs);
+                    }
                 }
                 peer.allowed_ips.iter().fold(p, |p, net| p.add_allowed_ip(net.network(), net.prefix_len()))
             })
             .collect();
-        self.apply(DeviceUpdate::new().replace_peers().add_peers(&peers))
+        self.apply(DeviceUpdate::new().replace_peers().add_peers(&peers))?;
+        self.nudge();
+        Ok(())
+    }
+
+    /// Send an empty datagram into the tunnel, so that user-space WireGuard has a
+    /// reason to shake hands. No route is needed: the socket is bound to the
+    /// interface. Before the interface is up this has no effect.
+    fn nudge(&self) {
+        if self.backend != Backend::Userspace {
+            return;
+        }
+        for peer in self.config.peers.iter().filter(|p| self.addresses.contains_key(&p.public_key)) {
+            if let Some(target) = nudge_target(&self.config.dns, &peer.allowed_ips) {
+                let sent = Socket::new(Domain::IPV4, Type::DGRAM, None).and_then(|socket| {
+                    socket.bind_device(Some(self.options.dev.as_bytes()))?;
+                    // Port 9 is "discard".
+                    socket.send_to(&[], &SocketAddr::from((target, 9)).into())
+                });
+                drop(sent); // the handshake then starts with the first real traffic
+            }
+        }
     }
 
     /// Back to the interval from the profile once the handshake is done.
     fn set_keepalive(&self) -> Result<()> {
+        if self.backend != Backend::Kernel {
+            return Ok(()); // already final, see `recreate_peers`
+        }
         let peers: Vec<PeerConfigBuilder> = self
             .config
             .peers
@@ -420,8 +476,31 @@ impl Session {
             rx_bytes: self.earlier.0 + self.current.0,
             tx_bytes: self.earlier.1 + self.current.1,
             last_handshake_secs: handshake
-                .filter(|t| *t > SystemTime::UNIX_EPOCH)
-                .map(|t| SystemTime::now().duration_since(t).unwrap_or_default().as_secs()),
+                .filter(|t| *t > SystemTime::UNIX_EPOCH || self.backend == Backend::Userspace)
+                .map(|t| match self.backend {
+                    // boringtun reports the age where a point in time belongs.
+                    Backend::Userspace => t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs(),
+                    Backend::Kernel => SystemTime::now().duration_since(t).unwrap_or_default().as_secs(),
+                }),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nudges_stay_inside_the_allowed_networks() {
+        let target = |dns: &[&str], allowed: &[&str]| {
+            let dns: Vec<IpAddr> = dns.iter().map(|d| d.parse().unwrap()).collect();
+            let allowed: Vec<IpNet> = allowed.iter().map(|a| a.parse().unwrap()).collect();
+            nudge_target(&dns, &allowed).map(|t| t.to_string())
+        };
+        assert_eq!(target(&["10.0.0.1"], &["0.0.0.0/0"]).unwrap(), "10.0.0.1");
+        assert_eq!(target(&["1.1.1.1"], &["10.0.0.0/8"]).unwrap(), "10.0.0.1");
+        assert_eq!(target(&[], &["::/0", "0.0.0.0/0"]).unwrap(), "192.0.2.1");
+        assert_eq!(target(&[], &["10.9.9.9/32"]).unwrap(), "10.9.9.9");
+        assert_eq!(target(&["fd00::1"], &["fd00::/8"]), None);
     }
 }

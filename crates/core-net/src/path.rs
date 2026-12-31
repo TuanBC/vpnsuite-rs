@@ -7,7 +7,7 @@ use std::net::IpAddr;
 pub fn direct_route(routes: &[KernelRoute], tunnel_dev: &str, ip: IpAddr) -> Option<Route> {
     routes
         .iter()
-        .filter(|r| !r.ours && r.dev != tunnel_dev && r.dest.contains(&ip))
+        .filter(|r| !r.ours && !r.unreachable && r.dev != tunnel_dev && r.dest.contains(&ip))
         .max_by_key(|r| (r.dest.prefix_len(), std::cmp::Reverse(r.metric)))
         .map(|r| Route { dest: IpNet::from(ip), target: Target::Dev { dev: r.dev.clone(), gateway: r.gateway } })
 }
@@ -22,6 +22,7 @@ mod tests {
             dev: dev.into(),
             gateway: gw.map(|g| g.parse().unwrap()),
             metric,
+            unreachable: false,
             ours,
         }
     }

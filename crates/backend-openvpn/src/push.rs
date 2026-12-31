@@ -14,8 +14,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use vpnsuite_core_net::{DnsConfig, TunnelConfig};
 use vpnsuite_protocol::profile::{Profile, tokenize};
 
-/// Upper bound on one reply with all its continuations.
-const MAX_REPLY: usize = 256 * 1024;
+/// Upper bound on the settings of one reply that matter here. The network
+/// manager has a lower limit for routes, and explains it.
+const MAX_KEPT: usize = 256 * 1024;
 const MAX_ROUTES: usize = 4000;
 const MAX_DNS_SERVERS: usize = 8;
 const MAX_DOMAINS: usize = 64;
@@ -52,6 +53,21 @@ pub const WITHHELD: &[&str] = &[
     "ip-win32",
     "setenv",
     "echo",
+];
+
+/// Pushed options that this module reads.
+const APPLIED: &[&str] = &[
+    "ifconfig",
+    "ifconfig-ipv6",
+    "topology",
+    "route-gateway",
+    "tun-mtu",
+    "route",
+    "route-ipv6",
+    "redirect-gateway",
+    "block-ipv6",
+    "dhcp-option",
+    "dns",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,10 +117,6 @@ impl Negotiation {
     /// `options` is everything after `PUSH_REPLY`. Returns the configuration
     /// and warnings, or `None` while more parts are to come.
     pub fn feed(&mut self, options: &str) -> Result<Option<(TunnelConfig, Vec<String>)>, String> {
-        self.size += options.len();
-        if self.size > MAX_REPLY {
-            return Err("The server sent too many settings".into());
-        }
         let mut more = false;
         for option in options.split(',') {
             let option = option.trim_start();
@@ -121,8 +133,15 @@ impl Negotiation {
                 None => {}
                 Some("push-continuation") => more = tokens.get(1).is_some_and(|v| v == "2"),
                 Some(name) if self.nopull && !allowed_without_pull(name) => {}
-                Some(_) => self.pending.push(tokens),
+                Some(name) if APPLIED.contains(&name) => {
+                    self.size += option.len();
+                    self.pending.push(tokens);
+                }
+                Some(_) => {} // OpenVPN's business
             }
+        }
+        if self.size > MAX_KEPT {
+            return Err("The server sent too many settings".into());
         }
         if more {
             return Ok(None);
@@ -539,6 +558,8 @@ mod tests {
         n.reset();
         assert!(n.feed(SUBNET).unwrap().unwrap().0.routes.is_empty());
         let endless = format!(",route 10.1.0.0 255.255.0.0{},push-continuation 2", " ".repeat(1000));
+        let harmless = format!(",setenv-safe k {},push-continuation 2", "x".repeat(1000));
+        assert!((0..1000).all(|_| n.feed(&harmless).is_ok()));
         assert!((0..1000).any(|_| n.feed(&endless).is_err()));
     }
 

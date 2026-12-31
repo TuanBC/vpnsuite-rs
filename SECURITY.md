@@ -20,5 +20,6 @@ Only the latest version gets fixes.
 Members of the `vpnsuite` group are trusted to choose which VPN the computer uses, and so where its traffic goes. They are
 not trusted with root.
 
-Known limits: while paused, traffic is not protected, which is the purpose of pausing. With kernel WireGuard, packets are
+Known limits: a network can hand out routes that are more specific than the VPN's (known as TunnelVision) and so pull chosen
+addresses out of the tunnel; `vpnctl leak-check` does not look for that yet. While paused, traffic is not protected, which is the purpose of pausing. With kernel WireGuard, packets are
 handled in the kernel.

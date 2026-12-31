@@ -15,8 +15,8 @@ use crate::channel::{Channel, Listener, Reader};
 use crate::push::{HANDLED, Negotiation, WITHHELD};
 use crate::{BROWSER, ONE_TIME_CODE, PASSWORD_FORGOTTEN, REJECTED};
 use anyhow::{Context, Result};
-use std::collections::HashMap;
-use std::net::{IpAddr, ToSocketAddrs};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 #[cfg(windows)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -38,7 +38,7 @@ use zeroize::Zeroizing;
 /// OpenVPN connects to us before it does anything slow.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 /// The longest pause between two attempts. OpenVPN's own grows to minutes.
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(3);
 const STATS_INTERVAL: Duration = Duration::from_millis(250);
 /// Addresses to try, over all servers of a profile.
 const MAX_ADDRESSES: usize = 64;
@@ -50,8 +50,13 @@ const NOISE: &[&str] = &[
     "Pushed option removed by filter: ",
     "Note: --cipher is not set.",
     "WARNING: this configuration may cache passwords in memory",
+    "******** NOTE:  Please manually set the ",
     "NOTE: the current --script-security setting",
 ];
+/// Lines that begin like this mean that somebody else answered. "VERIFY OK" is
+/// followed by the certificate's name, so nothing else may count.
+const BAD_CERTIFICATE: &[&str] =
+    &["VERIFY ERROR: ", "VERIFY X509NAME ERROR: ", "VERIFY KU ERROR", "VERIFY EKU ERROR", "VERIFY nsCertType ERROR: "];
 const PUSH_REPLY: &str = "PUSH: Received control message: 'PUSH_REPLY";
 
 #[derive(Debug, Clone)]
@@ -133,6 +138,8 @@ struct Starting {
 }
 
 struct Launched {
+    /// Every server address in the configuration.
+    servers: Vec<IpAddr>,
     child: Child,
     channel: Channel,
 }
@@ -229,6 +236,9 @@ impl Starting {
 
     async fn launch(&mut self) -> Result<Launched, End> {
         let addresses = self.resolve().await?;
+        let mut servers: Vec<IpAddr> = addresses.values().flatten().copied().collect();
+        servers.sort();
+        servers.dedup();
         let config = render(&self.profile, &addresses);
         let Some(config) = config else {
             return failed("The server cannot be found or reached");
@@ -277,7 +287,7 @@ impl Starting {
                 // The same lines arrive through the channel from here on, but the
                 // pipe must not fill up.
                 tokio::spawn(async move { tokio::io::copy(&mut stdout.into_inner(), &mut tokio::io::sink()).await });
-                Ok(Launched { child, channel })
+                Ok(Launched { servers, child, channel })
             }
             Ok(Ok(None)) => {
                 early.iter().for_each(|line| self.log(redact(line)));
@@ -318,7 +328,9 @@ fn render(profile: &Profile, addresses: &HashMap<String, Vec<IpAddr>>) -> Option
 }
 
 fn is_cipher_name(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    !name.is_empty()
+        && name.len() <= 64
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// Everything that is not in the profile, and that it cannot override: later
@@ -408,6 +420,7 @@ struct Lines {
 /// makes it testable.
 struct State {
     events: EventSink,
+    servers: Vec<IpAddr>,
     credentials: Option<Credentials>,
     /// `auth-nocache`: use the password for the first connection only.
     forget: bool,
@@ -424,8 +437,8 @@ struct State {
     begun: bool,
     /// Do not wait before the next attempt.
     hurry: bool,
-    /// Report "connected" to this endpoint once the daemon has set up the tunnel.
-    connecting: Option<String>,
+    /// Report "connected" to this server once the daemon has set up the tunnel.
+    connecting: Option<SocketAddr>,
     stopping: bool,
 }
 
@@ -435,12 +448,15 @@ enum Action {
     Send(Zeroizing<String>),
     /// Ask the daemon to set up the tunnel.
     SetUp(Box<TunnelConfig>),
+    /// Before the next attempt: once connected, the daemon has withdrawn the
+    /// exception for every server but the one in use.
+    Protect(Vec<IpAddr>),
 }
 
 impl Session {
     fn new(starting: Starting, launched: Launched, credentials: Credentials) -> Self {
         let Starting { options, profile, events, inbox, next_id } = starting;
-        let Launched { child, channel } = launched;
+        let Launched { servers, child, channel } = launched;
         let (commands, mut queue) = mpsc::unbounded_channel::<Zeroizing<String>>();
         let mut writer = channel.writer;
         tokio::spawn(async move {
@@ -450,7 +466,7 @@ impl Session {
                 }
             }
         });
-        let state = State::new(&options.dev, &profile, credentials, events);
+        let state = State::new(&options.dev, &profile, servers, credentials, events);
         let session = Self {
             child,
             lines: Lines { reader: BufReader::new(channel.reader), buffer: Vec::new() },
@@ -473,8 +489,10 @@ impl Session {
     async fn run(mut self) -> Option<String> {
         let mut stats = tokio::time::interval(STATS_INTERVAL);
         let mut awaited = 0;
+        let mut protecting: HashSet<u64> = HashSet::new();
         loop {
-            let release = self.state.release;
+            // An address that cannot be protected fails to connect, no more.
+            let release = self.state.release.filter(|_| protecting.is_empty());
             tokio::select! {
                 line = read_message(&mut self.lines.reader, &mut self.lines.buffer) => {
                     let Ok(Some(line)) = line else { break };
@@ -487,11 +505,16 @@ impl Session {
                             self.next_id += 1;
                             (self.state.events)(BackendEvent::Tunnel { id: awaited, config });
                         }
+                        Some(Action::Protect(servers)) => for ip in servers {
+                            protecting.insert(self.next_id);
+                            (self.state.events)(BackendEvent::Protect { id: self.next_id, ip });
+                            self.next_id += 1;
+                        }
                     }
                 }
                 request = self.inbox.recv() => match request {
                     Some(Request::Ack(id, ok)) if id == awaited => self.state.set_up(ok),
-                    Some(Request::Ack(..)) => {}
+                    Some(Request::Ack(id, _)) => { protecting.remove(&id); }
                     Some(Request::Reconnect) => {
                         if self.state.reconnect() {
                             self.send("signal SIGUSR1");
@@ -523,9 +546,10 @@ impl Session {
 }
 
 impl State {
-    fn new(dev: &str, profile: &Profile, credentials: Credentials, events: EventSink) -> Self {
+    fn new(dev: &str, profile: &Profile, servers: Vec<IpAddr>, credentials: Credentials, events: EventSink) -> Self {
         Self {
             events,
+            servers,
             credentials: Some(credentials),
             forget: profile.has("auth-nocache"),
             negotiation: Negotiation::new(dev, profile),
@@ -566,7 +590,11 @@ impl State {
             if self.forget {
                 self.credentials = None;
             }
-            self.emit(BackendEvent::Connected { endpoint, transport: self.transport.clone() });
+            self.emit(BackendEvent::Connected {
+                endpoint: endpoint.to_string(),
+                transport: self.transport.clone(),
+                servers: vec![endpoint.ip()],
+            });
         }
     }
 
@@ -604,7 +632,7 @@ impl State {
             "LOG" => self.log(text),
             "STATE" => return self.openvpn_state(text),
             "PASSWORD" => return self.password(text),
-            "HOLD" => self.hold(text),
+            "HOLD" => return self.hold(text),
             "FATAL" => {
                 let text = redact(text);
                 self.emit(BackendEvent::Log(format!("Fatal: {text}")));
@@ -620,7 +648,7 @@ impl State {
         None
     }
 
-    fn hold(&mut self, text: &str) {
+    fn hold(&mut self, text: &str) -> Option<Action> {
         let wanted = text
             .rsplit(':')
             .next()
@@ -632,6 +660,7 @@ impl State {
             self.lost();
         }
         self.release = Some(Instant::now() + if first || hurry { Duration::ZERO } else { wanted });
+        (!first).then(|| Action::Protect(self.servers.clone()))
     }
 
     /// The connection is gone. Routes stay, so traffic is held.
@@ -666,21 +695,31 @@ impl State {
                 }
             }
         }
-        if let Some((_, rest)) = text.split_once("Data Channel: cipher '")
+        // Servers influence parts of many lines, so only accept the exact form
+        // and position in which OpenVPN writes these.
+        if let Some(rest) = text.strip_prefix("Data Channel: cipher '")
             && let Some((cipher, _)) = rest.split_once('\'')
+            && is_cipher_name(cipher)
         {
             self.emit(BackendEvent::Cipher { data: Some(cipher.to_owned()), control: None });
         }
-        if let Some((_, rest)) = text.split_once("Control Channel: ")
+        if let Some(rest) = text.strip_prefix("Control Channel: TLSv")
             && let Some((_, rest)) = rest.split_once(", cipher ")
+            && let Some((version, cipher)) = rest.split(',').next().and_then(|c| c.split_once(' '))
+            && [version, cipher].into_iter().all(is_cipher_name)
         {
-            // "TLSv1.3 TLS_AES_256_GCM_SHA384"
-            let cipher = rest.split(',').next().map(str::to_owned);
-            self.emit(BackendEvent::Cipher { data: None, control: cipher });
+            self.emit(BackendEvent::Cipher { data: None, control: Some(format!("{cipher} {version}")) });
         }
-        if let Some((protocol, _)) = text.split_once(" link remote: ") {
+        if let Some((protocol, _)) = text.split_once(" link remote: [AF_INET") {
             // "UDPv4" or "TCPv4_CLIENT"
-            self.transport = protocol.split('_').next().unwrap_or(protocol).to_owned();
+            let protocol = protocol.split('_').next().unwrap_or_default();
+            if ["UDPv4", "UDPv6", "TCPv4", "TCPv6"].contains(&protocol) {
+                protocol.clone_into(&mut self.transport);
+            }
+        }
+        if BAD_CERTIFICATE.iter().any(|b| text.starts_with(b)) {
+            // OpenVPN would try again forever and never say why.
+            self.fail("The server's certificate is not the right one", false);
         }
     }
 
@@ -703,9 +742,11 @@ impl State {
                     self.fail("OpenVPN could not set up the tunnel", false);
                     return None;
                 };
-                let (ip, port) = (field(4), field(5));
-                self.connecting =
-                    Some(if ip.contains(':') { format!("[{ip}]:{port}") } else { format!("{ip}:{port}") });
+                let (Ok(ip), Ok(port)) = (field(4).parse(), field(5).parse()) else {
+                    self.fail("OpenVPN did not say which server it is connected to", false);
+                    return None;
+                };
+                self.connecting = Some(SocketAddr::new(ip, port));
                 return Some(Action::SetUp(Box::new(config)));
             }
             _ => return None,
@@ -821,7 +862,8 @@ mod tests {
         };
         let seen = Seen::default();
         let sink = seen.clone();
-        (State::new("tun", &profile, credentials, Arc::new(move |e| sink.lock().unwrap().push(e))), seen)
+        let servers = vec!["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()];
+        (State::new("tun", &profile, servers, credentials, Arc::new(move |e| sink.lock().unwrap().push(e))), seen)
     }
 
     fn sent(action: Option<Action>) -> String {
@@ -845,7 +887,7 @@ mod tests {
         let Some(Action::SetUp(config)) = s.line(CONNECTED) else { panic!() };
         assert!(config.full_ipv4);
         let connected = || {
-            seen.lock().unwrap().iter().any(|e| matches!(e, BackendEvent::Connected { endpoint, transport } if endpoint == "192.0.2.1:1194" && transport == "UDPv4"))
+            seen.lock().unwrap().iter().any(|e| matches!(e, BackendEvent::Connected { endpoint, transport, servers } if servers.len() == 1 && endpoint == "192.0.2.1:1194" && transport == "UDPv4"))
         };
         assert!(!connected());
         s.set_up(true);
@@ -920,9 +962,11 @@ mod tests {
     #[tokio::test]
     async fn waits_between_attempts_but_not_for_minutes() {
         let (mut s, _) = state("");
-        s.line(">HOLD:Waiting for hold release:0");
+        assert!(s.line(">HOLD:Waiting for hold release:0").is_none());
         assert!(s.release.take().unwrap() <= Instant::now());
-        s.line(">HOLD:Waiting for hold release:300");
+        // The daemon protects only the server in use, and the next may be another.
+        let Some(Action::Protect(servers)) = s.line(">HOLD:Waiting for hold release:300") else { panic!() };
+        assert_eq!(servers.len(), 2);
         let wait = s.release.unwrap() - Instant::now();
         assert!(wait > MAX_RETRY_DELAY / 2 && wait <= MAX_RETRY_DELAY);
         // The network is back: no need to wait, nor to restart anything.
@@ -948,6 +992,35 @@ mod tests {
         }
         let text = format!("{:?}", seen.lock().unwrap());
         assert!(!text.contains("S3CRET") && text.contains("ping 1"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_server_cannot_forge_the_cipher() {
+        let (mut s, seen) = state("");
+        let mut found = |text: &str| {
+            s.line(&format!(">LOG:1,,{text}"));
+            let mut seen = seen.lock().unwrap();
+            let find = |e| if let BackendEvent::Cipher { data, control } = e { data.or(control) } else { None };
+            seen.drain(..).find_map(find)
+        };
+        let control = "Control Channel: TLSv1.3, cipher TLSv1.3 TLS_AES_256_GCM_SHA384, peer certificate: 256 bits";
+        assert_eq!(found(control).unwrap(), "TLS_AES_256_GCM_SHA384 TLSv1.3");
+        assert_eq!(found("Data Channel: cipher 'AES-256-GCM', peer-id: 0").unwrap(), "AES-256-GCM");
+        assert_eq!(found("Data Channel: cipher 'x y', peer-id: 0"), None);
+        assert_eq!(found(&format!("VERIFY OK: depth=0, CN={control}")), None);
+        assert_eq!(
+            found("PUSH: Received control message: 'PUSH_REPLY,setenv-safe y Data Channel: cipher 'FAKE''"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrong_certificate_ends_the_session() {
+        let (mut s, seen) = state("");
+        s.line(">LOG:1,,VERIFY OK: depth=0, CN=VERIFY ERROR: x");
+        assert!(failures(&seen).is_empty());
+        s.line(">LOG:1,,VERIFY ERROR: depth=0, error=self-signed certificate: CN=rogue");
+        assert!(!failures(&seen)[0].credentials);
     }
 
     #[test]

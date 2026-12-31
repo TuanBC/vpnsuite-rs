@@ -15,9 +15,11 @@ cargo build --release
 cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 cargo check -p vpnctl -p vpn-gui --target x86_64-pc-windows-gnu   # the daemon is Linux-only so far
 tests/integration.sh                          # root; all groups in parallel, about 30 s
-tests/integration.sh network                  # one group: basics, pause, network, crash, ipv6
+tests/integration.sh network                  # one group: basics, pause, network, crash, attacks, ipv6, wireguard
 packaging/linux/build-deb.sh                  # dist/vpnsuite_*.deb
+scripts/package.sh                            # all files of a release, in dist/release
 KERNEL_DIR=... tests/vm.sh tests/integration.sh ipv6                                         # IPv6 in a VM
+KERNEL_DIR=... tests/vm.sh tests/integration.sh wireguard                                    # and WG_DRIVER=userspace
 KERNEL_DIR=... PREPARE=tests/package-prepare.sh tests/vm.sh --systemd tests/package.sh       # installed package
 ```
 
@@ -38,10 +40,14 @@ with its reason. A scanner that covered nothing must fail, never pass.
   re-rendered from the allowlist in `protocol/src/profile.rs`; never pass on original text. A directive that can name a file,
   load code or run a command must not be added. WireGuard `PreUp`/`PostUp`-style hooks are never run.
 - **Secrets stay out of logs, `Debug`, errors, IPC replies and exports.** Wrap them in `protocol::Secret`.
-- **Fail closed.** A lost connection keeps tunnel routes in place. Only Pause and Disconnect open direct access.
+- **Fail closed.** Only Pause and Disconnect open direct access. A lost connection keeps the tunnel's routes; a session that
+  ends by itself leaves the state Blocked. Every tunnel route has an `Unreachable` one behind it.
+- **What a server or profile can influence is hostile**, also as text: pass it through `protocol::printable` before anybody
+  reads it, limit its size, and never search it for facts.
 - **Pause never ends the session** and never causes another sign-in.
+- **Helpers run without privileges** and give them up before they read any input.
 - **The daemon runs on one thread.** The engine is killed when the thread that spawned it ends.
-- **Only delete our own routes**: metric 57, protocol 157.
+- **Only delete our own routes**: metric 57 or 58, protocol 157.
 
 ## Conventions
 
@@ -52,3 +58,4 @@ with its reason. A scanner that covered nothing must fail, never pass.
   check to make it pass.
 - Say what was not tested. Windows code that only compiles is "built", not "done".
 - No OpenVPN or WireGuard logos. Keep the trademark notices.
+- Releases: `docs/RELEASING.md`. `main` only changes through pull requests.

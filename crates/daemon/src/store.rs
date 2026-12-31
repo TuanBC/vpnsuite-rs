@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use vpnsuite_backend_wireguard::Config as WireGuardConfig;
 use vpnsuite_core_net::write_atomic;
-use vpnsuite_protocol::profile::Profile as OpenVpnProfile;
-use vpnsuite_protocol::{ProfileInfo, ProfileKind};
+use vpnsuite_protocol::profile::{MAX_PROFILE_BYTES, Profile as OpenVpnProfile};
+use vpnsuite_protocol::{ProfileInfo, ProfileKind, printable};
 
-const MAX_PROFILES: usize = 500;
+const MAX_PROFILES: usize = 200;
 
 #[derive(Serialize, Deserialize)]
 struct Stored {
@@ -29,6 +29,7 @@ impl Profile {
                 let (profile, warnings) = OpenVpnProfile::parse(text)?;
                 (Self::OpenVpn(profile), warnings)
             }
+            ProfileKind::WireGuard if text.len() > MAX_PROFILE_BYTES => bail!("the profile is too large"),
             ProfileKind::WireGuard => {
                 let (config, warnings) = WireGuardConfig::parse(text).map_err(anyhow::Error::msg)?;
                 (Self::WireGuard(config), warnings)
@@ -46,6 +47,8 @@ impl Profile {
 
 pub struct Store {
     dir: PathBuf,
+    /// Read once: clients ask for the list often, and parsing takes time.
+    known: Vec<ProfileInfo>,
 }
 
 fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
@@ -79,7 +82,21 @@ fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
 impl Store {
     pub fn open(dir: PathBuf) -> Result<Self> {
         crate::platform::make_private(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-        Ok(Self { dir })
+        let mut store = Self { dir, known: Vec::new() };
+        let files = std::fs::read_dir(&store.dir)?.flatten();
+        let ids: Vec<String> = files.filter_map(|f| f.path().file_stem()?.to_str().map(str::to_owned)).collect();
+        for id in ids {
+            match store.load(&id) {
+                Ok((info, _)) => store.known.push(info),
+                Err(e) => eprintln!("skipping profile {id}: {e:#}"),
+            }
+        }
+        store.sort();
+        Ok(store)
+    }
+
+    fn sort(&mut self) {
+        self.known.sort_by(|a, b| (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id)));
     }
 
     /// Ids come from clients: only accept the form [`Self::import`] creates.
@@ -97,37 +114,38 @@ impl Store {
         Ok((info(id, &stored.name, &profile), profile))
     }
 
-    /// Profiles sorted by name. Unreadable files are skipped.
+    /// Profiles sorted by name.
     pub fn list(&self) -> Vec<ProfileInfo> {
-        let files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
-        let ids = files.filter_map(|f| f.path().file_stem()?.to_str().map(str::to_owned));
-        let mut all: Vec<_> = ids.filter_map(|id| Some(self.load(&id).ok()?.0)).collect();
-        all.sort_by(|a, b| (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id)));
-        all
+        self.known.clone()
     }
 
-    pub fn import(&self, name: &str, config: &str) -> Result<(ProfileInfo, Vec<String>)> {
-        let name: String = name.chars().filter(|c| !c.is_control()).take(100).collect();
+    pub fn import(&mut self, name: &str, config: &str) -> Result<(ProfileInfo, Vec<String>)> {
+        let name: String = printable(name).chars().take(100).collect();
         let name = name.trim();
         if name.is_empty() {
             bail!("the profile needs a name");
         }
         let (profile, warnings) = Profile::parse(config)?;
-        let existing = self.list();
-        if existing.iter().any(|p| p.name == name) {
+        if self.known.iter().any(|p| p.name == name) {
             bail!("a profile named \"{name}\" already exists");
         }
-        if existing.len() >= MAX_PROFILES {
+        if self.known.len() >= MAX_PROFILES {
             bail!("too many profiles");
         }
         let id = random_id()?;
         let stored = Stored { name: name.to_owned(), config: profile.render() };
         write_atomic(&self.path(&id)?, &serde_json::to_vec(&stored)?, 0o600)?;
-        Ok((info(&id, name, &profile), warnings))
+        let info = info(&id, name, &profile);
+        self.known.push(info.clone());
+        self.sort();
+        let warnings = warnings.iter().map(|w| printable(w)).collect();
+        Ok((info, warnings))
     }
 
-    pub fn remove(&self, id: &str) -> Result<()> {
-        std::fs::remove_file(self.path(id)?).context("no such profile")
+    pub fn remove(&mut self, id: &str) -> Result<()> {
+        std::fs::remove_file(self.path(id)?).context("no such profile")?;
+        self.known.retain(|p| p.id != id);
+        Ok(())
     }
 }
 
@@ -146,7 +164,7 @@ mod tests {
     #[test]
     fn import_list_remove() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("profiles")).unwrap();
+        let mut store = Store::open(dir.path().join("profiles")).unwrap();
         let (b, warnings) = store.import("b\n", "client\nremote h 443 tcp-client\nup /x\nauth-user-pass\n").unwrap();
         store.import("A", "client\nremote h\n").unwrap();
         assert_eq!(warnings, ["ignored: up"]);
@@ -159,5 +177,6 @@ mod tests {
         }
         store.remove(&b.id).unwrap();
         assert_eq!(store.list().len(), 1);
+        assert_eq!(Store::open(dir.path().join("profiles")).unwrap().list(), store.list());
     }
 }

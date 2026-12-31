@@ -317,17 +317,24 @@ int open_tun(const char *dev)
 
 // Become an ordinary user for good. Everything after this point handles data
 // from the network, so a flaw there must not lead to root.
-bool drop_privileges(const char *uid_text, const char *gid_text)
+// Returns the step that failed, or nullptr.
+const char *drop_privileges(const char *uid_text, const char *gid_text)
 {
     const long uid = std::strtol(uid_text, nullptr, 10);
     const long gid = std::strtol(gid_text, nullptr, 10);
     if (uid <= 0 || gid <= 0)
-        return false;
-    return ::setgroups(0, nullptr) == 0
-           && ::setresgid(gid, gid, gid) == 0
-           && ::setresuid(uid, uid, uid) == 0 // also clears all capabilities
-           && ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-           && ::setuid(0) != 0; // there must be no way back
+        return "account";
+    if (::setgroups(0, nullptr) != 0)
+        return "setgroups";
+    if (::setresgid(gid, gid, gid) != 0)
+        return "setresgid";
+    if (::setresuid(uid, uid, uid) != 0) // also clears all capabilities
+        return "setresuid";
+    if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+        return "no_new_privs";
+    if (::setuid(0) == 0)
+        return "still able to become root";
+    return nullptr;
 }
 
 bool read_command(Json::Value &out)
@@ -406,7 +413,13 @@ int run(const std::string &dev, int tun_fd)
         }
         stopping = true;
         acks.close();
-        client.stop(); })
+        // The core forgets a stop that comes before the session has begun, so
+        // repeat it until the process ends.
+        for (;;)
+        {
+            client.stop();
+            std::this_thread::sleep_for(100ms);
+        } })
         .detach();
 
     std::thread([&]
@@ -458,9 +471,9 @@ int main(int argc, char *argv[])
     const int tun_fd = open_tun(argv[1]);
     if (tun_fd < 0)
         return 1;
-    if (!drop_privileges(argv[2], argv[3]))
+    if (const char *step = drop_privileges(argv[2], argv[3]))
     {
-        emit_exit(true, "cannot give up root privileges");
+        emit_exit(true, std::string("cannot give up root privileges: ") + step + ": " + std::strerror(errno));
         return 1;
     }
     // Changing the user resets both of these. Die with the daemon, even if it is

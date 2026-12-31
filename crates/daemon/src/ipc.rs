@@ -1,16 +1,21 @@
-//! Serves clients on the local socket.
+//! Serves clients on the local socket, or on the named pipe under Windows.
 
 use crate::controller::Msg;
 use anyhow::Result;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
-use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use vpnsuite_protocol::transport::{read_message, write_message};
 use vpnsuite_protocol::{Command, Event, Reply, Request, ServerMsg};
 use zeroize::Zeroize;
 
-const MAX_CLIENTS: usize = 32;
+const MAX_CLIENTS: usize = 128;
+/// So that one user cannot lock the others out.
+const MAX_CLIENTS_PER_USER: usize = 16;
+/// Clients that only ask questions have no reason to stay longer.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
@@ -59,6 +64,7 @@ async fn serve<S: AsyncRead + AsyncWrite>(stream: S, hub: Hub) -> std::io::Resul
                 };
                 write(&mut writer, &ServerMsg::Reply { id, reply }).await?;
             }
+            () = tokio::time::sleep(IDLE_TIMEOUT), if events.is_none() => return Ok(()),
             event = next_event(&mut events) => {
                 let Some(event) = event else { return Ok(()) };
                 write(&mut writer, &ServerMsg::Event { event }).await?;
@@ -67,11 +73,54 @@ async fn serve<S: AsyncRead + AsyncWrite>(stream: S, hub: Hub) -> std::io::Resul
     }
 }
 
-#[cfg(unix)]
-pub type Listener = tokio::net::UnixListener;
+/// Identifies the user behind a connection.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum UserId {
+    #[cfg(unix)]
+    Uid(u32),
+    #[cfg(windows)]
+    Sid(String),
+    /// The system does not tell. All of these share one allowance.
+    #[cfg(any(windows, test))]
+    Unknown,
+}
 
-fn spawn<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, hub: &Hub, slots: &Arc<Semaphore>) {
-    if let Ok(slot) = slots.clone().try_acquire_owned() {
+/// Open connections by user.
+type Users = Arc<Mutex<HashMap<UserId, usize>>>;
+
+/// Counts a connection for as long as it exists.
+struct Slot {
+    users: Users,
+    user: UserId,
+}
+
+impl Slot {
+    fn take(users: &Users, user: UserId) -> Option<Self> {
+        let mut counts = users.lock().unwrap_or_else(PoisonError::into_inner);
+        if counts.values().sum::<usize>() >= MAX_CLIENTS
+            || counts.get(&user).is_some_and(|n| *n >= MAX_CLIENTS_PER_USER)
+        {
+            return None;
+        }
+        *counts.entry(user.clone()).or_default() += 1;
+        Some(Self { users: users.clone(), user })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut counts = self.users.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = counts.get_mut(&self.user) {
+            *n -= 1;
+            if *n == 0 {
+                counts.remove(&self.user);
+            }
+        }
+    }
+}
+
+fn spawn<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, user: UserId, hub: &Hub, users: &Users) {
+    if let Some(slot) = Slot::take(users, user) {
         let hub = hub.clone();
         tokio::spawn(async move {
             let _ = serve(stream, hub).await;
@@ -80,51 +129,84 @@ fn spawn<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, hub: &Hub, slots
     }
 }
 
-/// Bind the socket. Only root and members of `group` may connect.
 #[cfg(unix)]
-pub fn bind(path: &std::path::Path, group: &str) -> Result<Listener> {
+pub use unix::{Listener, bind, listen};
+#[cfg(windows)]
+pub use windows::{Listener, bind, listen};
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
     use anyhow::Context;
     use std::os::unix::fs::{PermissionsExt, chown};
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
-    // Nobody may connect before the group is set below.
-    let old = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o177));
-    let listener = tokio::net::UnixListener::bind(path);
-    rustix::process::umask(old);
-    let listener = listener.with_context(|| format!("cannot listen on {}", path.display()))?;
-    if let Some(gid) = group_id(group) {
-        chown(path, None, Some(gid))?;
-        std::fs::set_permissions(path, PermissionsExt::from_mode(0o660))?;
-    } else {
-        eprintln!("group \"{group}\" does not exist: only root can control the VPN");
-    }
-    Ok(listener)
-}
+    use tokio::net::UnixListener;
 
-#[cfg(unix)]
-fn group_id(name: &str) -> Option<u32> {
-    let text = std::fs::read_to_string("/etc/group").ok()?;
-    text.lines().find_map(|l| {
-        let mut f = l.split(':');
-        (f.next() == Some(name)).then(|| f.nth(1)?.parse().ok())?
-    })
-}
+    pub type Listener = UnixListener;
 
-#[cfg(unix)]
-pub async fn listen(listener: Listener, hub: Hub) -> Result<()> {
-    let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
-    loop {
-        match listener.accept().await {
-            Ok((stream, _)) => spawn(stream, &hub, &slots),
-            Err(e) => {
-                eprintln!("accept: {e}");
-                tokio::time::sleep(Duration::from_millis(200)).await; // out of descriptors
+    /// Bind the socket. Only root and members of `group` may connect.
+    pub fn bind(path: &std::path::Path, group: &str) -> Result<Listener> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        // Nobody may connect before the group is set below.
+        let old = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o177));
+        let listener = UnixListener::bind(path);
+        rustix::process::umask(old);
+        let listener = listener.with_context(|| format!("cannot listen on {}", path.display()))?;
+        if let Some(gid) = group_id(group) {
+            chown(path, None, Some(gid))?;
+            std::fs::set_permissions(path, PermissionsExt::from_mode(0o660))?;
+        } else {
+            eprintln!("group \"{group}\" does not exist: only root can control the VPN");
+        }
+        Ok(listener)
+    }
+
+    fn group_id(name: &str) -> Option<u32> {
+        let text = std::fs::read_to_string("/etc/group").ok()?;
+        text.lines().find_map(|l| {
+            let mut f = l.split(':');
+            (f.next() == Some(name)).then(|| f.nth(1)?.parse().ok())?
+        })
+    }
+
+    pub async fn listen(listener: Listener, hub: Hub) -> Result<()> {
+        let users = Users::default();
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let Ok(peer) = stream.peer_cred() else { continue };
+                    spawn(stream, UserId::Uid(peer.uid()), &hub, &users);
+                }
+                Err(e) => {
+                    eprintln!("accept: {e}");
+                    tokio::time::sleep(Duration::from_millis(200)).await; // out of descriptors
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_user_cannot_take_every_connection() {
+        #[cfg(unix)]
+        let (me, other) = (UserId::Uid(1000), UserId::Unknown);
+        #[cfg(windows)]
+        let (me, other) = (UserId::Sid("S-1-5-21-1".into()), UserId::Unknown);
+        let users = Users::default();
+        let mine: Vec<_> = (0..MAX_CLIENTS_PER_USER).map(|_| Slot::take(&users, me.clone()).unwrap()).collect();
+        assert!(Slot::take(&users, me.clone()).is_none());
+        assert!(Slot::take(&users, other).is_some());
+        drop(mine);
+        assert!(Slot::take(&users, me).is_some());
+        assert!(users.lock().unwrap().is_empty());
     }
 }

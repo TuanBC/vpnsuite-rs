@@ -157,11 +157,11 @@ impl Backend for System {
     fn routes(&self, ipv6: bool) -> Result<Vec<KernelRoute>> {
         self.0.routes(ipv6)
     }
-    fn put_route(&mut self, route: &Route) -> Result<()> {
-        self.0.put_route(route)
+    fn put_routes(&mut self, routes: &[Route]) -> Result<()> {
+        self.0.put_routes(routes)
     }
-    fn del_route(&mut self, route: &Route) -> Result<()> {
-        self.0.del_route(route)
+    fn del_routes(&mut self, routes: &[Route]) -> Result<()> {
+        self.0.del_routes(routes)
     }
     fn delete_interface(&mut self, dev: &str) -> Result<()> {
         self.0.delete_interface(dev)

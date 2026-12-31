@@ -118,7 +118,11 @@ impl Ui {
                     self.show_details();
                 }
             }
-            ToUi::Event(Event::Logs(lines)) => self.add_logs(lines),
+            ToUi::Event(Event::Logs(lines)) => {
+                // Those that came with the snapshot may be sent again.
+                let last = self.held_back.last().or(self.logs.back()).map_or(0, |l| l.seq);
+                self.add_logs(lines.into_iter().filter(|l| l.seq > last).collect());
+            }
             ToUi::Event(Event::Profiles(profiles)) => self.set_profiles(profiles),
             ToUi::Error(message) => {
                 self.state().set_error(message.into());
@@ -159,6 +163,7 @@ impl Ui {
             State::Paused => Phase::Paused,
             State::Reconnecting => Phase::Reconnecting,
             State::Disconnecting => Phase::Disconnecting,
+            State::Blocked => Phase::Blocked,
         });
         state.set_detail(status.detail.as_str().into());
         state.set_pause_timed(status.pause_remaining_secs.is_some());
@@ -173,7 +178,8 @@ impl Ui {
             self.samples.clear();
         }
         // A rejected password: ask again instead of only showing an error.
-        let ended = self.status.state != State::Disconnected && status.state == State::Disconnected;
+        let over = |s: State| matches!(s, State::Disconnected | State::Blocked);
+        let ended = !over(self.status.state) && over(status.state);
         let retry = self.profiles.iter().find(|p| Some(&p.id) == self.status.profile_id.as_ref());
         match (&status.last_error, retry) {
             (Some(error), Some(profile)) if ended && status.auth_failed => {
@@ -187,6 +193,7 @@ impl Ui {
         if let Some(tray) = &self.tray {
             tray.set_status(state.get_phase_name());
             tray.set_can_pause(matches!(status.state, State::Connected | State::Reconnecting));
+            tray.set_blocked(status.state == State::Blocked);
             tray.set_can_resume(status.state == State::Paused);
             tray.set_can_disconnect(!matches!(status.state, State::Disconnected | State::Disconnecting));
         }
@@ -301,6 +308,7 @@ fn details(status: &Status, handshake_secs: Option<u64>) -> Vec<DetailRow> {
         ("Interface", Some(d.interface.clone())),
         ("Mode", Some(if d.full_tunnel { "All traffic" } else { "Only the routes below" }.into())),
         ("Routes", Some(d.routes.join("\n"))),
+        ("Outside the VPN", Some(d.excluded.join("\n"))),
     ];
     rows.into_iter()
         .filter_map(|(label, value)| {
@@ -343,6 +351,13 @@ fn wire(window: &AppWindow) {
             state.set_password(SharedString::new());
             state.set_passphrase(SharedString::new());
             state.set_asking(false);
+        });
+    });
+    state.on_reconnect(|| {
+        act(|ui| {
+            if let Some(profile) = ui.profiles.iter().find(|p| Some(&p.id) == ui.status.profile_id.as_ref()) {
+                ui.request(ToLink::Connect(profile.clone()));
+            }
         });
     });
     state.on_disconnect(|| act(|ui| ui.send(Command::Disconnect)));
