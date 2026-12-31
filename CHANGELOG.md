@@ -36,3 +36,5 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - Profiles that ask for a server check that cannot be made, or for a certificate that cannot be used, are refused instead
   of connecting without it.
 - Windows programs are built with Control Flow Guard and marked compatible with CET shadow stacks.
+- What the OpenVPN engine sends the service is limited in line length and in what may wait to be processed, so that an
+  engine gone wild cannot use up the service's memory.

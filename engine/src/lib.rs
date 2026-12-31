@@ -208,6 +208,56 @@ struct Helper {
     process: platform::Process,
 }
 
+/// Longest line accepted from the engine. A tunnel configuration with thousands
+/// of routes stays well below it.
+const MAX_LINE: usize = 1024 * 1024;
+/// Longest text passed on from a log line or an event.
+const MAX_TEXT: usize = 16 * 1024;
+
+/// The next line of `reader`, without holding more than `max` bytes of it. What
+/// is longer is skipped to its end, and reported in its place. Bytes that are
+/// not UTF-8 are replaced.
+async fn next_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R, max: usize) -> io::Result<Option<String>> {
+    let mut line = Vec::new();
+    let mut overlong = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() && line.is_empty() && !overlong {
+            return Ok(None);
+        }
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let part = &chunk[..end.unwrap_or(chunk.len())];
+        overlong |= part.len() > max - line.len();
+        if overlong {
+            line.clear();
+        } else {
+            line.extend_from_slice(part);
+        }
+        let done = end.is_some() || chunk.is_empty();
+        let used = end.map_or(chunk.len(), |i| i + 1);
+        reader.consume(used);
+        if done {
+            break;
+        }
+    }
+    if overlong {
+        return Ok(Some(format!("a line of the engine was longer than {max} bytes and was dropped")));
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+}
+
+fn shorten(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let end = (0..=max).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+        text.truncate(end);
+        text.push_str(" [shortened]");
+    }
+    text
+}
+
 /// Handle to a session. Methods only send a request and return at once; after the
 /// session has ended they do nothing. Dropping it ends the engine.
 pub struct Engine {
@@ -226,8 +276,8 @@ impl Engine {
         for stream in output {
             let tx = lines_tx.clone();
             tokio::spawn(async move {
-                let mut reader = BufReader::new(stream).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
+                let mut reader = BufReader::new(stream);
+                while let Ok(Some(line)) = next_line(&mut reader, MAX_LINE).await {
                     let _ = tx.send(line).await;
                 }
             });
@@ -453,8 +503,8 @@ pub fn fuzz_line(line: &str) {
 
 fn parse(line: &str) -> Vec<Event> {
     match serde_json::from_str(line) {
-        Ok(Wire::Log { text }) => log(text),
-        Ok(Wire::Event { name, info, fatal }) => progress(&name, &info, fatal),
+        Ok(Wire::Log { text }) => log(shorten(text, MAX_TEXT)),
+        Ok(Wire::Event { name, info, fatal }) => progress(&shorten(name, 100), &shorten(info, MAX_TEXT), fatal),
         Ok(Wire::Protect { id, ip }) => vec![Event::Protect { id, ip }],
         Ok(Wire::Tun { id, dev, config }) => {
             vec![Event::Tunnel { id, settings: Box::new(tunnel_settings(dev, *config)) }]
@@ -468,7 +518,7 @@ fn parse(line: &str) -> Vec<Event> {
         }
         Ok(Wire::Exit { error, message }) => vec![Event::Exit(error.then_some(message))],
         Err(_) if line.trim().is_empty() => vec![],
-        Err(_) => vec![Event::Log(line.to_owned())],
+        Err(_) => vec![Event::Log(shorten(line.to_owned(), MAX_TEXT))],
     }
 }
 
@@ -663,6 +713,33 @@ mod tests {
     fn unstructured_output_becomes_a_log_line() {
         assert!(matches!(&parse("terminate called")[..], [Event::Log(l)] if l == "terminate called"));
         assert!(parse("").is_empty());
+    }
+
+    #[tokio::test]
+    async fn endless_lines_are_dropped_and_texts_shortened() {
+        let long = "x".repeat(100);
+        let input = format!("one\r\n{long}\ntwo\n\nbad \u{fffd}\n{long}");
+        let mut bytes = input.into_bytes();
+        bytes.extend_from_slice(b"\n\xff\nlast");
+        // A small buffer, so that lines arrive in pieces.
+        let mut reader = BufReader::with_capacity(7, &bytes[..]);
+        let mut lines = Vec::new();
+        while let Some(line) = next_line(&mut reader, 10).await.unwrap() {
+            lines.push(line);
+        }
+        let dropped = "a line of the engine was longer than 10 bytes and was dropped";
+        assert_eq!(lines, ["one", dropped, "two", "", "bad \u{fffd}", dropped, "\u{fffd}", "last"]);
+
+        let huge = "é".repeat(MAX_TEXT);
+        let [Event::Log(text)] = &parse(&huge)[..] else { panic!() };
+        assert!(text.len() < MAX_TEXT + 20 && text.ends_with("[shortened]"));
+        let line = serde_json::json!({"t": "event", "name": "INFO", "info": huge, "fatal": true}).to_string();
+        let texts = parse(&line).into_iter().map(|e| match e {
+            Event::Log(t) => t.len(),
+            Event::Fatal(f) => f.message.len(),
+            _ => 0,
+        });
+        assert!(texts.max().unwrap() < MAX_TEXT + 100);
     }
 
     #[test]

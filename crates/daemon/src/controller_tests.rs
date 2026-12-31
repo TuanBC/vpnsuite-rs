@@ -398,16 +398,24 @@ fn a_connect_that_takes_too_long_is_stopped() {
 }
 
 #[test]
-fn a_flood_of_log_lines_is_bounded() {
-    let mut lab = Lab::new();
-    lab.connected();
-    let before = lab.c.waiting_logs.load(Ordering::Relaxed);
-    assert_eq!(before, 0);
-    for i in 0..20_000 {
-        lab.c.waiting_logs.fetch_add(1, Ordering::Relaxed);
-        lab.event(BackendEvent::Log(format!("line {i}")));
-    }
-    assert_eq!(lab.c.waiting_logs.load(Ordering::Relaxed), 0);
+fn a_flood_of_events_is_bounded() {
+    let waiting = Waiting::default();
+    let log = BackendEvent::Log("line".into());
+    let admitted = (0..20_000).filter(|_| waiting.admit(&log)).count();
+    assert_eq!(admitted, MAX_WAITING_LOGS);
+    // Other events still get through, up to a limit of their own.
+    let protect = BackendEvent::Protect { id: 1, ip: Ipv4Addr::LOCALHOST.into() };
+    assert_eq!((0..5000).filter(|_| waiting.admit(&protect)).count(), MAX_WAITING_EVENTS);
+    assert!(waiting.admit(&BackendEvent::Exit(None)), "the end of a session is always heard");
+    (0..admitted).for_each(|_| waiting.done(&log));
+    (0..MAX_WAITING_EVENTS).for_each(|_| waiting.done(&protect));
+    waiting.done(&BackendEvent::Exit(None));
+    assert_eq!(waiting.logs.bytes.load(Ordering::Relaxed) + waiting.events.bytes.load(Ordering::Relaxed), 0);
+
+    // Long lines run out of bytes before they run out of places.
+    let long = BackendEvent::Log("x".repeat(64 * 1024));
+    let admitted = (0..MAX_WAITING_LOGS).filter(|_| waiting.admit(&long)).count();
+    assert!(admitted * 64 * 1024 <= MAX_WAITING_BYTES && admitted > 10, "{admitted}");
 }
 
 // Connecting again from Blocked must never open traffic.

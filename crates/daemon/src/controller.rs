@@ -29,7 +29,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const ROLLBACK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// What may wait to be processed, so that an engine gone wild cannot fill the
+/// memory: log lines and other events separately, so that a flood of lines does
+/// not push out the events a connection needs.
 const MAX_WAITING_LOGS: usize = 5000;
+const MAX_WAITING_EVENTS: usize = 1000;
+const MAX_WAITING_BYTES: usize = 4 * 1024 * 1024;
 const LOG_FLUSH_DELAY: Duration = Duration::from_millis(100);
 
 /// Public resolvers, used only to ask the kernel which way it would route.
@@ -114,6 +119,79 @@ impl Tunnels for Programs {
     }
 }
 
+/// Count and size of what waits in the channel.
+#[derive(Default)]
+struct Queue {
+    count: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
+impl Queue {
+    /// Whether there is room. If so, `size` is taken.
+    fn take(&self, size: usize, max_count: usize) -> bool {
+        if self.count.load(Ordering::Relaxed) >= max_count
+            || self.bytes.load(Ordering::Relaxed) + size > MAX_WAITING_BYTES
+        {
+            return false;
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(size, Ordering::Relaxed);
+        true
+    }
+
+    fn release(&self, size: usize) {
+        self.count.fetch_sub(1, Ordering::Relaxed);
+        self.bytes.fetch_sub(size, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct Waiting {
+    logs: Queue,
+    events: Queue,
+}
+
+impl Waiting {
+    fn queue(&self, event: &BackendEvent) -> (&Queue, usize, usize) {
+        match event {
+            BackendEvent::Log(_) => (&self.logs, size_of_event(event), MAX_WAITING_LOGS),
+            _ => (&self.events, size_of_event(event), MAX_WAITING_EVENTS),
+        }
+    }
+
+    /// The last event of a session is never refused.
+    fn admit(&self, event: &BackendEvent) -> bool {
+        let (queue, size, max) = self.queue(event);
+        let exit = matches!(event, BackendEvent::Exit(_));
+        exit || queue.take(size, max)
+    }
+
+    fn done(&self, event: &BackendEvent) {
+        if !matches!(event, BackendEvent::Exit(_)) {
+            let (queue, size, _) = self.queue(event);
+            queue.release(size);
+        }
+    }
+}
+
+/// Roughly the memory an event holds, from what a server can make long.
+fn size_of_event(event: &BackendEvent) -> usize {
+    let held = match event {
+        BackendEvent::Log(text) => text.len(),
+        BackendEvent::Fatal(failure) => failure.message.len(),
+        BackendEvent::Challenge { question, cookie } => question.text.len() + cookie.as_ref().map_or(0, |c| c.0.len()),
+        BackendEvent::Connected { endpoint, transport, servers } => {
+            endpoint.len() + transport.len() + servers.len() * size_of::<IpAddr>()
+        }
+        BackendEvent::Tunnel { config, .. } | BackendEvent::BringUp { config, .. } => {
+            (config.routes.len() + config.excluded.len()) * size_of::<IpNet>()
+        }
+        BackendEvent::Resolve { host, .. } => host.len(),
+        _ => 0,
+    };
+    held + size_of::<BackendEvent>()
+}
+
 pub struct Controller<B: Backend> {
     net: NetManager<B>,
     store: Store,
@@ -125,8 +203,8 @@ pub struct Controller<B: Backend> {
     /// The profile of a session that ended by itself. Its traffic is refused.
     blocked: Option<ProfileInfo>,
     question: Option<Question>,
-    /// Log lines from the session that are waiting to be processed.
-    waiting_logs: Arc<AtomicUsize>,
+    /// Events from sessions that are waiting to be processed.
+    waiting: Arc<Waiting>,
     sessions_started: u64,
     last_error: Option<String>,
     auth_failed: bool,
@@ -161,7 +239,7 @@ impl<B: Backend> Controller<B> {
             session: None,
             blocked: None,
             question: None,
-            waiting_logs: Arc::default(),
+            waiting: Arc::default(),
             sessions_started: 0,
             last_error: None,
             auth_failed: false,
@@ -201,15 +279,7 @@ impl<B: Backend> Controller<B> {
                         self.publish();
                         let _ = reply.send(answer);
                     }
-                    Some(Msg::Backend { session, event }) if self.session.as_ref().is_some_and(|s| s.id == session) => {
-                        self.backend_event(event);
-                    }
-                    // From a session that has already ended.
-                    Some(Msg::Backend { event, .. }) => {
-                        if matches!(event, BackendEvent::Log(_)) {
-                            self.waiting_logs.fetch_sub(1, Ordering::Relaxed);
-                        }
-                    }
+                    Some(Msg::Backend { session, event }) => self.receive(session, event),
                     Some(Msg::Shutdown) | None => {
                         self.shutting_down = true;
                         if let Err(e) = self.disconnect() {
@@ -407,13 +477,13 @@ impl<B: Backend> Controller<B> {
         self.log(Severity::Info, &format!("Connecting to \"{}\" ({})", info.name, info.server));
 
         let tx = self.tx.clone();
-        let waiting = self.waiting_logs.clone();
+        let waiting = self.waiting.clone();
         let events: EventSink = Arc::new(move |event| {
-            if matches!(event, BackendEvent::Log(_)) && waiting.fetch_add(1, Ordering::Relaxed) >= MAX_WAITING_LOGS {
-                waiting.fetch_sub(1, Ordering::Relaxed);
-                return; // a flood; the log keeps only so much anyway
+            // Else a flood. The log keeps only so much anyway, and an engine
+            // that waits for an answer to a dropped event gives up by itself.
+            if waiting.admit(&event) {
+                let _ = tx.send(Msg::Backend { session: id, event });
             }
-            let _ = tx.send(Msg::Backend { session: id, event });
         });
         let servers = servers(&profile);
         let mut profile = profile;
@@ -581,11 +651,18 @@ impl<B: Backend> Controller<B> {
         Ok(())
     }
 
+    fn receive(&mut self, session: u64, event: BackendEvent) {
+        self.waiting.done(&event);
+        // Else it is from a session that has already ended.
+        if self.session.as_ref().is_some_and(|s| s.id == session) {
+            self.backend_event(event);
+        }
+    }
+
     fn backend_event(&mut self, event: BackendEvent) {
         let Some(s) = &mut self.session else { return };
         match event {
             BackendEvent::Log(text) => {
-                self.waiting_logs.fetch_sub(1, Ordering::Relaxed);
                 self.log(classify(&text), &text);
             }
             BackendEvent::Process(process) => {
