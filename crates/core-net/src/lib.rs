@@ -5,6 +5,7 @@
 //! lists. Undoing something that never happened is harmless, so it does not
 //! matter where the crash fell.
 
+mod dns;
 mod journal;
 mod manager;
 mod path;
@@ -171,6 +172,9 @@ pub struct Firewall {
     pub direct: Vec<(IpNet, String)>,
     /// VPN servers, open to the VPN's own programs only.
     pub servers: Vec<Server>,
+    /// Name servers that this program is asking for a VPN server's address,
+    /// past the tunnel.
+    pub lookups: Vec<IpAddr>,
     /// Refuse name lookups that pass the tunnel by.
     pub block_dns: bool,
     pub helper: Helper,
@@ -236,6 +240,11 @@ pub trait Backend: Send {
     fn egress(&self, ip: IpAddr) -> Result<Egress>;
     /// Kill the process if it is still the one recorded.
     fn kill(&mut self, process: &ProcessRef) -> Result<()>;
+    /// Ask these name servers for the addresses of `host`. The filter must be
+    /// able to tell the question from everybody else's.
+    fn resolve(&self, host: &str, servers: &[IpAddr]) -> Result<Vec<IpAddr>> {
+        dns::lookup(host, servers, |_| Ok(()))
+    }
     /// The networks the computer's interfaces are in, with the interface.
     fn local_networks(&self) -> Result<Vec<(IpNet, String)>>;
     /// Install the packet filter, or replace it, in one step. It stays when this

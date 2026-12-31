@@ -32,6 +32,11 @@ pub enum BackendEvent {
     },
     /// A helper process was started; it must not outlive the session.
     Process(ProcessRef),
+    /// Look up a server's name. Waits for [`TunnelSession::resolved`].
+    Resolve {
+        id: u64,
+        host: String,
+    },
     /// The tunnel is negotiated. Waits for [`TunnelSession::ack`].
     Tunnel {
         id: u64,
@@ -92,6 +97,9 @@ pub struct Account {
 pub trait TunnelSession: Send {
     /// Answer an event that waits.
     fn ack(&mut self, id: u64, ok: bool);
+    /// Answer [`BackendEvent::Resolve`]. `None`: the system can look the name
+    /// up itself. Otherwise these are all the addresses there are.
+    fn resolved(&mut self, _id: u64, _addresses: Option<Vec<IpAddr>>) {}
     /// The network changed: contact the server again.
     fn reconnect(&mut self);
     /// End the session; [`BackendEvent::Exit`] follows.

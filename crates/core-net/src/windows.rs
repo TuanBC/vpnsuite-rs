@@ -733,12 +733,17 @@ impl WindowsBackend {
     fn fence(&self, rows: &[Row], interfaces: &[Interface]) -> Vec<Filter> {
         let firewall = self.firewall.as_ref();
         let tunnel = firewall.and_then(|f| find_interface(&f.tunnel));
-        fence(&with_borrowed(rows, &self.borrowed), interfaces, firewall, tunnel)
+        let this = std::env::current_exe().map_or(0, |path| fingerprint(&path));
+        fence(&with_borrowed(rows, &self.borrowed), interfaces, firewall, tunnel, this)
     }
 
     fn apply_fence(&self, rows: &[Row], interfaces: &[Interface]) -> Result<()> {
-        let program = self.firewall.as_ref().and_then(|f| f.helper.program.as_deref());
-        windows_filter::set(&self.fence(rows, interfaces), program)
+        let mut programs: Vec<PathBuf> = self.firewall.iter().filter_map(|f| f.helper.program.clone()).collect();
+        // Filters that name this program ask for it only during a lookup.
+        if self.firewall.as_ref().is_some_and(|f| !f.lookups.is_empty()) {
+            programs.push(std::env::current_exe().context("cannot find this program")?);
+        }
+        windows_filter::set(&self.fence(rows, interfaces), &programs)
     }
 
     fn key(&self, route: &Route, system: &System, luids: &mut HashMap<String, Option<u64>>) -> Result<RouteKey> {

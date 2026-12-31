@@ -9,6 +9,7 @@ use crate::platform::boot_clock;
 use crate::store::{Profile, Store};
 use crate::telemetry::{self, Telemetry};
 use anyhow::{Context, Result, bail};
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -392,6 +393,13 @@ impl<B: Backend> Controller<B> {
             let _ = tx.send(Msg::Backend { session: id, event });
         });
         let servers = servers(&profile);
+        let mut profile = profile;
+        if held.is_some()
+            && let Profile::OpenVpn(openvpn) = &mut profile
+        {
+            // The engine asks the system, whose lookups lead nowhere now.
+            openvpn.use_addresses(&self.look_up(&servers));
+        }
         let ports = servers.iter().map(|(_, port, tcp)| (*port, *tcp)).collect();
         self.net.set_server_access(self.tunnels.helper(&profile), ports);
         let literals = servers.iter().filter_map(|(host, ..)| host.parse().ok()).collect();
@@ -431,6 +439,27 @@ impl<B: Backend> Controller<B> {
     }
 
     /// End the session, or the blocking after it, and allow normal traffic.
+    /// Look up the names among `servers` while traffic is held.
+    fn look_up(&mut self, servers: &[(String, u16, bool)]) -> HashMap<String, Vec<IpAddr>> {
+        /// A lookup stops every other work for up to a few seconds.
+        const MOST: usize = 4;
+        let names = servers.iter().map(|(host, ..)| host).filter(|host| host.parse::<IpAddr>().is_err());
+        let names: BTreeSet<String> = names.cloned().collect();
+        let mut found = HashMap::new();
+        for name in names.into_iter().take(MOST) {
+            match self.net.lookup(&name) {
+                Ok(addresses) => {
+                    found.insert(name, addresses);
+                }
+                Err(e) => self.log(
+                    Severity::Warning,
+                    &printable(&format!("{e:#}. If this does not connect, disconnect and connect again")),
+                ),
+            }
+        }
+        found
+    }
+
     fn disconnect(&mut self) -> Result<()> {
         if let Some(s) = &mut self.session {
             s.wanted = true;
@@ -537,6 +566,20 @@ impl<B: Backend> Controller<B> {
                         Severity::Warning,
                         &format!("The server's name leads to the private address {ip}: check that this is expected"),
                     );
+                }
+            }
+            BackendEvent::Resolve { id, host } => {
+                // While nothing is protected, the system can look it up.
+                let answer = self.net.is_protecting().then(|| self.net.lookup(&host));
+                let answer = answer.map(|found| match found {
+                    Ok(addresses) => addresses,
+                    Err(e) => {
+                        self.log(Severity::Warning, &printable(&format!("{e:#}")));
+                        Vec::new()
+                    }
+                });
+                if let Some(s) = &mut self.session {
+                    s.backend.resolved(id, answer);
                 }
             }
             BackendEvent::CreateInterface { id } => {

@@ -6,9 +6,10 @@
 //! directives from [`ALLOWED`], and renders a fresh config with its own quoting.
 
 use base64::Engine as _;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::io::Read as _;
+use std::net::IpAddr;
 use std::path::Path;
 
 /// Directives that only affect the protocol, TLS or pushed network settings.
@@ -506,6 +507,55 @@ impl Profile {
         out
     }
 
+    /// Write addresses where remotes have names, for when the engine cannot
+    /// look the names up itself. A name without a suitable address stays.
+    pub fn use_addresses(&mut self, addresses: &HashMap<String, Vec<IpAddr>>) {
+        /// How many addresses of one name are worth trying.
+        const MOST: usize = 4;
+        let default_proto = self.value("proto").unwrap_or("udp").to_owned();
+        // A protocol may name the address family it wants.
+        let suitable = |remote: &[String], proto: &str| -> Vec<String> {
+            let proto = remote.get(3).map_or(proto, String::as_str);
+            let fits = |ip: &&IpAddr| !(proto.contains('4') && ip.is_ipv6()) && !(proto.contains('6') && ip.is_ipv4());
+            let found = remote.get(1).and_then(|host| addresses.get(host));
+            found.into_iter().flatten().filter(fits).take(MOST).map(ToString::to_string).collect()
+        };
+        let with_host = |tokens: &[String], host: &str| {
+            let mut tokens = tokens.to_vec();
+            tokens[1] = host.to_owned();
+            tokens
+        };
+        let mut items = Vec::new();
+        for item in std::mem::take(&mut self.items) {
+            match item {
+                Item::Directive(t) if t[0] == "remote" => {
+                    let hosts = suitable(&t, &default_proto);
+                    match hosts.as_slice() {
+                        [] => items.push(Item::Directive(t)),
+                        _ => items.extend(hosts.iter().map(|h| Item::Directive(with_host(&t, h)))),
+                    }
+                }
+                // A connection block holds one server, so there is one per address.
+                Item::Connection(entries) => {
+                    let proto = entries.iter().find(|t| t[0] == "proto").and_then(|t| t.get(1));
+                    let proto = proto.unwrap_or(&default_proto);
+                    let remote = entries.iter().position(|t| t[0] == "remote");
+                    let hosts = remote.map(|i| suitable(&entries[i], proto)).unwrap_or_default();
+                    match remote {
+                        Some(i) if !hosts.is_empty() => items.extend(hosts.iter().map(|host| {
+                            let mut block = entries.clone();
+                            block[i] = with_host(&entries[i], host);
+                            Item::Connection(block)
+                        })),
+                        _ => items.push(Item::Connection(entries)),
+                    }
+                }
+                other => items.push(other),
+            }
+        }
+        self.items = items;
+    }
+
     pub fn needs_credentials(&self) -> bool {
         self.has("auth-user-pass")
     }
@@ -548,6 +598,34 @@ mod tests {
 
     fn parse(extra: &str) -> (Profile, Vec<String>) {
         Profile::parse(&format!("{BASE}{extra}")).unwrap()
+    }
+
+    #[test]
+    fn names_of_remotes_can_be_replaced_by_their_addresses() {
+        let extra = "remote two.example 443 tcp\nremote 192.0.2.9 80\nremote unknown.example\n\
+                     <connection>\nremote two.example\nproto udp4\n</connection>\n";
+        let (mut profile, _) = parse(extra);
+        let ips = |list: &[&str]| list.iter().map(|ip| ip.parse().unwrap()).collect::<Vec<IpAddr>>();
+        let two = ips(&["198.51.100.1", "2001:db8::1"]);
+        let vpn = ips(&["198.51.100.2"]);
+        profile.use_addresses(&HashMap::from([("two.example".into(), two), ("vpn.example.com".into(), vpn)]));
+        let remotes: Vec<String> =
+            profile.remotes().into_iter().map(|r| format!("{} {} {}", r.host, r.port, r.proto)).collect();
+        assert_eq!(
+            remotes,
+            [
+                "198.51.100.2 1194 udp",
+                "198.51.100.1 443 tcp",
+                "2001:db8::1 443 tcp",
+                "192.0.2.9 80 udp",
+                "unknown.example 1194 udp",
+                "198.51.100.1 1194 udp4",
+            ]
+        );
+        // What comes out is still a profile.
+        let (again, warnings) = Profile::parse(&profile.render()).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(again.remotes(), profile.remotes());
     }
 
     #[test]

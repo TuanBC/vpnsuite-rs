@@ -2,7 +2,9 @@
 """Minimal DNS responder (UDP) for the lab.
 
 Answers "whoami.test" A with the address it is bound to, so a test can tell
-which resolver answered. Other names get NXDOMAIN; AAAA gets NOERROR/no data.
+which resolver answered. Names listed in --records, a file of "name IPv4" lines
+that is read for every query, get that address. Other names get NXDOMAIN; AAAA
+gets NOERROR/no data.
 Run inside ovl-inet. Writes its pid to --pidfile once bound.
 """
 import argparse
@@ -27,17 +29,27 @@ def parse_question(data):
     return ".".join(labels), qtype, data[12:i + 4]
 
 
-def build_reply(data, answer_ip):
+def listed(records):
+    try:
+        with open(records) as f:
+            return dict(line.split() for line in f if line.strip())
+    except (OSError, ValueError):
+        return {}
+
+
+def build_reply(data, answer_ip, records):
     txid, qflags, qdcount = struct.unpack("!HHH", data[:6])
     if qdcount != 1:
         return None
     name, qtype, question = parse_question(data)
     rd = qflags & 0x0100
-    if name == "whoami.test":
+    known = listed(records)
+    if name == "whoami.test" or name in known:
         rcode = 0
         if qtype == 1:
             ancount = 1
-            answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton(answer_ip)
+            address = known.get(name, answer_ip)
+            answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 0, 4) + socket.inet_aton(address)
         else:
             ancount = 0
             answer = b""
@@ -55,6 +67,7 @@ def main():
     ap.add_argument("--bind", required=True)
     ap.add_argument("--port", type=int, default=53)
     ap.add_argument("--pidfile", required=True)
+    ap.add_argument("--records", default="")
     args = ap.parse_args()
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -66,7 +79,7 @@ def main():
     while True:
         data, peer = sock.recvfrom(512)
         try:
-            res = build_reply(data, args.bind)
+            res = build_reply(data, args.bind, args.records)
         except (ValueError, IndexError, struct.error) as e:
             print("%s malformed query: %s" % (peer[0], e), flush=True)
             continue

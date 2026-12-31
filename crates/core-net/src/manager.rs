@@ -36,6 +36,8 @@ const MAX_ROUTES: usize = 1000;
 const MAX_PINS: usize = 128;
 /// Public networks on the local link that are pulled into a full tunnel.
 const MAX_PUBLIC_LINKS: usize = 32;
+/// Name servers asked for a VPN server's address.
+const MAX_RESOLVERS: usize = 3;
 
 pub struct NetManager<B: Backend> {
     backend: B,
@@ -47,6 +49,12 @@ pub struct NetManager<B: Backend> {
     ports: Vec<(u16, bool)>,
     /// The filter as last installed by this process.
     installed: Option<Firewall>,
+    /// The name servers in use before the tunnel changed them.
+    resolvers: Vec<IpAddr>,
+    /// Those being asked right now.
+    lookups: Vec<IpAddr>,
+    /// Those among them that are pinned for the question only: no VPN server.
+    asked_only: HashSet<IpNet>,
 }
 
 impl<B: Backend> NetManager<B> {
@@ -60,6 +68,9 @@ impl<B: Backend> NetManager<B> {
             helper: Helper::default(),
             ports: Vec::new(),
             installed: None,
+            resolvers: Vec::new(),
+            lookups: Vec::new(),
+            asked_only: HashSet::new(),
         })
     }
 
@@ -100,12 +111,13 @@ impl<B: Backend> NetManager<B> {
             .entries
             .pins
             .iter()
+            .filter(|pin| !self.asked_only.contains(&pin.dest))
             .flat_map(|pin| self.ports.iter().map(|&(port, tcp)| Server { ip: pin.dest.addr(), port, tcp }))
             .collect();
         servers.sort();
         servers.dedup();
-        let helper = self.helper.clone();
-        Ok(Some(Firewall { tunnel: self.dev.clone(), refused, direct, servers, block_dns: full, helper }))
+        let (lookups, helper) = (self.lookups.clone(), self.helper.clone());
+        Ok(Some(Firewall { tunnel: self.dev.clone(), refused, direct, servers, lookups, block_dns: full, helper }))
     }
 
     /// Bring the packet filter in line with the routes.
@@ -338,6 +350,13 @@ impl<B: Backend> NetManager<B> {
         self.journal.entries.tunnel = both;
         self.journal.save()?;
         self.backend.put_routes(&wanted)?;
+        // While DNS is untouched: these can still be asked when the tunnel is
+        // down and the system's own lookups lead into it.
+        if self.journal.entries.dns.is_none() {
+            let servers = self.backend.dns_servers();
+            self.resolvers = servers.into_iter().map(|s| s.address).filter(|ip| !ip.is_unspecified()).collect();
+            self.resolvers.truncate(MAX_RESOLVERS);
+        }
         // Before the stale routes go: should this fail, more stays refused.
         self.apply_dns(&config.dns, config.full_ipv4)?;
         let kind = |r: &Route| (r.dest, r.target == Target::Unreachable);
@@ -582,6 +601,32 @@ impl<B: Backend> NetManager<B> {
         Ok(self.journal.entries.tunnel.iter().all(|t| ours.contains(&(t.dest, t.target == Target::Unreachable))))
     }
 
+    /// Look up a VPN server's name while traffic is protected, past the
+    /// tunnel, at the name servers that were in use before it. They are open to
+    /// this question only, and closed again afterwards.
+    pub fn lookup(&mut self, host: &str) -> Result<Vec<IpAddr>> {
+        let resolvers = self.resolvers.clone();
+        if resolvers.is_empty() {
+            bail!("no name server is known from before the VPN");
+        }
+        let pinned: HashSet<IpNet> = self.journal.entries.pins.iter().map(|p| p.dest).collect();
+        let asked = resolvers.iter().map(|&ip| IpNet::from(ip));
+        self.asked_only = asked.filter(|net| !pinned.contains(net)).collect();
+        for &server in &resolvers {
+            // One that cannot be reached is found out by asking it.
+            let _ = self.protect(server);
+        }
+        self.lookups = resolvers.clone();
+        let found = self.sync_firewall().and_then(|()| self.backend.resolve(host, &resolvers));
+        self.lookups.clear();
+        let pins = self.journal.entries.pins.iter().map(|p| p.dest);
+        let servers: Vec<IpAddr> = pins.filter(|net| !self.asked_only.contains(net)).map(|net| net.addr()).collect();
+        let closed = self.keep_protected(&servers);
+        self.asked_only.clear();
+        closed?;
+        found
+    }
+
     /// Signs that a network or a program tries to get traffic past the tunnel:
     /// routes that are more specific than ours (as in "TunnelVision"), and
     /// public addresses claimed to be on the local link.
@@ -682,6 +727,8 @@ mod tests {
         local: Vec<(IpNet, String)>,
         /// Installing and removing the filter fail, as without nftables.
         no_filter: bool,
+        /// What name lookups were asked, with the filter of that moment.
+        asked: Vec<(String, Vec<IpAddr>, Option<Firewall>)>,
     }
 
     #[derive(Clone)]
@@ -760,7 +807,14 @@ mod tests {
             self.change(|w| w.dns = servers)
         }
         fn dns_servers(&self) -> Vec<DnsServer> {
-            unimplemented!()
+            let w = self.0.lock().unwrap();
+            w.dns.iter().map(|&address| DnsServer { address, link: None }).collect()
+        }
+        fn resolve(&self, host: &str, servers: &[IpAddr]) -> Result<Vec<IpAddr>> {
+            let mut w = self.0.lock().unwrap();
+            let filter = w.firewall.clone();
+            w.asked.push((host.to_owned(), servers.to_vec(), filter));
+            Ok(vec!["198.51.100.9".parse()?])
         }
         fn egress(&self, _: IpAddr) -> Result<Egress> {
             unimplemented!()
@@ -1151,6 +1205,35 @@ mod tests {
         m.teardown().unwrap();
         assert_eq!(s.world(), world_with_local(&s));
         assert!(!m.needs_recovery());
+    }
+
+    #[test]
+    fn a_name_is_looked_up_past_the_tunnel_at_the_earlier_name_servers() {
+        let s = Setup::new();
+        let mut m = s.manager();
+        m.set_server_access(Helper::default(), vec![(1194, false)]);
+        assert!(m.lookup("vpn.example").is_err(), "nothing is known yet");
+        m.activate(&full()).unwrap();
+        m.hold().unwrap();
+
+        let routes = s.ours();
+        assert_eq!(m.lookup("vpn.example").unwrap(), [ip("198.51.100.9")]);
+        let (host, servers, filter) = s.world().asked.pop().unwrap();
+        // The name server from before the VPN, not the VPN's own.
+        assert_eq!((host.as_str(), servers), ("vpn.example", vec![ip("10.0.0.1")]));
+        let filter = filter.unwrap();
+        assert_eq!(filter.lookups, [ip("10.0.0.1")]);
+        assert!(filter.servers.is_empty() && filter.block_dns);
+        // And closed again.
+        assert_eq!(s.ours(), routes);
+        assert!(s.world().firewall.unwrap().lookups.is_empty());
+
+        // A server that is the name server keeps its way.
+        m.protect(ip("10.0.0.1")).unwrap();
+        m.lookup("vpn.example").unwrap();
+        assert!(s.ours().contains(&"10.0.0.1/32 eth0".to_owned()));
+        m.teardown().unwrap();
+        assert!(s.ours().is_empty());
     }
 
     fn world_with_local(s: &Setup) -> World {

@@ -232,7 +232,13 @@ impl Filter {
 /// removes the routes removes them too. With it, the way to a VPN server is open
 /// only on its ports, and only to the helper program if there is one, and in a
 /// full tunnel names are looked up only through the adapter `tunnel`.
-pub fn fence(rows: &[Row], interfaces: &[Interface], firewall: Option<&Firewall>, tunnel: Option<u64>) -> Vec<Filter> {
+pub fn fence(
+    rows: &[Row],
+    interfaces: &[Interface],
+    firewall: Option<&Firewall>,
+    tunnel: Option<u64>,
+    this_program: u64,
+) -> Vec<Filter> {
     let mut filters = Vec::new();
     let mut add = |ipv6, directions: &[bool], permit, weight, conditions: &[Condition]| {
         let filter =
@@ -264,12 +270,18 @@ pub fn fence(rows: &[Row], interfaces: &[Interface], firewall: Option<&Firewall>
                     conditions.extend(program.map(|p| Condition::Program(fingerprint(p))));
                     add(ipv6, &BOTH, true, SERVER_WEIGHT, &conditions);
                 }
-            } else if row.ours() {
+            } else if row.ours() && !(host && firewall.is_some_and(|f| f.lookups.contains(&dest.addr()))) {
                 add(ipv6, &BOTH, true, weight + 2, &only_there);
             } else if is_local_network(row) && is_usable(row, interfaces) {
                 add(ipv6, &BOTH, true, weight, &only_there);
             }
         }
+    }
+    // This program's own questions for a server's address.
+    for &server in firewall.iter().flat_map(|f| &f.lookups) {
+        let conditions = [Condition::Remote(server.into()), Condition::Protocol(UDP), Condition::RemotePort(53)];
+        let conditions = [&conditions[..], &[Condition::Program(this_program)]].concat();
+        add(server.is_ipv6(), OUT, true, SERVER_WEIGHT, &conditions);
     }
     // Windows asks the name servers of every adapter.
     if firewall.is_some_and(|f| f.block_dns) && rows.iter().any(Row::guard) {
@@ -640,7 +652,7 @@ mod tests {
 
     #[test]
     fn a_full_tunnel_leaves_no_way_around_it() {
-        let filters = fence(&full_tunnel(), &interfaces(), None, None);
+        let filters = fence(&full_tunnel(), &interfaces(), None, None, 0);
         let ok = |luid, remote| allowed(&filters, luid, remote, None);
         assert!(ok(TUN, "9.9.9.9") && ok(TUN, "200.1.1.1"));
         assert!(!ok(ETH, "9.9.9.9") && !ok(ETH, "200.1.1.1") && !ok(WLAN, "9.9.9.9"));
@@ -659,12 +671,12 @@ mod tests {
     fn everything_stays_blocked_without_the_tunnel() {
         let mut rows = full_tunnel();
         rows.retain(|r| r.key.luid != TUN);
-        let filters = fence(&rows, &interfaces(), None, None);
+        let filters = fence(&rows, &interfaces(), None, None, 0);
         assert!(!allowed(&filters, ETH, "9.9.9.9", None) && !allowed(&filters, TUN, "9.9.9.9", None));
         assert!(allowed(&filters, ETH, "192.168.1.20", None));
         // Pause and Disconnect take the guards away, and with them every filter.
         rows.retain(|r| !r.guard());
-        assert!(fence(&rows, &interfaces(), None, None).is_empty());
+        assert!(fence(&rows, &interfaces(), None, None, 0).is_empty());
     }
 
     fn firewall(block_dns: bool, program: bool) -> Firewall {
@@ -680,7 +692,7 @@ mod tests {
     #[test]
     fn only_the_helper_reaches_the_server_and_only_on_its_port() {
         let firewall = firewall(false, true);
-        let filters = fence(&full_tunnel(), &interfaces(), Some(&firewall), Some(TUN));
+        let filters = fence(&full_tunnel(), &interfaces(), Some(&firewall), Some(TUN), 0);
         let to = |port, helper| verdict(&filters, ETH, "5.5.5.5", Some((17, 50000, port)), helper);
         assert!(to(1194, true));
         assert!(!to(1194, false), "another program");
@@ -689,7 +701,7 @@ mod tests {
         assert!(!verdict(&filters, WLAN, "5.5.5.5", Some((17, 50000, 1194)), true), "another adapter");
         // A driver has no program to name.
         let firewall = self::firewall(false, false);
-        let filters = fence(&full_tunnel(), &interfaces(), Some(&firewall), Some(TUN));
+        let filters = fence(&full_tunnel(), &interfaces(), Some(&firewall), Some(TUN), 0);
         assert!(verdict(&filters, ETH, "5.5.5.5", Some((17, 50000, 1194)), false));
         assert!(!verdict(&filters, ETH, "5.5.5.5", Some((17, 50000, 9)), false));
     }
@@ -697,7 +709,7 @@ mod tests {
     #[test]
     fn a_full_tunnel_looks_up_names_only_through_itself() {
         let firewall = firewall(true, false);
-        let filters = fence(&full_tunnel(), &interfaces(), Some(&firewall), Some(TUN));
+        let filters = fence(&full_tunnel(), &interfaces(), Some(&firewall), Some(TUN), 0);
         let lookup =
             |luid, server, protocol, port| verdict(&filters, luid, server, Some((protocol, 50000, port)), false);
         for (protocol, port) in [(17, 53), (6, 53), (6, 853), (17, 853)] {
@@ -709,9 +721,17 @@ mod tests {
         }
         assert!(lookup(ETH, "192.168.1.1", 6, 631), "printing still works");
         // Without the tunnel adapter nothing is looked up.
-        let held = fence(&full_tunnel(), &interfaces(), Some(&firewall), None);
+        let held = fence(&full_tunnel(), &interfaces(), Some(&firewall), None, 0);
         assert!(!verdict(&held, TUN, "10.8.0.1", Some((17, 50000, 53)), false));
         assert_ne!(fingerprint("a.exe".as_ref()), fingerprint("b.exe".as_ref()));
+
+        // Except for this program asking for the server's address.
+        let mut asking = self::firewall(true, false);
+        asking.lookups = vec![ip("192.168.1.1")];
+        let held = fence(&full_tunnel(), &interfaces(), Some(&asking), None, 0);
+        let ask = |program, port| verdict(&held, ETH, "192.168.1.1", Some((17, 50000, port)), program);
+        assert!(ask(true, 53));
+        assert!(!ask(false, 53) && !ask(true, 853));
     }
 
     #[test]
@@ -725,7 +745,7 @@ mod tests {
             guard("20.0.0.0/8"),
             row(TUN, "20.0.0.0/8", "0.0.0.0", METRIC),
         ];
-        let filters = fence(&rows, &interfaces(), None, None);
+        let filters = fence(&rows, &interfaces(), None, None, 0);
         let ok = |luid, remote| allowed(&filters, luid, remote, None);
         assert!(ok(ETH, "9.9.9.9") && ok(ETH, "2606:4700::1111"));
         assert!(ok(TUN, "192.168.1.20") && !ok(ETH, "192.168.1.20"), "the tunnel wins over an equal local network");

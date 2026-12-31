@@ -366,6 +366,17 @@ test_blocked() {
     check "  and restores everything" clean
     "$lab" start-server full >/dev/null 2>&1
 
+    # A server known by name. The system's lookups lead nowhere while blocked.
+    echo "vpn.test 198.51.100.10" >"$lab_dir/records"
+    sed "s/^remote [^ ]*/remote vpn.test/" "$lab_dir/profiles/full.ovpn" >"$work/named.ovpn"
+    ctl import "$work/named.ovpn" >/dev/null
+    check "connects to a server by name" connect named
+    crash_engine
+    check "  and again from blocked" connect named
+    check "    through the tunnel" in_tunnel
+    ctl disconnect >/dev/null
+    check "    and restores everything" clean
+
     # A timed pause ends in protection, whatever happens to the session meanwhile.
     connect full
     ctl pause 10m >/dev/null
@@ -646,6 +657,20 @@ test_ipv6() {
     check "  until disconnected" until_true 10 is web6 fd80:1::2
 }
 
+# Use the network until the session reaches the server at ADDRESS. Fails if a
+# request goes out directly, or after a minute.
+wg_followed() { # ADDRESS
+    local end=$(($(now_ms) + 60000)) seen
+    while (($(now_ms) < end)); do
+        seen="$(web)"
+        [[ "$seen" != 10.80.* ]] || { echo "leaked: $seen"; return 1; }
+        [[ "$seen" != 10.8.4.2 || "$(ctl --json status | jq -r .session.endpoint)" != "$1" ]] || return 0
+        sleep 0.2
+    done
+    ctl status
+    return 1
+}
+
 # Ends a WireGuard session the way a failure would.
 wg_crash() {
     pkill -KILL -x wg-userspace || client ip link del vpnsuite0
@@ -760,6 +785,25 @@ test_wireguard() {
     check "another profile connects from blocked" ctl connect chatty
     check "  through the tunnel" wg_web
     ctl disconnect >/dev/null
+
+    # A server known by name, that moves while the tunnel is up. Only past the
+    # tunnel can its new address be learned.
+    echo "vpn.test 198.51.100.10" >"$lab_dir/records"
+    (sed "s|^Endpoint = .*|Endpoint = vpn.test:51820|" "$lab_dir/profiles/wg.conf"; echo) >"$work/named.conf"
+    ctl import "$work/named.conf" >/dev/null 2>&1
+    check "connects to a server by name" ctl connect named
+    ip -n ovl-inet addr add 198.51.100.12/32 dev lo
+    echo "vpn.test 198.51.100.12" >"$lab_dir/records"
+    ip netns exec ovl-inet nft -f /proc/self/fd/0 <<<'table ip ovl_moved {
+        chain in { type filter hook input priority 0; ip daddr 198.51.100.10 udp dport 51820 drop; }
+    }'
+    check "  follows it to its new address, leaking nothing" wg_followed 198.51.100.12:51820
+    wg_crash
+    check "  and connects by name again from blocked" ctl connect named
+    check "    through the tunnel" wg_web
+    ctl disconnect >/dev/null
+    ip netns exec ovl-inet nft delete table ip ovl_moved
+    ip -n ovl-inet addr del 198.51.100.12/32 dev lo
 
     ctl connect chatty >/dev/null
     kill -KILL "$daemon"

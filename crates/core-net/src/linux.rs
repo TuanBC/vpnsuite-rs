@@ -10,6 +10,7 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use std::fs;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -50,6 +51,17 @@ fn run(program: &str, args: &[&str]) -> Result<String> {
         bail!("{program} {}: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Put [`FWMARK`] on what the socket sends.
+fn mark(socket: &std::net::UdpSocket) -> std::io::Result<()> {
+    let value: u32 = FWMARK;
+    let length = size_of_val(&value) as libc::socklen_t;
+    // SAFETY: the descriptor is open, and the value is as large as stated.
+    let result = unsafe {
+        libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_MARK, (&raw const value).cast(), length)
+    };
+    if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 /// Give `nft` a script, which it applies as a whole or not at all.
@@ -99,6 +111,11 @@ fn ruleset(firewall: &Firewall) -> Result<String> {
         if let Some(uid) = firewall.helper.uid {
             rules.push(format!("{to} meta skuid {uid} accept"));
         }
+        rules.push(format!("{to} meta mark {FWMARK:#x} accept"));
+    }
+    // Our own questions for a server's address carry the mark.
+    for server in &firewall.lookups {
+        let to = format!("{} daddr {server} udp dport 53", family(server.is_ipv6()));
         rules.push(format!("{to} meta mark {FWMARK:#x} accept"));
     }
     // What the local link needs: addresses, neighbors and multicast groups.
@@ -548,6 +565,10 @@ impl Backend for LinuxBackend {
         }
     }
 
+    fn resolve(&self, host: &str, servers: &[IpAddr]) -> Result<Vec<IpAddr>> {
+        crate::dns::lookup(host, servers, mark)
+    }
+
     fn local_networks(&self) -> Result<Vec<(IpNet, String)>> {
         Ok(parse_local_networks(&run("ip", &["-o", "addr", "show", "up"])?))
     }
@@ -603,6 +624,7 @@ mod tests {
             refused: vec![net("0.0.0.0/1"), net("128.0.0.0/1"), net("::/1"), net("8000::/1")],
             direct: vec![(net("192.168.1.0/24"), "eth0".into()), (net("10.0.0.0/8"), "bad\" accept".into())],
             servers: vec![Server { ip: "5.5.5.5".parse().unwrap(), port: 443, tcp: true }],
+            lookups: vec!["192.168.1.1".parse().unwrap()],
             block_dns: true,
             helper: Helper { uid: Some(990), program: None },
         };
@@ -611,6 +633,7 @@ mod tests {
         let server = position("ip daddr 5.5.5.5 tcp dport 443 meta skuid 990 accept");
         position("ip daddr 5.5.5.5 tcp dport 443 meta mark 0x56504e53 accept");
         let dns = position("th dport { 53, 853 } reject");
+        assert!(position("ip daddr 192.168.1.1 udp dport 53 meta mark 0x56504e53 accept") < dns);
         let lan = position(r#"oifname "eth0" ip daddr 192.168.1.0/24 accept"#);
         let refused = position("ip daddr @refused4 reject");
         position("ip6 daddr @refused6 reject");

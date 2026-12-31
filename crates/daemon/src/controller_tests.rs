@@ -119,7 +119,13 @@ impl Backend for Net {
         Ok(())
     }
     fn dns_servers(&self) -> Vec<DnsServer> {
-        Vec::new()
+        self.world().dns.iter().map(|&address| DnsServer { address, link: None }).collect()
+    }
+    fn resolve(&self, host: &str, _: &[IpAddr]) -> Result<Vec<IpAddr>> {
+        if host != "vpn.example" {
+            bail!("no such name");
+        }
+        Ok(vec![Ipv4Addr::new(5, 5, 5, 9).into()])
     }
     fn egress(&self, ip: IpAddr) -> Result<Way> {
         Ok(if self.blocked(&ip.to_string()) { Way::Unreachable } else { Way::Dev("eth0".into()) })
@@ -151,6 +157,9 @@ struct Sessions {
     fail_start: bool,
     stopped: usize,
     acks: Vec<(u64, bool)>,
+    resolved: Vec<(u64, Option<Vec<IpAddr>>)>,
+    /// The last OpenVPN profile given to the engine.
+    profile: String,
 }
 
 #[derive(Clone, Default)]
@@ -167,8 +176,11 @@ impl Tunnels for Fakes {
         Helper { uid: Some(990), program: None }
     }
 
-    fn start(&self, _: Profile, _: &Credentials, _: EventSink) -> Result<Box<dyn TunnelSession>> {
+    fn start(&self, profile: Profile, _: &Credentials, _: EventSink) -> Result<Box<dyn TunnelSession>> {
         let mut s = self.get();
+        if let Profile::OpenVpn(profile) = profile {
+            s.profile = profile.render();
+        }
         if std::mem::take(&mut s.fail_start) {
             bail!("the engine is missing");
         }
@@ -184,6 +196,9 @@ impl TunnelSession for Fake {
         self.0.get().acks.push((id, ok));
     }
     fn reconnect(&mut self) {}
+    fn resolved(&mut self, id: u64, addresses: Option<Vec<IpAddr>>) {
+        self.0.get().resolved.push((id, addresses));
+    }
     fn stop(&mut self) {
         self.0.get().stopped += 1;
     }
@@ -627,4 +642,39 @@ fn a_route_past_the_tunnel_is_reported_once() {
     lab.c.session.as_mut().unwrap().next_network_check = Instant::now();
     lab.tick();
     assert!(lab.c.status().session.unwrap().warnings.is_empty());
+}
+
+#[test]
+fn a_name_is_looked_up_by_the_daemon_while_traffic_is_held() {
+    let mut lab = Lab::new();
+    let (named, _) = lab.c.store.import("named", &PROFILE.replace("5.5.5.5", "vpn.example")).unwrap();
+    let connect = |lab: &mut Lab| {
+        let profile_id = named.id.clone();
+        lab.command(Command::Connect { profile_id, credentials: Credentials::default() }).unwrap();
+    };
+    let resolve = |lab: &mut Lab, id| lab.event(BackendEvent::Resolve { id, host: "vpn.example".into() });
+
+    // Nothing is protected: the system's lookups work, and are left to do it.
+    connect(&mut lab);
+    assert!(lab.fakes.get().profile.contains("remote vpn.example"));
+    resolve(&mut lab, 1);
+    assert_eq!(lab.fakes.get().resolved.pop(), Some((1, None)));
+    lab.come_up();
+    lab.command(pause(None)).unwrap();
+    resolve(&mut lab, 2);
+    assert_eq!(lab.fakes.get().resolved.pop(), Some((2, None)));
+    lab.command(Command::Resume).unwrap();
+
+    // Held: the daemon asks, for the session and for the engine's profile.
+    let address = vec![IpAddr::from([5, 5, 5, 9])];
+    resolve(&mut lab, 3);
+    assert_eq!(lab.fakes.get().resolved.pop(), Some((3, Some(address))));
+    lab.event(BackendEvent::Resolve { id: 4, host: "other.example".into() });
+    assert_eq!(lab.fakes.get().resolved.pop(), Some((4, Some(vec![]))));
+    lab.exit(Some("gone"));
+    assert_eq!(lab.state(), State::Blocked);
+    connect(&mut lab);
+    let profile = lab.fakes.get().profile.clone();
+    assert!(profile.contains("remote 5.5.5.9") && !profile.contains("vpn.example"), "{profile}");
+    assert!(!lab.open());
 }

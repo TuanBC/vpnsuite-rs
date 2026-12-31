@@ -10,11 +10,11 @@
 //! [`windows_logic::fence`]: crate::windows_logic::fence
 
 use crate::windows::check;
-use crate::windows_logic::{Condition, Filter, utf16};
+use crate::windows_logic::{Condition, Filter, fingerprint, utf16};
 use anyhow::{Context, Result};
 use ipnet::IpNet;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
@@ -164,7 +164,7 @@ impl Engine {
         Ok(())
     }
 
-    fn add(&self, filter: &Filter, tag: &[u8], program: Option<&AppId>) -> std::io::Result<()> {
+    fn add(&self, filter: &Filter, tag: &[u8], programs: &[(u64, AppId)]) -> std::io::Result<()> {
         // What the conditions point to. A filter has at most one of each.
         let mut interface: u64;
         let mut v4: FWP_V4_ADDR_AND_MASK;
@@ -201,8 +201,8 @@ impl Engine {
                 Condition::RemotePort(port) => {
                     (FWPM_CONDITION_IP_REMOTE_PORT, FWP_UINT16, FWP_CONDITION_VALUE0_0 { uint16: port })
                 }
-                Condition::Program(_) => {
-                    let Some(program) = program else {
+                Condition::Program(wanted) => {
+                    let Some((_, program)) = programs.iter().find(|(print, _)| *print == wanted) else {
                         return Err(std::io::Error::other("a filter names a program that was not given"));
                     };
                     let value = FWP_CONDITION_VALUE0_0 { byteBlob: program.0 };
@@ -242,9 +242,11 @@ impl Engine {
 
 /// Make our filters exactly these, in one step: other programs see either the old
 /// or the new set. Without filters, nothing of ours remains.
-pub fn set(wanted: &[Filter], program: Option<&Path>) -> Result<()> {
+pub fn set(wanted: &[Filter], programs: &[PathBuf]) -> Result<()> {
     let engine = Engine::open()?;
-    let program = program.map(AppId::of).transpose().context("cannot identify the VPN program")?;
+    let identify = |path: &PathBuf| Ok((fingerprint(path), AppId::of(path)?));
+    let programs: std::io::Result<Vec<(u64, AppId)>> = programs.iter().map(identify).collect();
+    let programs = programs.context("cannot identify the VPN programs")?;
     // SAFETY: the engine is open. If anything fails, closing it aborts the transaction.
     check(unsafe { FwpmTransactionBegin0(engine.0, 0) }).context("the Windows firewall engine is busy")?;
     let mut missing: BTreeMap<Vec<u8>, &Filter> = wanted.iter().map(|f| (f.tag(), f)).collect();
@@ -261,9 +263,7 @@ pub fn set(wanted: &[Filter], program: Option<&Path>) -> Result<()> {
         engine.add_owner().context("cannot add a firewall sublayer")?;
     }
     for (tag, filter) in missing {
-        engine
-            .add(filter, &tag, program.as_ref())
-            .with_context(|| format!("cannot add the firewall filter {filter:?}"))?;
+        engine.add(filter, &tag, &programs).with_context(|| format!("cannot add the firewall filter {filter:?}"))?;
     }
     // SAFETY: the engine is open and the transaction was begun above.
     check(unsafe { FwpmTransactionCommit0(engine.0) }).context("cannot apply the firewall filters")
