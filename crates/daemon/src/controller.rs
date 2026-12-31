@@ -17,7 +17,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use vpnsuite_backend::{BackendEvent, EventSink, Progress, TunnelSession};
 use vpnsuite_backend_openvpn::{OpenVpn, Options as OpenVpnOptions};
 use vpnsuite_backend_wireguard::{Options as WireGuardOptions, WireGuard};
-use vpnsuite_core_net::{NetManager, NetworkChange, SystemBackend, TunnelConfig};
+use vpnsuite_core_net::{Backend, NetManager, NetworkChange, TunnelConfig};
 use vpnsuite_protocol::{
     Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_PAUSE_SECS, PROTOCOL_VERSION,
     ProfileInfo, Reply, SessionDetails, Severity, State, Status, printable,
@@ -73,10 +73,24 @@ pub struct Programs {
     pub wireguard: WireGuardOptions,
 }
 
-pub struct Controller {
-    net: NetManager<SystemBackend>,
+/// Starts sessions. Tests replace it.
+pub trait Tunnels: Send {
+    fn start(&self, profile: Profile, credentials: &Credentials, events: EventSink) -> Result<Box<dyn TunnelSession>>;
+}
+
+impl Tunnels for Programs {
+    fn start(&self, profile: Profile, credentials: &Credentials, events: EventSink) -> Result<Box<dyn TunnelSession>> {
+        Ok(match profile {
+            Profile::OpenVpn(profile) => Box::new(OpenVpn::start(&self.openvpn, &profile, credentials, events)?),
+            Profile::WireGuard(config) => Box::new(WireGuard::start(config, self.wireguard.clone(), events)?),
+        })
+    }
+}
+
+pub struct Controller<B: Backend> {
+    net: NetManager<B>,
     store: Store,
-    programs: Programs,
+    tunnels: Box<dyn Tunnels>,
     dev: String,
     tx: mpsc::UnboundedSender<Msg>,
     events: broadcast::Sender<Event>,
@@ -100,11 +114,11 @@ fn unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
-impl Controller {
+impl<B: Backend> Controller<B> {
     pub fn new(
-        net: NetManager<SystemBackend>,
+        net: NetManager<B>,
         store: Store,
-        programs: Programs,
+        tunnels: Box<dyn Tunnels>,
         dev: String,
         tx: mpsc::UnboundedSender<Msg>,
         events: broadcast::Sender<Event>,
@@ -112,7 +126,7 @@ impl Controller {
         Self {
             net,
             store,
-            programs,
+            tunnels,
             dev,
             tx,
             events,
@@ -322,12 +336,7 @@ impl Controller {
             }
             let _ = tx.send(Msg::Backend { session: id, event });
         });
-        let backend: Box<dyn TunnelSession> = match profile {
-            Profile::OpenVpn(profile) => {
-                Box::new(OpenVpn::start(&self.programs.openvpn, &profile, &credentials, events)?)
-            }
-            Profile::WireGuard(config) => Box::new(WireGuard::start(config, self.programs.wireguard.clone(), events)?),
-        };
+        let backend = self.tunnels.start(profile, &credentials, events)?;
         let now = Instant::now();
         self.next_tick = now;
         self.session = Some(Session {
@@ -646,3 +655,7 @@ fn describe(details: &mut SessionDetails, config: &TunnelConfig) {
         ..std::mem::take(details)
     };
 }
+
+#[cfg(test)]
+#[path = "controller_tests.rs"]
+mod tests;

@@ -1,0 +1,363 @@
+//! The state machine against a fake network and fake sessions.
+
+use super::*;
+use std::net::Ipv4Addr;
+use std::sync::{Mutex, MutexGuard};
+use vpnsuite_backend::{BackendEvent, Failure};
+use vpnsuite_core_net::{
+    DnsBackup, DnsConfig, DnsServer, Egress as Way, FileState, KernelRoute, ProcessRef, Route, Target,
+};
+
+/// What the fake network holds, and what it is told to fail at.
+#[derive(Default)]
+struct World {
+    routes: Vec<KernelRoute>,
+    dns: Vec<IpAddr>,
+    interface: Option<String>,
+    fail_configure: bool,
+    fail_dns: bool,
+}
+
+#[derive(Clone)]
+struct Net(Arc<Mutex<World>>);
+
+impl Net {
+    fn world(&self) -> MutexGuard<'_, World> {
+        self.0.lock().unwrap()
+    }
+
+    /// Our routes, one per line: destination and device, or "block".
+    fn ours(&self) -> Vec<String> {
+        let mut v: Vec<_> = self
+            .world()
+            .routes
+            .iter()
+            .filter(|r| r.ours)
+            .map(|r| format!("{} {}", r.dest, if r.unreachable { "block" } else { &r.dev }))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Whether traffic to `ip` is kept off the normal network, as the kernel
+    /// would decide it: longest prefix, then lowest metric.
+    fn blocked(&self, ip: &str) -> bool {
+        let ip: IpAddr = ip.parse().unwrap();
+        let world = self.world();
+        let best = world
+            .routes
+            .iter()
+            .filter(|r| r.dest.contains(&ip))
+            .max_by_key(|r| (r.dest.prefix_len(), std::cmp::Reverse(r.metric)));
+        best.is_none_or(|r| r.unreachable || r.dev == "tun")
+    }
+}
+
+impl Backend for Net {
+    fn routes(&self, ipv6: bool) -> Result<Vec<KernelRoute>> {
+        Ok(self.world().routes.iter().filter(|r| r.dest.addr().is_ipv6() == ipv6).cloned().collect())
+    }
+    fn put_routes(&mut self, routes: &[Route]) -> Result<()> {
+        let mut w = self.world();
+        for route in routes {
+            let (dev, unreachable, metric) = match &route.target {
+                Target::Dev { dev, .. } => (dev.clone(), false, 57),
+                Target::Unreachable => ("block".into(), true, 58),
+            };
+            w.routes.retain(|r| !(r.ours && r.dest == route.dest && r.unreachable == unreachable));
+            w.routes.push(KernelRoute { dest: route.dest, dev, gateway: None, metric, unreachable, ours: true });
+        }
+        Ok(())
+    }
+    fn del_routes(&mut self, routes: &[Route]) -> Result<()> {
+        let mut w = self.world();
+        for route in routes {
+            let unreachable = route.target == Target::Unreachable;
+            w.routes.retain(|r| !(r.ours && r.dest == route.dest && r.unreachable == unreachable));
+        }
+        Ok(())
+    }
+    fn create_wireguard(&mut self, dev: &str) -> Result<()> {
+        self.world().interface = Some(dev.to_owned());
+        Ok(())
+    }
+    fn delete_interface(&mut self, _: &str) -> Result<()> {
+        self.world().interface = None;
+        Ok(())
+    }
+    fn configure_interface(&mut self, _: &TunnelConfig) -> Result<()> {
+        if self.world().fail_configure {
+            bail!("no interface");
+        }
+        Ok(())
+    }
+    fn ipv6_available(&self) -> bool {
+        true
+    }
+    fn dns_backup(&self, _: &str) -> Result<DnsBackup> {
+        let content = self.world().dns.iter().map(|d| format!("nameserver {d}\n")).collect();
+        Ok(DnsBackup::ResolvConf { path: "x".into(), original: FileState::Regular { content, mode: 0 } })
+    }
+    fn dns_apply(&mut self, _: &DnsBackup, dns: &DnsConfig, _: bool) -> Result<()> {
+        let mut w = self.world();
+        if w.fail_dns {
+            bail!("no DNS");
+        }
+        w.dns = dns.servers.clone();
+        Ok(())
+    }
+    fn dns_intact(&self, _: &DnsBackup) -> bool {
+        true
+    }
+    fn dns_revert(&mut self, _: &DnsBackup) -> Result<()> {
+        self.world().dns = vec![Ipv4Addr::new(192, 168, 1, 1).into()];
+        Ok(())
+    }
+    fn dns_servers(&self) -> Vec<DnsServer> {
+        Vec::new()
+    }
+    fn egress(&self, ip: IpAddr) -> Result<Way> {
+        Ok(if self.blocked(&ip.to_string()) { Way::Unreachable } else { Way::Dev("eth0".into()) })
+    }
+    fn kill(&mut self, _: &ProcessRef) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// What a fake session was asked to do.
+#[derive(Default)]
+struct Sessions {
+    started: usize,
+    /// Fail the next start.
+    fail_start: bool,
+    stopped: usize,
+    acks: Vec<(u64, bool)>,
+}
+
+#[derive(Clone, Default)]
+struct Fakes(Arc<Mutex<Sessions>>);
+
+impl Fakes {
+    fn get(&self) -> MutexGuard<'_, Sessions> {
+        self.0.lock().unwrap()
+    }
+}
+
+impl Tunnels for Fakes {
+    fn start(&self, _: Profile, _: &Credentials, _: EventSink) -> Result<Box<dyn TunnelSession>> {
+        let mut s = self.get();
+        if std::mem::take(&mut s.fail_start) {
+            bail!("the engine is missing");
+        }
+        s.started += 1;
+        Ok(Box::new(Fake(self.clone())))
+    }
+}
+
+struct Fake(Fakes);
+
+impl TunnelSession for Fake {
+    fn ack(&mut self, id: u64, ok: bool) {
+        self.0.get().acks.push((id, ok));
+    }
+    fn reconnect(&mut self) {}
+    fn stop(&mut self) {
+        self.0.get().stopped += 1;
+    }
+    fn kill(&mut self) {}
+}
+
+struct Lab {
+    c: Controller<Net>,
+    net: Net,
+    fakes: Fakes,
+    profile: String,
+    _dir: tempfile::TempDir,
+}
+
+const PROFILE: &str = "client\nremote 5.5.5.5 1194 udp\n<ca>\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n</ca>\n";
+
+fn real_world() -> World {
+    let route = |dest: &str, gateway: Option<&str>| KernelRoute {
+        dest: dest.parse().unwrap(),
+        dev: "eth0".into(),
+        gateway: gateway.map(|g| g.parse().unwrap()),
+        metric: 100,
+        unreachable: false,
+        ours: false,
+    };
+    World {
+        routes: vec![route("0.0.0.0/0", Some("192.168.1.1")), route("192.168.1.0/24", None)],
+        dns: vec![Ipv4Addr::new(192, 168, 1, 1).into()],
+        ..World::default()
+    }
+}
+
+impl Lab {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let net = Net(Arc::new(Mutex::new(real_world())));
+        let manager = NetManager::new(net.clone(), dir.path().join("journal.json"), "tun").unwrap();
+        let mut store = Store::open(dir.path().join("profiles")).unwrap();
+        let (profile, _) = store.import("office", PROFILE).unwrap();
+        let fakes = Fakes::default();
+        let (tx, _) = mpsc::unbounded_channel();
+        let (events, _) = broadcast::channel(16);
+        let c = Controller::new(manager, store, Box::new(fakes.clone()), "tun".into(), tx, events);
+        Self { c, net, fakes, profile: profile.id, _dir: dir }
+    }
+
+    fn connect(&mut self) -> Result<()> {
+        self.command(Command::Connect { profile_id: self.profile.clone(), credentials: Credentials::default() })
+    }
+
+    fn command(&mut self, command: Command) -> Result<()> {
+        match self.c.command(command)? {
+            Reply::Error(e) => bail!(e),
+            _ => Ok(()),
+        }
+    }
+
+    fn event(&mut self, event: BackendEvent) {
+        self.c.backend_event(event);
+    }
+
+    /// The server's side of a session that comes up with a full tunnel.
+    fn come_up(&mut self) {
+        self.event(BackendEvent::Protect { id: 1, ip: "5.5.5.5".parse().unwrap() });
+        self.event(BackendEvent::Tunnel { id: 2, config: Box::new(full()) });
+        let servers = vec!["5.5.5.5".parse().unwrap()];
+        let endpoint = "5.5.5.5:1194".into();
+        self.event(BackendEvent::Connected { endpoint, transport: "UDP".into(), servers });
+    }
+
+    fn connected(&mut self) {
+        self.connect().unwrap();
+        self.come_up();
+        assert_eq!(self.state(), State::Connected);
+    }
+
+    fn exit(&mut self, reason: Option<&str>) {
+        self.event(BackendEvent::Exit(reason.map(str::to_owned)));
+    }
+
+    /// Connected, and then the session ends by itself.
+    fn blocked(&mut self) {
+        self.connected();
+        self.exit(Some("the engine crashed"));
+        assert_eq!(self.state(), State::Blocked);
+        assert!(self.net.blocked("9.9.9.9"));
+    }
+
+    fn state(&self) -> State {
+        self.c.status().state
+    }
+
+    fn open(&self) -> bool {
+        !self.net.blocked("9.9.9.9")
+    }
+
+    /// Let the timers run as if their time had come.
+    fn tick(&mut self) {
+        self.c.next_tick = Instant::now();
+        self.c.tick();
+    }
+
+    fn expire_pause(&mut self) {
+        let pause = self.c.session.as_mut().and_then(|s| s.pause.as_mut()).expect("paused");
+        pause.until = Some(Duration::ZERO);
+        self.tick();
+    }
+}
+
+fn full() -> TunnelConfig {
+    TunnelConfig {
+        dev: "tun".into(),
+        addresses: vec!["10.8.0.2/24".parse().unwrap()],
+        full_ipv4: true,
+        dns: DnsConfig { servers: vec!["10.8.0.1".parse().unwrap()], ..Default::default() },
+        ..Default::default()
+    }
+}
+
+fn pause(secs: Option<u64>) -> Command {
+    Command::Pause { duration_secs: secs, dormant: false }
+}
+
+#[test]
+fn a_session_connects_pauses_and_disconnects() {
+    let mut lab = Lab::new();
+    lab.connected();
+    assert!(!lab.open());
+    lab.command(pause(None)).unwrap();
+    assert!(lab.open() && lab.state() == State::Paused);
+    lab.command(Command::Resume).unwrap();
+    assert!(!lab.open() && lab.state() == State::Connected);
+    lab.command(Command::Disconnect).unwrap();
+    assert_eq!(lab.fakes.get().stopped, 1);
+    lab.exit(None);
+    assert!(lab.open() && lab.state() == State::Disconnected);
+    assert!(lab.net.ours().is_empty());
+}
+
+#[test]
+fn a_fatal_error_while_paused_indefinitely_leaves_traffic_open() {
+    let mut lab = Lab::new();
+    lab.connected();
+    lab.command(pause(None)).unwrap();
+    lab.event(BackendEvent::Fatal(Failure { message: "certificate".into(), credentials: false }));
+    lab.exit(None);
+    assert!(lab.open() && lab.state() == State::Disconnected);
+}
+
+#[test]
+fn an_exit_while_reconnecting_blocks() {
+    let mut lab = Lab::new();
+    lab.connected();
+    lab.event(BackendEvent::Progress(Progress::Retrying));
+    assert_eq!(lab.state(), State::Reconnecting);
+    lab.exit(Some("gone"));
+    assert!(!lab.open() && lab.state() == State::Blocked);
+}
+
+#[test]
+fn disconnecting_or_shutting_down_while_blocked_opens_traffic() {
+    let mut lab = Lab::new();
+    lab.blocked();
+    lab.command(Command::Disconnect).unwrap();
+    assert!(lab.open() && lab.state() == State::Disconnected);
+    assert!(lab.net.ours().is_empty());
+}
+
+#[test]
+fn a_first_connect_that_fails_leaves_the_network_alone() {
+    let mut lab = Lab::new();
+    lab.connect().unwrap();
+    assert!(lab.open(), "nothing is protected yet");
+    lab.event(BackendEvent::Fatal(Failure { message: "no".into(), credentials: true }));
+    lab.exit(None);
+    assert!(lab.open() && lab.state() == State::Disconnected);
+    assert!(lab.net.ours().is_empty());
+}
+
+#[test]
+fn a_connect_that_takes_too_long_is_stopped() {
+    let mut lab = Lab::new();
+    lab.connect().unwrap();
+    lab.c.session.as_mut().unwrap().started = Instant::now().checked_sub(CONNECT_TIMEOUT * 2).unwrap();
+    lab.tick();
+    assert_eq!(lab.fakes.get().stopped, 1);
+}
+
+#[test]
+fn a_flood_of_log_lines_is_bounded() {
+    let mut lab = Lab::new();
+    lab.connected();
+    let before = lab.c.waiting_logs.load(Ordering::Relaxed);
+    assert_eq!(before, 0);
+    for i in 0..20_000 {
+        lab.c.waiting_logs.fetch_add(1, Ordering::Relaxed);
+        lab.event(BackendEvent::Log(format!("line {i}")));
+    }
+    assert_eq!(lab.c.waiting_logs.load(Ordering::Relaxed), 0);
+}

@@ -44,7 +44,8 @@ fn block_on_daemon(
         let net = NetManager::new(SystemBackend::default(), state_dir.join("journal.json"), dev)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(1024);
-        let mut controller = Controller::new(net, store, programs, dev.to_owned(), tx.clone(), events.clone());
+        let tunnels = Box::new(programs);
+        let mut controller = Controller::new(net, store, tunnels, dev.to_owned(), tx.clone(), events.clone());
         controller.recover();
         controller.log(Severity::Info, &format!("vpn-daemon {VERSION} started"));
 
