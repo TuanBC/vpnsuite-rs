@@ -18,6 +18,8 @@ pub struct ProcessRef {
 #[serde(default)]
 pub struct Entries {
     pub engine: Option<ProcessRef>,
+    /// An interface that outlives our processes and must be deleted.
+    pub interface: Option<String>,
     /// Routes that keep the VPN server reachable outside the tunnel.
     pub pins: Vec<Route>,
     pub tunnel: Vec<Route>,

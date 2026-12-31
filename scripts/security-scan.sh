@@ -3,7 +3,7 @@
 #
 #   scripts/security-scan.sh [CHECK...]     default: every source check
 #
-# Source checks: inventory semgrep trivy secrets dependencies workflows cpp shell
+# Source checks: inventory semgrep trivy secrets dependencies workflows cpp shell core
 # After a build:  binaries   hardening of the release programs
 #
 # Scanners are downloaded to target/tools and checked against the hashes below.
@@ -143,9 +143,28 @@ check_shell() {
     echo "shellcheck: ${#scripts[@]} scripts"
 }
 
+# No scanner recognises the vendored OpenVPN 3 Core, so ask the CVE database and
+# upstream directly. The version ranges in the database are unreliable: every ID
+# has to be reviewed by a person and noted in engine/reviewed-cves.txt.
+check_core() {
+    local pinned latest known=0 id
+    pinned="$(sed -n 's|^readonly CORE_TAG="release/\(.*\)"|\1|p' scripts/fetch-openvpn3-core.sh)"
+    latest="$(git ls-remote --tags --refs "$github/OpenVPN/openvpn3.git" 'release/*' | sed 's|.*/||' | sort -V | tail -1)"
+    [[ -n "$pinned" && -n "$latest" ]] || fail "cannot read the versions of OpenVPN 3 Core"
+    curl -sSf --proto '=https' --retry 5 --retry-delay 6 -m 60 -o "$reports/core-cves.json" \
+        'https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString=cpe:2.3:a:openvpn:openvpn_3'
+    while read -r id; do
+        known=$((known + 1))
+        grep -q "^$id " engine/reviewed-cves.txt || fail "$id affects OpenVPN 3 Core and is not reviewed"
+    done < <(jq -r '.vulnerabilities[].cve.id' "$reports/core-cves.json")
+    ((known > 0)) || fail "the CVE database returned nothing"
+    [[ "$pinned" == "$latest" ]] || fail "OpenVPN 3 Core $latest is out, $pinned is pinned"
+    echo "OpenVPN 3 Core $pinned is the latest release; $known known CVEs reviewed"
+}
+
 check_binaries() {
     local file info
-    for file in target/release/{vpn-daemon,vpn-gui,vpnctl} engine/build/engine/ovpn3-engine; do
+    for file in target/release/{vpn-daemon,vpn-gui,vpnctl,wg-userspace} engine/build/engine/ovpn3-engine; do
         [[ -x "$file" ]] || fail "$file is not built"
         info="$(readelf -Wldh "$file")"
         grep -q 'Type: *DYN' <<<"$info" || fail "$file: not position independent"
@@ -161,7 +180,7 @@ check_binaries() {
     done
 }
 
-(($#)) || set -- inventory semgrep trivy secrets dependencies workflows cpp shell
+(($#)) || set -- inventory semgrep trivy secrets dependencies workflows cpp shell core
 for check in "$@"; do
     declare -F "check_$check" >/dev/null || fail "unknown check: $check"
     echo "== $check"

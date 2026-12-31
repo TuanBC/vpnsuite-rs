@@ -14,8 +14,10 @@ path = "src/main.rs"
 [dependencies]
 vpnsuite-protocol.workspace = true
 vpnsuite-core-net.workspace = true
+vpnsuite-backend.workspace = true
+vpnsuite-backend-openvpn.workspace = true
+vpnsuite-backend-wireguard.workspace = true
 anyhow.workspace = true
-ipnet.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

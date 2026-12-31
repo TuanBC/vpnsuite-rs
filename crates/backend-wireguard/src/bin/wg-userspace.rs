@@ -1,0 +1,40 @@
+//! User-space WireGuard for systems without the kernel module.
+//!
+//! Started by vpn-daemon, which configures it through WireGuard's usual control
+//! socket. It starts as root only to open the tun device and that socket, and
+//! gives up all privileges before it has a key or a peer.
+
+use boringtun::device::{DeviceConfig, DeviceHandle};
+use nix::unistd::{Gid, Uid, setgroups, setresgid, setresuid};
+use rustix::process::{Signal, set_parent_process_death_signal};
+use rustix::thread::set_no_new_privs;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Written by the daemon; nobody gains anything by running this by hand.
+    // nosemgrep: rust.lang.security.args.args
+    let args: Vec<String> = std::env::args().collect();
+    let [_, name, uid, gid] = args.as_slice() else { return Err("usage: wg-userspace INTERFACE UID GID".into()) };
+    let (uid, gid) = (uid.parse::<u32>()?, gid.parse::<u32>()?);
+
+    set_no_new_privs(true)?; // first, because it only covers threads started later
+    let config = DeviceConfig {
+        // An unconnected socket keeps working when the computer changes networks.
+        use_connected_socket: false,
+        // More queues would have to be opened as root.
+        use_multi_queue: false,
+        ..DeviceConfig::default()
+    };
+    let mut device = DeviceHandle::new(name, config).map_err(|e| format!("cannot create {name}: {e:?}"))?;
+
+    if uid != 0 {
+        // The C library applies these to every thread, unlike the system calls.
+        let (uid, gid) = (Uid::from_raw(uid), Gid::from_raw(gid));
+        setgroups(&[])?;
+        setresgid(gid, gid, gid)?;
+        setresuid(uid, uid, uid)?;
+    }
+    // After the change of user, which resets it.
+    set_parent_process_death_signal(Some(Signal::KILL))?;
+    device.wait();
+    Ok(())
+}

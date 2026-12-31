@@ -5,9 +5,12 @@
 // waits for an acknowledgement, so the daemon's journal covers every change
 // made to the system.
 //
+// It starts as root only to open the tun device, and gives up all privileges
+// before it reads any input: ovpn3-engine DEV UID GID
+//
 // Protocol: one JSON object per line.
 //   stdin   {"cmd":"start","config":..,"username":..,"password":..,
-//            "key_passphrase":..,"dev":..,"allow_legacy_ciphers":bool}
+//            "key_passphrase":..,"allow_legacy_ciphers":bool}
 //           {"cmd":"ack","id":N,"ok":bool}
 //           {"cmd":"reconnect"}   {"cmd":"stop"}   end of file also stops
 //   stdout  {"t":"log","text":..}
@@ -36,6 +39,7 @@
 #include <thread>
 
 #include <fcntl.h>
+#include <grp.h>
 #include <linux/if.h>
 #include <linux/if_tun.h>
 #include <sys/ioctl.h>
@@ -133,15 +137,9 @@ class Acks
 class EngineClient : public api::OpenVPNClient
 {
   public:
-    EngineClient(Acks &acks, std::string dev)
-        : acks_(acks), dev_(std::move(dev))
+    EngineClient(Acks &acks, std::string dev, int tun_fd)
+        : acks_(acks), dev_(std::move(dev)), tun_fd_(tun_fd)
     {
-    }
-
-    ~EngineClient() override
-    {
-        if (tun_fd_ >= 0)
-            ::close(tun_fd_);
     }
 
     void event(const api::Event &ev) override
@@ -210,9 +208,6 @@ class EngineClient : public api::OpenVPNClient
 
     int tun_builder_establish() override
     {
-        if (tun_fd_ < 0 && !open_tun())
-            return -1;
-
         Json::Value m;
         m["t"] = "tun";
         m["dev"] = dev_;
@@ -293,33 +288,47 @@ class EngineClient : public api::OpenVPNClient
     }
 
   private:
-    bool open_tun()
-    {
-        const int fd = ::open("/dev/net/tun", O_RDWR | O_CLOEXEC | O_NONBLOCK);
-        if (fd < 0)
-        {
-            emit_log(std::string("cannot open /dev/net/tun: ") + std::strerror(errno));
-            return false;
-        }
-        struct ifreq ifr = {};
-        ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
-        std::strncpy(ifr.ifr_name, dev_.c_str(), IFNAMSIZ - 1);
-        if (::ioctl(fd, TUNSETIFF, &ifr) < 0)
-        {
-            emit_log("cannot create " + dev_ + ": " + std::strerror(errno));
-            ::close(fd);
-            return false;
-        }
-        dev_ = ifr.ifr_name;
-        tun_fd_ = fd;
-        return true;
-    }
-
     Acks &acks_;
     std::string dev_;
-    int tun_fd_ = -1;
+    const int tun_fd_;
     openvpn::TunBuilderCapture::Ptr capture_;
 };
+
+// Returns -1 after reporting the reason.
+int open_tun(const char *dev)
+{
+    const int fd = ::open("/dev/net/tun", O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0)
+    {
+        emit_exit(true, std::string("cannot open /dev/net/tun: ") + std::strerror(errno));
+        return -1;
+    }
+    struct ifreq ifr = {};
+    ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+    std::strncpy(ifr.ifr_name, dev, IFNAMSIZ - 1);
+    if (::ioctl(fd, TUNSETIFF, &ifr) < 0)
+    {
+        emit_exit(true, std::string("cannot create ") + dev + ": " + std::strerror(errno));
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+// Become an ordinary user for good. Everything after this point handles data
+// from the network, so a flaw there must not lead to root.
+bool drop_privileges(const char *uid_text, const char *gid_text)
+{
+    const long uid = std::strtol(uid_text, nullptr, 10);
+    const long gid = std::strtol(gid_text, nullptr, 10);
+    if (uid <= 0 || gid <= 0)
+        return false;
+    return ::setgroups(0, nullptr) == 0
+           && ::setresgid(gid, gid, gid) == 0
+           && ::setresuid(uid, uid, uid) == 0 // also clears all capabilities
+           && ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+           && ::setuid(0) != 0; // there must be no way back
+}
 
 bool read_command(Json::Value &out)
 {
@@ -335,7 +344,7 @@ bool read_command(Json::Value &out)
     return true;
 }
 
-int run()
+int run(const std::string &dev, int tun_fd)
 {
     Json::Value start;
     if (!read_command(start) || start["cmd"].asString() != "start")
@@ -359,7 +368,7 @@ int run()
     }
 
     Acks acks;
-    EngineClient client(acks, start["dev"].asString());
+    EngineClient client(acks, dev, tun_fd);
 
     const api::EvalConfig eval = client.eval_config(config);
     if (eval.error)
@@ -439,16 +448,24 @@ int main(int argc, char *argv[])
                   << api::OpenVPNClientHelper::copyright() << '\n';
         return 0;
     }
-    if (argc != 1)
+    if (argc != 4)
     {
-        std::cerr << "usage: " << argv[0] << " [--version]\n"
+        std::cerr << "usage: " << argv[0] << " --version | DEV UID GID\n"
                   << "Started by vpn-daemon; speaks JSON lines on stdin and stdout.\n";
         return 2;
     }
-    // Die with the daemon, even if it is killed. If it is already gone, standard
-    // input is closed and run() ends by itself.
+    std::signal(SIGPIPE, SIG_IGN);
+    const int tun_fd = open_tun(argv[1]);
+    if (tun_fd < 0)
+        return 1;
+    if (!drop_privileges(argv[2], argv[3]))
+    {
+        emit_exit(true, "cannot give up root privileges");
+        return 1;
+    }
+    // Changing the user resets both of these. Die with the daemon, even if it is
+    // killed; if it is already gone, standard input is closed and run() ends.
     ::prctl(PR_SET_PDEATHSIG, SIGKILL);
     ::prctl(PR_SET_DUMPABLE, 0); // holds credentials: no core dumps or ptrace
-    std::signal(SIGPIPE, SIG_IGN);
-    return run();
+    return run(argv[1], tun_fd);
 }

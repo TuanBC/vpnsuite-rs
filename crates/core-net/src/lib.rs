@@ -121,6 +121,10 @@ pub trait Backend: Send {
     fn put_route(&mut self, route: &Route) -> Result<()>;
     /// Succeeds when the route is already gone.
     fn del_route(&mut self, route: &Route) -> Result<()>;
+    /// Fails if the kernel does not support WireGuard.
+    fn create_wireguard(&mut self, dev: &str) -> Result<()>;
+    /// Succeeds when the interface is already gone.
+    fn delete_interface(&mut self, dev: &str) -> Result<()>;
     fn configure_interface(&mut self, config: &TunnelConfig) -> Result<()>;
     /// Whether routes into the tunnel need a next hop.
     fn tunnel_needs_gateway(&self) -> bool {

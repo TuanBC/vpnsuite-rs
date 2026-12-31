@@ -86,6 +86,18 @@ impl<B: Backend> NetManager<B> {
         })
     }
 
+    /// Create the kernel WireGuard interface. It is deleted by [`Self::teardown`].
+    pub fn create_wireguard(&mut self) -> Result<()> {
+        self.journal.entries.interface = Some(self.dev.clone());
+        self.journal.save()?;
+        let result = self.backend.create_wireguard(&self.dev);
+        if result.is_err() {
+            self.journal.entries.interface = None;
+            self.journal.save()?;
+        }
+        result
+    }
+
     /// Set addresses only, leaving traffic alone. For sessions that come up
     /// while paused.
     pub fn configure_interface(&mut self, config: &TunnelConfig) -> Result<()> {
@@ -207,6 +219,12 @@ impl<B: Backend> NetManager<B> {
         if let Err(e) = self.deactivate() {
             errors.push(e);
         }
+        if let Some(dev) = self.journal.entries.interface.take()
+            && let Err(e) = self.backend.delete_interface(&dev)
+        {
+            errors.push(e);
+            self.journal.entries.interface = Some(dev);
+        }
         let pins = std::mem::take(&mut self.journal.entries.pins);
         self.journal.entries.pins = self.delete_all(pins, &mut errors);
         self.journal.entries.engine = None;
@@ -301,6 +319,7 @@ mod tests {
         dns: Vec<IpAddr>,
 
         changes_left: Option<usize>,
+        interface: Option<String>,
         no_ipv6: bool,
         killed: Vec<u32>,
     }
@@ -337,6 +356,12 @@ mod tests {
         }
         fn del_route(&mut self, route: &Route) -> Result<()> {
             self.change(|w| w.routes.retain(|r| !(r.ours && r.dest == route.dest)))
+        }
+        fn create_wireguard(&mut self, dev: &str) -> Result<()> {
+            self.change(|w| w.interface = Some(dev.to_owned()))
+        }
+        fn delete_interface(&mut self, _: &str) -> Result<()> {
+            self.change(|w| w.interface = None)
         }
         fn configure_interface(&mut self, _: &TunnelConfig) -> Result<()> {
             Ok(())
@@ -471,6 +496,7 @@ mod tests {
             s.fake.0.lock().unwrap().changes_left = Some(steps);
             let run = (|| {
                 m.protect(ip("5.5.5.5"))?;
+                m.create_wireguard()?;
                 m.try_activate(&full())?;
                 m.deactivate()?;
                 m.try_activate(&full())
@@ -508,6 +534,12 @@ mod tests {
             }
             fn del_route(&mut self, r: &Route) -> Result<()> {
                 self.0.del_route(r)
+            }
+            fn create_wireguard(&mut self, d: &str) -> Result<()> {
+                self.0.create_wireguard(d)
+            }
+            fn delete_interface(&mut self, d: &str) -> Result<()> {
+                self.0.delete_interface(d)
             }
             fn configure_interface(&mut self, c: &TunnelConfig) -> Result<()> {
                 self.0.configure_interface(c)

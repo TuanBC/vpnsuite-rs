@@ -3,6 +3,9 @@ resolver = "3"
 members = [
     "crates/protocol",
     "crates/core-net",
+    "crates/backend",
+    "crates/backend-openvpn",
+    "crates/backend-wireguard",
     "crates/daemon",
     "crates/cli",
     "crates/gui",
@@ -17,6 +20,9 @@ license = "GPL-3.0-only"
 [workspace.dependencies]
 vpnsuite-protocol = { path = "crates/protocol" }
 vpnsuite-core-net = { path = "crates/core-net" }
+vpnsuite-backend = { path = "crates/backend" }
+vpnsuite-backend-openvpn = { path = "crates/backend-openvpn" }
+vpnsuite-backend-wireguard = { path = "crates/backend-wireguard" }
 
 anyhow = "1"
 base64 = "0.22"
@@ -24,7 +30,7 @@ clap = { version = "4", features = ["derive"] }
 ipnet = { version = "2", features = ["serde"] }
 keyring = { version = "3", default-features = false }
 libc = "0.2"
-rustix = { version = "1", features = ["fs", "process", "termios", "time"] }
+rustix = { version = "1", features = ["fs", "process", "termios", "thread", "time"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

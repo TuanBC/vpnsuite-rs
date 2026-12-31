@@ -17,9 +17,11 @@ REPO_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/../.." && pwd)
 ENGINE_BIN=${ENGINE_BIN:-$REPO_DIR/engine/build/engine/ovpn3-engine}
 TARGET_DIR=${TARGET_DIR:-$REPO_DIR/target}
 OUT_DIR=${OUT_DIR:-$REPO_DIR/dist}
+mkdir -p "$OUT_DIR"
+OUT_DIR=$(cd "$OUT_DIR" && pwd)
 REL_DIR=$TARGET_DIR/release
 
-VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO_DIR/Cargo.toml" | head -n 1)
+VERSION=${VERSION:-$("$REPO_DIR/scripts/version.sh")}
 ARCH=$(dpkg --print-architecture)
 PKG=vpnsuite
 STAGE=$OUT_DIR/stage-$PKG
@@ -37,6 +39,7 @@ require_file() {
 require_file "$REL_DIR/vpn-daemon"
 require_file "$REL_DIR/vpn-gui"
 require_file "$REL_DIR/vpnctl"
+require_file "$REL_DIR/wg-userspace"
 require_file "$ENGINE_BIN"
 [ -n "$VERSION" ] || die "could not read version from Cargo.toml"
 
@@ -49,6 +52,7 @@ mkdir -p "$STAGE/DEBIAN" \
     "$STAGE/usr/share/icons/hicolor/scalable/apps"
 
 install -m 0755 "$REL_DIR/vpn-daemon" "$STAGE/usr/libexec/$PKG/vpn-daemon"
+install -m 0755 "$REL_DIR/wg-userspace" "$STAGE/usr/libexec/$PKG/wg-userspace"
 install -m 0755 "$ENGINE_BIN" "$STAGE/usr/libexec/$PKG/ovpn3-engine"
 install -m 0755 "$REL_DIR/vpn-gui" "$STAGE/usr/bin/vpn-gui"
 install -m 0755 "$REL_DIR/vpnctl" "$STAGE/usr/bin/vpnctl"
@@ -63,7 +67,7 @@ install -m 0644 "$REPO_DIR/LICENSE" "$STAGE/usr/share/doc/$PKG/copyright"
 SHLIBS=$(mktemp -d)
 mkdir "$SHLIBS/debian"
 printf 'Source: %s\n\nPackage: %s\nArchitecture: any\n' "$PKG" "$PKG" >"$SHLIBS/debian/control"
-LINKED=$(cd "$SHLIBS" && dpkg-shlibdeps -O "$REL_DIR/vpn-daemon" "$REL_DIR/vpn-gui" "$REL_DIR/vpnctl" "$ENGINE_BIN" |
+LINKED=$(cd "$SHLIBS" && dpkg-shlibdeps -O "$REL_DIR/vpn-daemon" "$REL_DIR/vpn-gui" "$REL_DIR/vpnctl" "$REL_DIR/wg-userspace" "$ENGINE_BIN" |
     sed -n 's/^shlibs:Depends=//p')
 rm -rf "$SHLIBS"
 [ -n "$LINKED" ] || die "could not determine library dependencies"
@@ -77,7 +81,7 @@ Architecture: $ARCH
 Maintainer: The vpnsuite authors <root@localhost>
 Depends: $LINKED, iproute2, systemd, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0
 Recommends: xdg-desktop-portal, gnome-keyring | kwalletmanager
-Description: desktop VPN client for OpenVPN servers with pause and resume
+Description: desktop VPN client for OpenVPN and WireGuard with pause and resume
  Privileged daemon (vpn-daemon) run by systemd, the ovpn3-engine tunnel
  engine, the Slint GUI (vpn-gui) and the vpnctl command-line client.
 CONTROL
@@ -88,6 +92,11 @@ set -e
 
 if ! getent group vpnsuite >/dev/null; then
     groupadd --system vpnsuite
+fi
+
+# The protocol helpers run as this account. It owns nothing.
+if ! getent passwd vpnsuite-engine >/dev/null; then
+    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin vpnsuite-engine
 fi
 
 if [ "$1" = "configure" ]; then

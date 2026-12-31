@@ -2,14 +2,16 @@ name: Security
 
 on:
   push:
+    branches: ["**"]
   pull_request:
+  workflow_call:
   schedule:
     - cron: "17 4 * * 1" # new vulnerabilities appear without a commit
 
 permissions: {}
 
 concurrency:
-  group: security-${{ github.ref }}
+  group: security-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -22,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [inventory, semgrep, trivy, secrets, dependencies, workflows, cpp, shell]
+        check: [inventory, semgrep, trivy, secrets, dependencies, workflows, cpp, shell, core]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,6 +43,8 @@ jobs:
 
   codeql:
     name: CodeQL (${{ matrix.language }})
+    # GitHub offers code scanning for free only in public repositories.
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:

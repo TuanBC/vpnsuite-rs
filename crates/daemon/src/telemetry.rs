@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+use vpnsuite_backend::Stats;
 use vpnsuite_protocol::Sample;
 
 pub const INTERVAL: Duration = Duration::from_millis(250);
@@ -13,13 +14,15 @@ const WINDOW: usize = 4;
 #[derive(Default)]
 pub struct Telemetry {
     counters: (u64, u64),
+    handshake: Option<u64>,
     recent: VecDeque<(Instant, u64, u64)>,
     history: VecDeque<Sample>,
 }
 
 impl Telemetry {
-    pub fn update(&mut self, rx: u64, tx: u64) {
-        self.counters = (rx, tx);
+    pub fn update(&mut self, stats: Stats) {
+        self.counters = (stats.rx_bytes, stats.tx_bytes);
+        self.handshake = stats.last_handshake_secs;
     }
 
     /// Call every [`INTERVAL`], also when idle, so the graph keeps moving.
@@ -38,6 +41,7 @@ impl Telemetry {
             tx_bytes_per_sec: rate(tx, tx0),
             rx_total: rx,
             tx_total: tx,
+            last_handshake_secs: self.handshake,
         };
         self.history.push_back(sample);
         if self.history.len() > HISTORY {
@@ -61,7 +65,11 @@ mod tests {
         let start = Instant::now();
         let samples: Vec<_> = (0..20u32)
             .map(|i| {
-                t.update(u64::from(i) * 250_000, u64::from(i) * 25_000);
+                t.update(Stats {
+                    rx_bytes: u64::from(i) * 250_000,
+                    tx_bytes: u64::from(i) * 25_000,
+                    ..Stats::default()
+                });
                 t.sample(start + INTERVAL * i, 0)
             })
             .collect();

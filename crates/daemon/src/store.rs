@@ -3,9 +3,10 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use vpnsuite_backend_wireguard::Config as WireGuardConfig;
 use vpnsuite_core_net::write_atomic;
-use vpnsuite_protocol::ProfileInfo;
-use vpnsuite_protocol::profile::Profile;
+use vpnsuite_protocol::profile::Profile as OpenVpnProfile;
+use vpnsuite_protocol::{ProfileInfo, ProfileKind};
 
 const MAX_PROFILES: usize = 500;
 
@@ -15,20 +16,63 @@ struct Stored {
     config: String,
 }
 
+pub enum Profile {
+    OpenVpn(OpenVpnProfile),
+    WireGuard(WireGuardConfig),
+}
+
+impl Profile {
+    /// Parse and sanitize. The second value lists what was left out.
+    fn parse(text: &str) -> Result<(Self, Vec<String>)> {
+        Ok(match ProfileKind::detect(text) {
+            ProfileKind::OpenVpn => {
+                let (profile, warnings) = OpenVpnProfile::parse(text)?;
+                (Self::OpenVpn(profile), warnings)
+            }
+            ProfileKind::WireGuard => {
+                let (config, warnings) = WireGuardConfig::parse(text).map_err(anyhow::Error::msg)?;
+                (Self::WireGuard(config), warnings)
+            }
+        })
+    }
+
+    fn render(&self) -> String {
+        match self {
+            Self::OpenVpn(p) => p.render(),
+            Self::WireGuard(c) => c.render(),
+        }
+    }
+}
+
 pub struct Store {
     dir: PathBuf,
 }
 
 fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
-    let remote = &profile.remotes()[0]; // `Profile::parse` guarantees one
-    ProfileInfo {
-        id: id.to_owned(),
-        name: name.to_owned(),
-        server: format!("{}:{}", remote.host, remote.port),
-        // "tcp-client", "udp4" and so on are details the user did not choose.
-        transport: if remote.proto.starts_with("tcp") { "TCP" } else { "UDP" }.into(),
-        needs_credentials: profile.needs_credentials(),
-        needs_key_passphrase: profile.needs_key_passphrase(),
+    let (id, name) = (id.to_owned(), name.to_owned());
+    match profile {
+        Profile::OpenVpn(profile) => {
+            let remote = &profile.remotes()[0]; // parsing guarantees one
+            ProfileInfo {
+                id,
+                name,
+                kind: ProfileKind::OpenVpn,
+                server: format!("{}:{}", remote.host, remote.port),
+                // "tcp-client", "udp4" and so on are details the user did not choose.
+                transport: if remote.proto.starts_with("tcp") { "TCP" } else { "UDP" }.into(),
+                needs_credentials: profile.needs_credentials(),
+                needs_key_passphrase: profile.needs_key_passphrase(),
+            }
+        }
+        Profile::WireGuard(config) => ProfileInfo {
+            id,
+            name,
+            kind: ProfileKind::WireGuard,
+            server: config.first_endpoint().map(ToString::to_string).unwrap_or_default(),
+            transport: "UDP".into(),
+            needs_credentials: false,
+            needs_key_passphrase: false,
+        },
     }
 }
 

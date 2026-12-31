@@ -11,15 +11,21 @@ ExecStart=/usr/libexec/vpnsuite/vpn-daemon
 Restart=always
 RestartSec=1
 KillMode=control-group
-RuntimeDirectory=vpnsuite
+# The second one holds the control socket of user-space WireGuard.
+RuntimeDirectory=vpnsuite wireguard
 RuntimeDirectoryMode=0755
 StateDirectory=vpnsuite
 StateDirectoryMode=0700
 
-# Privilege and filesystem hardening. The daemon must keep CAP_NET_ADMIN and
-# friends to manage routes, DNS and the TUN device, so only the minimum set is kept.
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN CAP_DAC_OVERRIDE CAP_KILL
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN CAP_DAC_OVERRIDE CAP_KILL
+# NET_ADMIN: routes and the tunnel device. CHOWN, DAC_OVERRIDE: the socket's
+# group and /etc/resolv.conf. SETUID, SETGID, KILL: start the protocol helpers as
+# another user, and end them.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE CAP_KILL CAP_SETUID CAP_SETGID
+UMask=0077
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources
+SystemCallErrorNumber=EPERM
 NoNewPrivileges=yes
 ProtectSystem=strict
 # /etc must stay writable: /etc/resolv.conf is replaced by rename.

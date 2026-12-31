@@ -7,11 +7,11 @@ use std::path::PathBuf;
 use vpnsuite_protocol::profile::inline_external_files;
 use vpnsuite_protocol::transport::{self, Client};
 use vpnsuite_protocol::{
-    Command, Credentials, Egress, Event, LogLine, ProfileInfo, Reply, Secret, ServerMsg, State, Status,
+    Command, Credentials, Egress, Event, LogLine, ProfileInfo, ProfileKind, Reply, Secret, ServerMsg, State, Status,
 };
 
 #[derive(Parser)]
-#[command(version, about = "Control the VPN from the command line")]
+#[command(version = vpnsuite_protocol::VERSION, about = "Control the VPN from the command line")]
 struct Cli {
     /// Print raw JSON
     #[arg(long, global = true)]
@@ -26,7 +26,7 @@ enum Action {
     Status,
     /// List imported profiles
     Profiles,
-    /// Import an .ovpn file, including the files it refers to
+    /// Import an .ovpn or WireGuard .conf file, including the files it refers to
     Import {
         file: PathBuf,
         /// Defaults to the file name
@@ -55,6 +55,9 @@ enum Action {
     Pause {
         /// Resume automatically after this long: 30s, 15m, 2h
         duration: Option<String>,
+        /// WireGuard only: also stop keepalives, so that nothing is sent at all
+        #[arg(long)]
+        dormant: bool,
     },
     /// Send traffic through the VPN again
     Resume,
@@ -265,7 +268,10 @@ async fn run(cli: Cli) -> Result<()> {
             let bytes = std::fs::read(&file).with_context(|| format!("cannot read {}", file.display()))?;
             let text = String::from_utf8(bytes).context("the file is not text")?;
             let base = file.parent().unwrap_or(std::path::Path::new("."));
-            let config = inline_external_files(&text, base)?;
+            let config = match ProfileKind::detect(&text) {
+                ProfileKind::OpenVpn => inline_external_files(&text, base)?,
+                ProfileKind::WireGuard => text,
+            };
             let name = name.or_else(|| Some(file.file_stem()?.to_string_lossy().into_owned())).unwrap_or_default();
             call(&mut client, Command::ImportProfile { name, config }).await?
         }
@@ -303,9 +309,9 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
-        Action::Pause { duration } => {
+        Action::Pause { duration, dormant } => {
             let duration_secs = duration.as_deref().map(parse_duration).transpose()?;
-            call(&mut client, Command::Pause { duration_secs }).await?;
+            call(&mut client, Command::Pause { duration_secs, dormant }).await?;
             call(&mut client, Command::Status).await?
         }
         Action::Resume => {
@@ -379,7 +385,7 @@ async fn run(cli: Cli) -> Result<()> {
         Reply::Profiles(list) if list.is_empty() => println!("No profiles. Import one with `vpnctl import FILE`."),
         Reply::Profiles(list) => {
             for p in list {
-                println!("{}  {:<30} {} {}", p.id, p.name, p.server, p.transport);
+                println!("{}  {:<30} {:<9}  {} {}", p.id, p.name, p.kind.label(), p.server, p.transport);
             }
         }
         Reply::Imported { profile, warnings } => {

@@ -236,6 +236,17 @@ impl Backend for LinuxBackend {
         }
     }
 
+    fn create_wireguard(&mut self, dev: &str) -> Result<()> {
+        run("ip", &["link", "add", "dev", dev, "type", "wireguard"]).map(drop)
+    }
+
+    fn delete_interface(&mut self, dev: &str) -> Result<()> {
+        match run("ip", &["link", "del", "dev", dev]) {
+            Err(e) if format!("{e:#}").contains("Cannot find device") => Ok(()),
+            other => other.map(drop),
+        }
+    }
+
     fn configure_interface(&mut self, config: &TunnelConfig) -> Result<()> {
         let dev = config.dev.as_str();
         if let Some(mtu) = config.mtu {
@@ -384,8 +395,9 @@ impl Backend for LinuxBackend {
 
     fn kill(&mut self, process: &ProcessRef) -> Result<()> {
         let running = || {
-            process_start(process.pid)
-                .is_some_and(|(name, start)| start == process.started && matches!(&*name, "ovpn3-engine" | "openvpn"))
+            process_start(process.pid).is_some_and(|(name, start)| {
+                start == process.started && matches!(&*name, "ovpn3-engine" | "wg-userspace")
+            })
         };
         if !running() {
             return Ok(());

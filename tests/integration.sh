@@ -4,10 +4,10 @@
 #   cargo build --release && cmake --build engine/build/engine
 #
 #   tests/integration.sh           every group, in parallel, each in its own lab
-#   tests/integration.sh GROUP     one of: basics pause network crash ipv6
+#   tests/integration.sh GROUP     one of: basics pause network crash ipv6 wireguard
 set -uo pipefail
 
-groups=(basics pause network crash ipv6)
+groups=(basics pause network crash ipv6 wireguard)
 if (($# == 0)); then
     out="$(mktemp -d)"
     for group in "${groups[@]}"; do
@@ -33,6 +33,9 @@ lab="$root/tests/lab/lab.sh"
 lab_dir="${LAB_DIR:-/run/ovpn-lab}"
 work="$(mktemp -d)"
 export VPNSUITE_SOCKET="$work/daemon.sock"
+# The virtual machine may emulate its processor, so timing says little there.
+quick=1000
+[[ -n "${IN_VM:-}" ]] && quick=5000
 passed=0
 failed=0
 
@@ -49,7 +52,7 @@ start_daemon() {
     rm -f "$VPNSUITE_SOCKET" # a killed daemon leaves it behind
     # Not through client(): $! must be the daemon, not a subshell.
     ip netns exec ovl-client "$bin/vpn-daemon" --socket "$VPNSUITE_SOCKET" --state-dir "$work/state" \
-        --engine "$engine" >>"$work/daemon.log" 2>&1 &
+        --engine "$engine" --wireguard-helper "$bin/wg-userspace" --wireguard-driver "${WG_DRIVER:-auto}" --engine-user nobody >>"$work/daemon.log" 2>&1 &
     daemon=$!
     until_true 5 test -S "$VPNSUITE_SOCKET"
 }
@@ -64,6 +67,9 @@ until_true() { # SECONDS COMMAND...
 }
 in_tunnel() { [[ "$(web)" == 10.8.0.* ]]; }
 session_moved() { [[ "$(state)" == connected ]] && in_tunnel; }
+wg_web() { [[ "$(web)" == 10.8.4.2 ]]; }
+wg_moved() { [[ "$(state)" == connected ]] && wg_web; }
+wg_received() { ip netns exec ovl-inet wg show ovs-wg transfer | awk '{print $2}'; }
 is() { [[ "$("$1")" == "$2" ]]; }
 
 check() { # NAME COMMAND...
@@ -84,9 +90,14 @@ snapshot() {
     client ip -4 route show table all
     client ip -6 route show 2>/dev/null | sort
     client cat /etc/resolv.conf
-    client ip -o link show type tun 2>/dev/null
+    client ip -br link show | awk '{print $1}'
 }
 clean() { equal "$(snapshot)" "$original"; }
+unprivileged() { # PROGRAM
+    local pid
+    pid="$(pgrep -x "$1" | head -1)" && awk '/^Uid:/ && $2 && $3 && $4 {u=1} /^CapEff:/ && $2 ~ /^0+$/ {e=1}
+        /^CapPrm:/ && $2 ~ /^0+$/ {p=1} /^NoNewPrivs:/ && $2 {n=1} END {exit !(u && e && p && n)}' "/proc/$pid/status"
+}
 no_engine() { ! pgrep -x ovpn3-engine >/dev/null; }
 
 connect() { echo "${2:-test}" | ctl connect "$1" -u "${3:-test}" --password-stdin >/dev/null; }
@@ -123,6 +134,7 @@ test_basics() {
     check "  DNS uses the tunnel" equal "$(lookup)" 10.8.0.1
     check "  no leaks" ctl leak-check
     check "  data cipher is reported" equal "$(ctl --json status | jq -r .session.data_cipher)" AES-256-GCM
+    check "  the engine runs without privileges" unprivileged ovpn3-engine
     check "a second connect is refused" bash -c "! echo x | ip netns exec ovl-client '$bin/vpnctl' connect split -u test --password-stdin 2>/dev/null"
     ctl disconnect >/dev/null
 
@@ -152,7 +164,7 @@ test_pause() {
     start=$(now_ms)
     check "resume" ctl resume
     took=$(($(now_ms) - start))
-    check "  in under a second ($took ms)" test "$took" -lt 1000
+    check "  quickly ($took ms, limit $quick)" test "$took" -lt "$quick"
     check "  traffic uses the tunnel" in_tunnel
     check "  DNS uses the tunnel" equal "$(lookup)" 10.8.0.1
     check "timed pause" ctl pause 3s
@@ -280,6 +292,108 @@ test_ipv6() {
     check "split tunnel leaves IPv6 alone" equal "$(web6)" fd80:1::2
     ctl disconnect >/dev/null
     check "  disconnect restores everything" clean
+}
+
+test_wireguard() {
+    if [[ ! -e /proc/net/if_inet6 ]] && ! ip link add wgtest type wireguard 2>/dev/null; then
+        echo "SKIP  this kernel has neither WireGuard nor IPv6; use tests/vm.sh"
+        return
+    fi
+    ip link del wgtest 2>/dev/null
+    if [[ ! -f "$lab_dir/profiles/wg.conf" ]]; then
+        echo "FAIL  the lab has no WireGuard server; install wireguard-tools"
+        failed=1
+        return
+    fi
+    local before start took ipv6=0
+    if [[ -e /proc/net/if_inet6 ]]; then
+        ipv6=1
+        until_true 10 is web6 fd80:1::2
+        original="$(snapshot)"
+    fi
+
+    check "import warns about PostUp" bash -c "ip netns exec ovl-client '$bin/vpnctl' import '$lab_dir/profiles/wg.conf' 2>&1 | grep -q 'ignored: PostUp'"
+    sed "s|^PublicKey = .*|PublicKey = $(wg genkey | wg pubkey)|" "$lab_dir/profiles/wg.conf" >"$work/wrongkey.conf"
+    ctl import "$work/wrongkey.conf" >/dev/null 2>&1
+    ctl connect wrongkey --no-wait >/dev/null
+    sleep 3
+    check "wrong key: never claims to be connected" equal "$(state)" connecting
+    check "  and leaves traffic alone" equal "$(web)" 10.80.1.2
+    ctl disconnect >/dev/null
+    check "  and cleans up" clean
+
+    start=$(now_ms)
+    check "connects" ctl connect wg
+    took=$(($(now_ms) - start))
+    echo "      $(ctl logs | grep -o 'Using WireGuard in.*' | tail -1), $took ms"
+    check "  traffic uses the tunnel" wg_web
+    check "  DNS uses the tunnel" equal "$(lookup)" 10.8.0.1
+    check "  no leaks" ctl leak-check
+    if pgrep -x wg-userspace >/dev/null; then
+        check "  the helper runs without privileges" unprivileged wg-userspace
+    fi
+    check "  the hook did not run" test ! -e /tmp/ovl-hook-ran
+    check "  last handshake is reported" bash -c "ip netns exec ovl-client timeout 1 '$bin/vpnctl' --json stats | tail -1 | jq -e '.last_handshake_secs < 30'"
+    ((ipv6)) && check "  IPv6 uses the tunnel" equal "$(web6)" fd08:4::2
+
+    check "pause" ctl pause
+    check "  traffic goes direct" equal "$(web)" 10.80.1.2
+    check "  DNS goes direct" equal "$(lookup)" 203.0.113.53
+    ((ipv6)) && check "  IPv6 goes direct" equal "$(web6)" fd80:1::2
+    start=$(now_ms)
+    check "resume" ctl resume
+    took=$(($(now_ms) - start))
+    check "  quickly ($took ms, limit $quick)" test "$took" -lt "$quick"
+    check "  traffic uses the tunnel" wg_web
+    check "timed pause" ctl pause 2s
+    check "  resumes by itself" until_true 5 wg_moved
+
+    client iperf3 -c 203.0.113.80 -t 2 -R >"$work/iperf" 2>&1 &
+    ip netns exec ovl-inet timeout 5 iperf3 -s -1 -B 203.0.113.80 >/dev/null 2>&1
+    wait $!
+    echo "      throughput: $(awk '/receiver/ {print $7, $8}' "$work/iperf" | tail -1)"
+
+    "$lab" uplink eth0 down >/dev/null 2>&1
+    check "switching networks: the session moves" until_true 15 wg_moved
+    "$lab" uplink eth0 up >/dev/null 2>&1
+    until_true 10 wg_moved
+
+    "$lab" stop-server wg >/dev/null 2>&1
+    web >/dev/null
+    check "server loss is noticed" until_true 35 is state reconnecting
+    check "  and traffic is held, not leaked" equal "$(web)" ""
+    "$lab" start-server wg >/dev/null 2>&1
+    check "  recovers when the server returns" until_true 25 wg_moved
+    ctl disconnect >/dev/null
+    check "disconnect restores everything" clean
+
+    # With a keepalive every second, silence is easy to tell from a normal pause.
+    (sed '/^\[Peer\]/a PersistentKeepalive = 1' "$lab_dir/profiles/wg.conf"; echo) >"$work/chatty.conf"
+    ctl import "$work/chatty.conf" >/dev/null 2>&1
+    ctl connect chatty >/dev/null
+    ctl pause >/dev/null
+    before="$(wg_received)"
+    sleep 2.5
+    check "normal pause keeps the session alive" test "$(wg_received)" -gt "$before"
+    ctl resume >/dev/null
+    check "silent pause" ctl pause --dormant
+    sleep 0.5
+    before="$(wg_received)"
+    sleep 2.5
+    check "  sends nothing at all" equal "$(wg_received)" "$before"
+    check "  traffic goes direct" equal "$(web)" 10.80.1.2
+    ctl resume >/dev/null
+    check "  resume shakes hands again" until_true 5 wg_moved
+
+    kill -KILL "$daemon"
+    wait "$daemon" 2>/dev/null
+    start_daemon
+    check "SIGKILL and restart leave no interface, route or DNS change" clean
+    check "no key in logs, status or profiles" bash -c "
+        for key in \$(cat $lab_dir/wg/client.key $lab_dir/wg/psk); do
+            ! { cat $work/daemon.log; for c in status profiles logs; do ip netns exec ovl-client '$bin/vpnctl' --json \$c; done; } |
+                grep -qF \"\$key\" || exit 1
+        done"
 }
 
 echo "== $group"

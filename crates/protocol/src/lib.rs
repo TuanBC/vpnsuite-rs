@@ -10,6 +10,11 @@ pub mod transport;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+/// Set by `scripts/package.sh`, for example to mark nightly builds.
+pub const VERSION: &str = match option_env!("VPNSUITE_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
 /// Bumped on incompatible wire changes; reported in [`Status::protocol`].
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Upper bound on one wire message. Profiles with inline keys are the largest.
@@ -66,6 +71,9 @@ pub enum Command {
     /// `None` pauses until an explicit resume.
     Pause {
         duration_secs: Option<u64>,
+        /// Also stop all VPN traffic, keepalives included. WireGuard only.
+        #[serde(default)]
+        dormant: bool,
     },
     Resume,
     /// Buffered log lines with a sequence number above `after_seq`.
@@ -141,6 +149,30 @@ pub struct Status {
     pub session: Option<SessionDetails>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileKind {
+    #[default]
+    OpenVpn,
+    WireGuard,
+}
+
+impl ProfileKind {
+    /// WireGuard files start with an `[Interface]` section, which no OpenVPN
+    /// profile contains.
+    pub fn detect(text: &str) -> Self {
+        let section = |l: &str| l.trim().trim_start_matches('\u{feff}').eq_ignore_ascii_case("[interface]");
+        if text.lines().any(section) { Self::WireGuard } else { Self::OpenVpn }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenVpn => "OpenVPN",
+            Self::WireGuard => "WireGuard",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionDetails {
     pub interface: String,
@@ -175,6 +207,8 @@ pub enum Ipv6Mode {
 pub struct ProfileInfo {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub kind: ProfileKind,
     /// First remote as `host:port`.
     pub server: String,
     pub transport: String,
@@ -190,6 +224,9 @@ pub struct Sample {
     /// Totals since the session was started, across reconnects.
     pub rx_total: u64,
     pub tx_total: u64,
+    /// Age of the last handshake. WireGuard only.
+    #[serde(default)]
+    pub last_handshake_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -242,7 +279,7 @@ mod tests {
     fn requests_round_trip() {
         for command in [
             Command::Status,
-            Command::Pause { duration_secs: Some(60) },
+            Command::Pause { duration_secs: Some(60), dormant: false },
             Command::Connect {
                 profile_id: "x".into(),
                 credentials: Credentials {
@@ -267,6 +304,12 @@ mod tests {
             let back: ServerMsg = serde_json::from_str(&json).unwrap();
             assert_eq!(serde_json::to_string(&back).unwrap(), json);
         }
+    }
+
+    #[test]
+    fn tells_profiles_apart() {
+        assert_eq!(ProfileKind::detect("\u{feff}# x\n [interface] \nPrivateKey = a"), ProfileKind::WireGuard);
+        assert_eq!(ProfileKind::detect("client\nremote a\n<ca>\n</ca>\n"), ProfileKind::OpenVpn);
     }
 
     #[test]

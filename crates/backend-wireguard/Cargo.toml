@@ -1,0 +1,27 @@
+[package]
+name = "vpnsuite-backend-wireguard"
+description = "WireGuard sessions: .conf parser, kernel driver and user-space fallback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "wg-userspace"
+path = "src/bin/wg-userspace.rs"
+
+[dependencies]
+vpnsuite-backend.workspace = true
+vpnsuite-core-net.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+ipnet.workspace = true
+zeroize.workspace = true
+boringtun = { version = "0.7.1", features = ["device"] }
+nix = { version = "0.30", default-features = false, features = ["user"] }
+rustix.workspace = true
+wireguard-control = "2.0"
+
+[lints]
+workspace = true

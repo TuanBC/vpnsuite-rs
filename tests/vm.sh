@@ -8,6 +8,8 @@
 # --systemd boots systemd first and runs the command as a unit. PREPARE names a
 # script to run before that, for example to install packages.
 #
+# Set WG_DRIVER=userspace to test WireGuard without the kernel module.
+#
 # KERNEL_DIR holds boot/vmlinuz-* and lib/modules/*, for example Ubuntu's
 # linux-image and linux-modules packages unpacked with `dpkg-deb -x`.
 # Needs qemu-system-x86_64, a static busybox, cpio and zstd.
@@ -66,7 +68,7 @@ $b poweroff -f
 INIT
 } >"$work/fs/init"
 # The command travels in the initramfs because the host's files are read-only.
-printf 'cd %q && exec %s\n' "$root" "$(printf '%q ' "$@")" >"$work/fs/vm-command"
+printf 'export WG_DRIVER=%q; cd %q && exec %s\n' "${WG_DRIVER:-auto}" "$root" "$(printf '%q ' "$@")" >"$work/fs/vm-command"
 if ((systemd)); then
     touch "$work/fs/systemd"
     cat >"$work/fs/vm-boot" <<BOOT
@@ -99,5 +101,5 @@ accel=(-accel tcg,thread=multi -cpu max)
 qemu-system-x86_64 "${accel[@]}" -smp "$(nproc)" -m 3G -nographic -no-reboot -nic none \
     -kernel "$kernel" -initrd "$work/initrd" -append "console=ttyS0 quiet panic=-1 loglevel=3" \
     -virtfs local,path=/,mount_tag=host,security_model=none,readonly=on,multidevs=remap |
-    tr -d '\r' | tee "$work/console"
+    stdbuf -o0 tr -d '\r' | tee "$work/console"
 grep -q '^VM-EXIT 0$' "$work/console"

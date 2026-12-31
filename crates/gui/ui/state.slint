@@ -3,6 +3,7 @@ export enum Phase { disconnected, connecting, connected, paused, reconnecting, d
 export struct ProfileRow {
     id: string,
     name: string,
+    kind: string,
     server: string,
     needs-credentials: bool,
     needs-passphrase: bool,
@@ -23,6 +24,10 @@ export global AppState {
     in property <string> detail;
     in property <string> profile-name;
     in property <string> profile-server;
+    in property <string> profile-kind;
+    // WireGuard can fall silent while paused
+    out property <bool> can-be-dormant: profile-kind == "WireGuard";
+    in-out property <bool> dormant;
     in property <string> elapsed;
     in property <string> pause-remaining;
     in property <bool> pause-timed;

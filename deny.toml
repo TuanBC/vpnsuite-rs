@@ -20,6 +20,7 @@ allow = [
     "CC0-1.0",
     "GPL-3.0-only",
     "ISC",
+    "LGPL-2.1-or-later",
     "MIT",
     "MIT-0",
     "MPL-2.0",

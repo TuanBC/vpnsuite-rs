@@ -3,14 +3,14 @@ rules:
   - id: programs-start-only-where-reviewed
     languages: [rust]
     severity: ERROR
-    message: The daemon runs as root. New programs may only be started from core-net's system backend and the engine module.
+    message: The daemon runs as root. New programs may only be started from core-net's system backend and the two tunnel backends.
     pattern-either:
       - pattern: Command::new(...)
       - pattern: std::process::Command::new(...)
       - pattern: tokio::process::Command::new(...)
     paths:
       include: [/crates]
-      exclude: [/crates/core-net/src/linux.rs, /crates/daemon/src/engine.rs]
+      exclude: [/crates/core-net/src/linux.rs, /crates/backend-openvpn/src/lib.rs, /crates/backend-wireguard/src/session.rs]
 
   - id: no-shell
     languages: [rust]

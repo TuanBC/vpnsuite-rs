@@ -7,7 +7,9 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use vpnsuite_protocol::profile::inline_external_files;
 use vpnsuite_protocol::transport::{self, Client};
-use vpnsuite_protocol::{Command, Credentials, Event, LogLine, ProfileInfo, Reply, Sample, ServerMsg, Status};
+use vpnsuite_protocol::{
+    Command, Credentials, Event, LogLine, ProfileInfo, ProfileKind, Reply, Sample, ServerMsg, Status,
+};
 
 const RETRY: Duration = Duration::from_secs(2);
 
@@ -177,7 +179,7 @@ fn import(path: Option<PathBuf>, tx: Sender, deliver: impl Fn(ToUi) + Send + 'st
             Some(path) => path,
             None => {
                 let dialog = rfd::AsyncFileDialog::new().set_title("Import a VPN profile");
-                let dialog = dialog.add_filter("OpenVPN profiles", &["ovpn", "conf"]).add_filter("All files", &["*"]);
+                let dialog = dialog.add_filter("VPN profiles", &["ovpn", "conf"]).add_filter("All files", &["*"]);
                 match dialog.pick_file().await {
                     Some(file) => file.path().to_owned(),
                     None => return,
@@ -196,7 +198,10 @@ fn read_profile(path: &std::path::Path) -> Result<Command, Box<dyn std::error::E
         return Err("the file is too large to be a VPN profile".into());
     }
     let text = String::from_utf8(std::fs::read(path)?).map_err(|_| "this is not a text file")?;
-    let config = inline_external_files(&text, path.parent().unwrap_or(std::path::Path::new(".")))?;
+    let config = match ProfileKind::detect(&text) {
+        ProfileKind::OpenVpn => inline_external_files(&text, path.parent().unwrap_or(std::path::Path::new(".")))?,
+        ProfileKind::WireGuard => text,
+    };
     let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     Ok(Command::ImportProfile { name, config })
 }

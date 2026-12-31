@@ -1,0 +1,14 @@
+[package]
+name = "vpnsuite-backend"
+description = "What the daemon expects from a tunnel protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+vpnsuite-core-net.workspace = true
+
+[lints]
+workspace = true

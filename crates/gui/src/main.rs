@@ -8,7 +8,7 @@ mod keychain;
 mod link;
 
 use link::{ToLink, ToUi};
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -61,6 +61,7 @@ fn row(p: &ProfileInfo) -> ProfileRow {
     ProfileRow {
         id: p.id.as_str().into(),
         name: p.name.as_str().into(),
+        kind: p.kind.label().into(),
         server: format!("{} · {}", p.server, p.transport).into(),
         needs_credentials: p.needs_credentials,
         needs_passphrase: p.needs_key_passphrase,
@@ -114,6 +115,7 @@ impl Ui {
                 }
                 if self.window.window().is_visible() {
                     self.show_speed();
+                    self.show_details();
                 }
             }
             ToUi::Event(Event::Logs(lines)) => self.add_logs(lines),
@@ -162,8 +164,8 @@ impl Ui {
         state.set_pause_timed(status.pause_remaining_secs.is_some());
         let profile = self.profiles.iter().find(|p| Some(&p.id) == status.profile_id.as_ref());
         state.set_profile_name(status.profile_name.as_deref().unwrap_or_default().into());
+        state.set_profile_kind(profile.map(|p| p.kind.label()).unwrap_or_default().into());
         state.set_profile_server(profile.map(|p| row(p).server).unwrap_or_default());
-        state.set_details(ModelRc::new(VecModel::from(details(&status))));
 
         if self.status.state != State::Connecting && status.state == State::Connecting {
             state.set_error(SharedString::new());
@@ -190,8 +192,26 @@ impl Ui {
         }
         self.status = status;
         self.status_at = Instant::now();
+        self.show_details();
         self.tick();
         self.show_speed();
+    }
+
+    fn show_details(&self) {
+        let handshake = self.samples.back().and_then(|s| s.last_handshake_secs);
+        let rows = details(&self.status, handshake);
+        let state = self.state();
+        // Replacing the model would scroll the view back to the top.
+        let shown = state.get_details();
+        if shown.row_count() == rows.len() {
+            for (i, row) in rows.into_iter().enumerate() {
+                if shown.row_data(i).as_ref() != Some(&row) {
+                    shown.set_row_data(i, row);
+                }
+            }
+        } else {
+            state.set_details(ModelRc::new(VecModel::from(rows)));
+        }
     }
 
     /// Advance the clocks that the daemon does not send every second.
@@ -258,7 +278,7 @@ impl Ui {
     }
 }
 
-fn details(status: &Status) -> Vec<DetailRow> {
+fn details(status: &Status, handshake_secs: Option<u64>) -> Vec<DetailRow> {
     let Some(d) = &status.session else { return vec![] };
     let ipv6 = match (&d.ipv6, d.ipv6_mode) {
         (Some(address), _) => address.clone(),
@@ -274,6 +294,7 @@ fn details(status: &Status) -> Vec<DetailRow> {
         ("Search domains", Some(d.search_domains.join("\n"))),
         ("Server", d.endpoint.clone()),
         ("Protocol", d.transport.clone()),
+        ("Last handshake", handshake_secs.map(|s| format!("{} ago", format::clock(s)))),
         ("Data cipher", d.data_cipher.clone()),
         ("Control cipher", d.control_cipher.clone()),
         ("MTU", d.mtu.map(|m| m.to_string())),
@@ -325,7 +346,12 @@ fn wire(window: &AppWindow) {
         });
     });
     state.on_disconnect(|| act(|ui| ui.send(Command::Disconnect)));
-    state.on_pause(|secs| act(|ui| ui.send(pause_command(secs))));
+    state.on_pause(|secs| {
+        act(|ui| {
+            let dormant = ui.state().get_can_be_dormant() && ui.state().get_dormant();
+            ui.send(pause_command(secs, dormant));
+        });
+    });
     state.on_resume(|| act(|ui| ui.send(Command::Resume)));
     state.on_import(|| act(|ui| ui.request(ToLink::Import(None))));
     state.on_remove(|p| {
@@ -357,14 +383,14 @@ fn wire(window: &AppWindow) {
     });
 }
 
-fn pause_command(secs: i32) -> Command {
-    Command::Pause { duration_secs: u64::try_from(secs).ok().filter(|s| *s > 0) }
+fn pause_command(secs: i32, dormant: bool) -> Command {
+    Command::Pause { duration_secs: u64::try_from(secs).ok().filter(|s| *s > 0), dormant }
 }
 
 fn tray() -> Option<AppTray> {
     let tray = AppTray::new().ok()?;
     tray.on_open(|| deliver(ToUi::Raise));
-    tray.on_pause(|secs| act(|ui| ui.send(pause_command(secs))));
+    tray.on_pause(|secs| act(|ui| ui.send(pause_command(secs, false))));
     tray.on_resume(|| act(|ui| ui.send(Command::Resume)));
     tray.on_disconnect(|| act(|ui| ui.send(Command::Disconnect)));
     tray.on_quit(|| drop(slint::quit_event_loop()));
@@ -382,7 +408,7 @@ fn main() -> anyhow::Result<()> {
         match arg.to_str() {
             Some("--hidden") => hidden = true, // start in the tray, for autostart
             Some("--version") => {
-                println!("vpn-gui {}", env!("CARGO_PKG_VERSION"));
+                println!("vpn-gui {}", vpnsuite_protocol::VERSION);
                 return Ok(());
             }
             _ => file = Some(std::path::PathBuf::from(arg)),
@@ -393,7 +419,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     let window = AppWindow::new()?;
-    window.set_version(env!("CARGO_PKG_VERSION").into());
+    window.set_version(vpnsuite_protocol::VERSION.into());
     wire(&window);
     let log_rows = Rc::new(VecModel::default());
     window.global::<AppState>().set_logs(log_rows.clone().into());

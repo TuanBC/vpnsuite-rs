@@ -1,0 +1,4 @@
+rules:
+  self-repository:
+    # GitHub documents "$/" for actions, not for reusable workflows (2026-12).
+    disable: true

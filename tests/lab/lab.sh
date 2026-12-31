@@ -5,7 +5,7 @@
 #   up                         build namespaces, servers, website, DNS, profiles
 #   down                       stop everything the lab started; remove namespaces
 #   status                     show what is running
-#   restart-server NAME        stop then start one server (full|legacy|split|six)
+#   restart-server NAME        stop then start one server (full|legacy|split|six|wg)
 #   stop-server NAME           stop one server
 #   start-server NAME          start one server
 #   uplink eth0|eth1 up|down   bring a client uplink down or back (restores addrs/routes)
@@ -22,6 +22,12 @@ source "$LAB_ROOT/lib/topology.sh"
 source "$LAB_ROOT/lib/pki.sh"
 # shellcheck source=lib/servers.sh
 source "$LAB_ROOT/lib/servers.sh"
+# shellcheck source=lib/wireguard.sh
+source "$LAB_ROOT/lib/wireguard.sh"
+
+# "wg" is the WireGuard server, every other name an OpenVPN server.
+start_named() { if [[ $1 == wg ]]; then wg_start; else start_server "$1"; fi; }
+stop_named() { if [[ $1 == wg ]]; then wg_stop; else stop_server "$1"; fi; }
 
 usage() {
   sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -36,6 +42,7 @@ cmd_down() {
   require_root
   log "stopping lab processes"
   if [[ -d $LAB_DIR/pids ]]; then
+    wg_stop
     stop_all_procs
   fi
   teardown_topology
@@ -59,6 +66,12 @@ cmd_up() {
   for n in "${SERVER_NAMES[@]}"; do
     start_server "$n"
   done
+  if command -v wg >/dev/null; then
+    wg_write_config
+    wg_start || rm -f "$LAB_DIR/profiles/wg.conf"
+  else
+    log "wireguard-tools is not installed: no WireGuard server"
+  fi
   log "up: profiles in $LAB_DIR/profiles, logs in $LAB_DIR/logs"
 }
 
@@ -97,13 +110,13 @@ main() {
     status) cmd_status ;;
     restart-server)
       require_root; [[ $# -eq 1 ]] || die "usage: restart-server NAME"
-      stop_server "$1"; start_server "$1" ;;
+      stop_named "$1"; start_named "$1" ;;
     stop-server)
       require_root; [[ $# -eq 1 ]] || die "usage: stop-server NAME"
-      stop_server "$1" ;;
+      stop_named "$1" ;;
     start-server)
       require_root; [[ $# -eq 1 ]] || die "usage: start-server NAME"
-      start_server "$1" ;;
+      start_named "$1" ;;
     uplink)
       require_root; [[ $# -eq 2 ]] || die "usage: uplink eth0|eth1 up|down"
       uplink_cmd "$1" "$2" ;;
