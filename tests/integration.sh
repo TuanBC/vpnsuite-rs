@@ -12,9 +12,19 @@ if (($# == 0)); then
     out="$(mktemp -d)"
     for group in "${groups[@]}"; do
         # Private mounts, processes and network: groups cannot see each other.
+        # shellcheck disable=SC2016 # the inner shell expands them
         unshare --mount --pid --net --fork --mount-proc bash -c '
-            mkdir -p /etc/netns && mount -t tmpfs tmpfs /etc/netns && mount -t tmpfs tmpfs /run &&
-            mkdir /run/netns && ip link set lo up && exec "$0" "$1"' "$0" "$group" >"$out/$group" 2>&1 &
+            set -e
+            mount -t tmpfs tmpfs /run
+            # A copy of /etc, because resolv.conf is often a link to a file in /run. That
+            # would lead nowhere now, and tell the daemon to use a resolver that is not here.
+            cp -a /etc /run/etc
+            rm -rf /run/etc/resolv.conf /run/etc/netns
+            echo "nameserver 127.0.0.1" >/run/etc/resolv.conf
+            mount --bind /run/etc /etc
+            mkdir /etc/netns /run/netns
+            ip link set lo up
+            exec "$0" "$1"' "$0" "$group" >"$out/$group" 2>&1 &
         pids+=($!)
     done
     result=0
