@@ -50,9 +50,9 @@ pub struct NetManager<B: Backend> {
     ports: Vec<(u16, bool)>,
     /// The filter as last installed by this process.
     installed: Option<Firewall>,
-    /// The name servers in use before the tunnel changed them.
-    /// At the last look there was no way to a server.
+    /// At the last look there was no way to any server.
     offline: bool,
+    /// The name servers in use before the tunnel changed them.
     resolvers: Vec<IpAddr>,
     /// The search domains of that time.
     search: Vec<String>,
@@ -603,12 +603,13 @@ impl<B: Backend> NetManager<B> {
     /// Notice Wi-Fi/LAN switches and repair what the system removed.
     pub fn check_network(&mut self) -> Result<NetworkChange> {
         let mut change = NetworkChange::None;
-        let mut offline = false;
+        let (mut pins, mut unreachable) = (0, 0);
         for pin in self.journal.entries.pins.clone() {
+            pins += 1;
             let ip = pin.dest.addr();
             let routes = self.backend.routes(ip.is_ipv6())?;
             let Some(now) = direct_route(&routes, &self.dev, ip) else {
-                offline = true;
+                unreachable += 1;
                 continue; // keep holding traffic until a network returns
             };
             let present = routes.iter().any(|r| r.ours && r.dest == pin.dest);
@@ -621,8 +622,9 @@ impl<B: Backend> NetManager<B> {
         }
         // Another network can look just like the one before, with the same
         // interface and gateway. That the server could not be reached in between
-        // is then the only sign of it.
-        if offline {
+        // is then the only sign of it. One server of several out of reach, as an
+        // IPv6 address when a network has no IPv6, says nothing of the kind.
+        if pins > 0 && unreachable == pins {
             self.offline = true;
         } else if std::mem::take(&mut self.offline) {
             change = NetworkChange::Moved;
@@ -1207,6 +1209,21 @@ mod tests {
         // As after joining another Wi-Fi network with the same router address.
         s.fake.0.lock().unwrap().routes = before;
         assert_eq!(m.check_network().unwrap(), NetworkChange::Moved);
+        assert_eq!(m.check_network().unwrap(), NetworkChange::None);
+    }
+
+    #[test]
+    fn one_server_out_of_reach_for_a_while_is_no_new_network() {
+        let s = Setup::new();
+        let mut m = s.manager();
+        m.protect(ip("5.5.5.5")).unwrap();
+        m.protect(ip("2001:db8::1")).unwrap();
+        m.activate(&full()).unwrap();
+        let before = s.world().routes;
+        // The network loses IPv6 for a moment; IPv4 stays as it was.
+        s.fake.0.lock().unwrap().routes.retain(|r| !(r.dest.addr().is_ipv6() && r.dev == "eth0"));
+        assert_eq!(m.check_network().unwrap(), NetworkChange::None);
+        s.fake.0.lock().unwrap().routes = before;
         assert_eq!(m.check_network().unwrap(), NetworkChange::None);
     }
 
