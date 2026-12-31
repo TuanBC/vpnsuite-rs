@@ -173,6 +173,11 @@ full tunnel a server on your local network is refused: add `dhcp-option DNS <add
 The **Logs** view in the app, with **Export**, or `vpnctl logs` (`-f` to follow). On Linux also
 `journalctl -u vpnsuite`. Logs can contain server names, addresses and your user name; see [PRIVACY.md](../PRIVACY.md#logs).
 
+To find a problem, `vpnctl log-detail 30m` records details for 30 minutes (at most 24 hours; `vpnctl log-detail off` ends
+it sooner): the steps of the session, the settings the server sends and the commands the service gets, never a password.
+Then do what fails again. The details are in `vpnctl logs` and in **Export**, not in the Logs view of the app. It does not
+make OpenVPN 3 itself say more.
+
 ## Not supported
 
 Browser sign-in, proxies, bridged (tap) and static-key profiles, `fragment`, certificates from the Windows certificate

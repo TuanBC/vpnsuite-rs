@@ -77,6 +77,11 @@ enum Action {
         #[arg(long, short)]
         follow: bool,
     },
+    /// Log details for a while, to find a problem, e.g. `log-detail 30m`
+    LogDetail {
+        /// How long: 30s, 15m, 2h (at most 24h), or "off"
+        duration: String,
+    },
     /// Show live transfer rates
     Stats,
     /// Check where IPv4, IPv6 and DNS traffic goes; fails if something leaks
@@ -260,6 +265,7 @@ fn print_status(s: &Status) {
             show("Warning", Some(warning.clone()));
         }
     }
+    show("Logging", s.detailed_log_secs.map(|t| format!("details, for {t} s more")));
     show("Error", s.last_error.clone());
 }
 
@@ -483,6 +489,11 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 }
             }
+        }
+        Action::LogDetail { duration } => {
+            let duration_secs = if duration == "off" { 0 } else { parse_duration(&duration)? };
+            call(&mut client, Command::SetLogDetail { duration_secs }).await?;
+            call(&mut client, Command::Status).await?
         }
         Action::Stats => {
             call(&mut client, Command::Subscribe).await?;

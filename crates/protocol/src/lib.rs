@@ -19,6 +19,8 @@ pub const VERSION: &str = match option_env!("VPNSUITE_VERSION") {
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Upper bound on one wire message. Profiles with inline keys are the largest.
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Longest time detailed logging stays on (24 h).
+pub const MAX_LOG_DETAIL_SECS: u64 = 24 * 60 * 60;
 /// Longest timed pause (24 h).
 pub const MAX_PAUSE_SECS: u64 = 24 * 60 * 60;
 
@@ -129,6 +131,10 @@ pub enum Command {
     },
     TelemetryHistory,
     LeakCheck,
+    /// Record details ([`Severity::Debug`]) for this long; 0 ends it.
+    SetLogDetail {
+        duration_secs: u64,
+    },
     /// Reply with the current status, then stream [`Event`]s.
     Subscribe,
 }
@@ -195,6 +201,9 @@ pub struct Status {
     pub connected_secs: Option<u64>,
     /// Seconds until auto-resume; `None` when not paused or paused indefinitely.
     pub pause_remaining_secs: Option<u64>,
+    /// Seconds for which details are still logged; `None` when they are not.
+    #[serde(default)]
+    pub detailed_log_secs: Option<u64>,
     /// Why the last session failed, cleared by the next connect.
     pub last_error: Option<String>,
     /// The last failure was a rejected username, password or passphrase.

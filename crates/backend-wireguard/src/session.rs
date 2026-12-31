@@ -13,6 +13,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{Mutex, PoisonError},
 };
+use vpnsuite_backend::Severity;
 use vpnsuite_backend::{BackendEvent, EventSink, Progress, Stats, TunnelSession};
 #[cfg(unix)]
 use {crate::device::Driver, vpnsuite_core_net::ProcessRef};
@@ -197,8 +198,8 @@ impl Session {
         self.shared.end(reason);
     }
 
-    fn log(&self, text: impl Into<String>) {
-        self.shared.emit(BackendEvent::Log(text.into()));
+    fn log(&self, severity: Severity, text: impl Into<String>) {
+        self.shared.emit(BackendEvent::Note(severity, text.into()));
     }
 
     fn progress(&self, progress: Progress) {
@@ -294,6 +295,7 @@ impl Session {
                     if !explained {
                         explained = true;
                         self.log(
+                            Severity::Warning,
                             "No answer from the server. WireGuard gives no reason: check the keys, the address and port, \
                              and that UDP is not blocked",
                         );
@@ -306,7 +308,7 @@ impl Session {
                 Link::Up(_) if self.current.0 > before.0 => Link::Up(None),
                 Link::Up(None) if self.current.1 > before.1 + KEEPALIVE_BYTES => Link::Up(Some(now)),
                 Link::Up(Some(since)) if now - since > UNANSWERED => {
-                    self.log("The server stopped answering");
+                    self.log(Severity::Warning, "The server stopped answering");
                     self.progress(Progress::Retrying);
                     self.resolve()?;
                     self.recreate_peers()?;
@@ -346,7 +348,7 @@ impl Session {
             let found = match self.look_up(&endpoint)? {
                 Ok(addresses) => addresses,
                 Err(e) => {
-                    self.log(format!("Cannot look up {}: {e}", endpoint.host));
+                    self.log(Severity::Warning, format!("Cannot look up {}: {e}", endpoint.host));
                     continue;
                 }
             };
@@ -356,7 +358,7 @@ impl Session {
             for address in found {
                 let ip = address.ip();
                 if self.ask(|id| BackendEvent::Protect { id, ip })? {
-                    self.log(format!("Contacting {address} via UDP"));
+                    self.log(Severity::Info, format!("Contacting {address} via UDP"));
                     self.addresses.insert(peer, address);
                     break;
                 }
@@ -370,14 +372,14 @@ impl Session {
     fn create_device(&mut self) -> Result<Device, End> {
         if self.options.driver != Driver::Userspace {
             if self.ask(|id| BackendEvent::CreateInterface { id })? {
-                self.log("Using WireGuard in the kernel");
+                self.log(Severity::Info, "Using WireGuard in the kernel");
                 return Ok(Device::kernel(&self.options.dev)?);
             }
             if self.options.driver == Driver::Kernel {
                 return Err(anyhow!("This kernel does not support WireGuard").into());
             }
         }
-        self.log("Using WireGuard in user space");
+        self.log(Severity::Info, "Using WireGuard in user space");
         let socket = PathBuf::from("/var/run/wireguard").join(format!("{}.sock", self.options.dev));
         let _ = std::fs::remove_file(&socket); // left by a crash
         let program = &self.options.helper;

@@ -840,3 +840,28 @@ fn a_route_that_cannot_be_added_does_not_keep_the_filter_away() {
     lab.tick();
     assert!(lab.net.world().firewall.is_some(), "not repaired");
 }
+
+#[test]
+fn details_are_logged_only_for_as_long_as_asked() {
+    let mut lab = Lab::new();
+    let text = |lab: &Lab| lab.c.logs.after(0).iter().map(|l| l.message.clone()).collect::<Vec<_>>().join("\n");
+    lab.connected();
+    assert!(!text(&lab).contains("Tunnel settings"));
+    assert_eq!(lab.c.status().detailed_log_secs, None);
+
+    lab.command(Command::SetLogDetail { duration_secs: 60 }).unwrap();
+    assert!(lab.c.status().detailed_log_secs.is_some_and(|s| (59..=60).contains(&s)));
+    lab.event(BackendEvent::Progress(Progress::Retrying));
+    lab.event(BackendEvent::Note(Severity::Warning, "careful".into()));
+    let lines = lab.c.logs.after(0);
+    assert!(lines.iter().any(|l| l.severity == Severity::Debug && l.message.contains("Retrying")));
+    assert!(lines.iter().any(|l| l.severity == Severity::Warning && l.message == "careful"));
+
+    lab.c.detail_until = Some(Duration::ZERO); // as if the time had passed
+    lab.tick();
+    assert!(text(&lab).contains("Detailed logging is over"));
+    lab.event(BackendEvent::Progress(Progress::Contacting));
+    assert!(!text(&lab).contains("Contacting"));
+
+    assert!(lab.command(Command::SetLogDetail { duration_secs: MAX_LOG_DETAIL_SECS + 1 }).is_err());
+}

@@ -21,8 +21,8 @@ use vpnsuite_backend_openvpn::{OpenVpn, Options as OpenVpnOptions};
 use vpnsuite_backend_wireguard::{Options as WireGuardOptions, WireGuard};
 use vpnsuite_core_net::{Backend, Helper, Intrusion, IpNet, NetManager, NetworkChange, TunnelConfig, is_local};
 use vpnsuite_protocol::{
-    Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_PAUSE_SECS, PROTOCOL_VERSION,
-    ProfileInfo, Reply, SessionDetails, Severity, State, Status, VERSION, printable,
+    Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_LOG_DETAIL_SECS, MAX_PAUSE_SECS,
+    PROTOCOL_VERSION, ProfileInfo, Reply, SessionDetails, Severity, State, Status, VERSION, printable,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -154,7 +154,7 @@ struct Waiting {
 impl Waiting {
     fn queue(&self, event: &BackendEvent) -> (&Queue, usize, usize) {
         match event {
-            BackendEvent::Log(_) => (&self.logs, size_of_event(event), MAX_WAITING_LOGS),
+            BackendEvent::Log(_) | BackendEvent::Note(..) => (&self.logs, size_of_event(event), MAX_WAITING_LOGS),
             _ => (&self.events, size_of_event(event), MAX_WAITING_EVENTS),
         }
     }
@@ -177,7 +177,7 @@ impl Waiting {
 /// Roughly the memory an event holds, from what a server can make long.
 fn size_of_event(event: &BackendEvent) -> usize {
     let held = match event {
-        BackendEvent::Log(text) => text.len(),
+        BackendEvent::Log(text) | BackendEvent::Note(_, text) => text.len(),
         BackendEvent::Fatal(failure) => failure.message.len(),
         BackendEvent::Challenge { question, cookie } => question.text.len() + cookie.as_ref().map_or(0, |c| c.0.len()),
         BackendEvent::Connected { endpoint, transport, servers } => {
@@ -209,6 +209,8 @@ pub struct Controller<B: Backend> {
     last_error: Option<String>,
     auth_failed: bool,
     logs: Logs,
+    /// Until when details are logged, in [`boot_clock`] time.
+    detail_until: Option<Duration>,
     log_flush: Option<Instant>,
     telemetry: Telemetry,
     published: Status,
@@ -244,6 +246,7 @@ impl<B: Backend> Controller<B> {
             last_error: None,
             auth_failed: false,
             logs: Logs::default(),
+            detail_until: None,
             log_flush: None,
             telemetry: Telemetry::default(),
             published: Status::default(), // so that the first one is sent
@@ -252,7 +255,11 @@ impl<B: Backend> Controller<B> {
         }
     }
 
+    /// Details are only kept while the user asks for them.
     pub fn log(&mut self, severity: Severity, text: &str) {
+        if severity == Severity::Debug && self.detail_until.is_none() {
+            return;
+        }
         self.logs.push(unix_ms(), severity, text);
         self.log_flush.get_or_insert_with(|| Instant::now() + LOG_FLUSH_DELAY);
     }
@@ -299,6 +306,10 @@ impl<B: Backend> Controller<B> {
 
     fn tick(&mut self) {
         let now = Instant::now();
+        if self.detail_until.is_some_and(|until| boot_clock() >= until) {
+            self.detail_until = None;
+            self.log(Severity::Info, "Detailed logging is over");
+        }
         if self.log_flush.is_some_and(|at| at <= now) {
             self.log_flush = None;
             if self.logs.has_unsent() {
@@ -383,6 +394,12 @@ impl<B: Backend> Controller<B> {
     }
 
     fn command(&mut self, command: Command) -> Result<Reply> {
+        // Only the name: the rest of a command can be secret.
+        let name: String = format!("{command:?}").chars().take_while(char::is_ascii_alphanumeric).collect();
+        let polled = ["Status", "Subscribe", "Logs", "ListProfiles", "TelemetryHistory"];
+        if !polled.contains(&name.as_str()) {
+            self.log(Severity::Debug, &format!("Command: {name}"));
+        }
         Ok(match command {
             Command::Status | Command::Subscribe => Reply::Status(Box::new(self.status())),
             Command::ListProfiles => Reply::Profiles(self.store.list()),
@@ -436,7 +453,25 @@ impl<B: Backend> Controller<B> {
             Command::Logs { after_seq } => Reply::Logs(self.logs.after(after_seq)),
             Command::TelemetryHistory => Reply::Telemetry(self.telemetry.history()),
             Command::LeakCheck => Reply::LeakCheck(self.leak_check()?),
+            Command::SetLogDetail { duration_secs } => {
+                self.set_log_detail(duration_secs)?;
+                Reply::Ok
+            }
         })
+    }
+
+    fn set_log_detail(&mut self, duration_secs: u64) -> Result<()> {
+        if duration_secs > MAX_LOG_DETAIL_SECS {
+            bail!("detailed logging lasts at most {} hours", MAX_LOG_DETAIL_SECS / 3600);
+        }
+        let was_on = self.detail_until.is_some();
+        self.detail_until = (duration_secs > 0).then(|| boot_clock() + Duration::from_secs(duration_secs));
+        match self.detail_until {
+            Some(_) => self.log(Severity::Info, &format!("Detailed logging is on for {duration_secs} s")),
+            None if was_on => self.log(Severity::Info, "Detailed logging is off"),
+            None => {}
+        }
+        Ok(())
     }
 
     fn profiles_changed(&self) {
@@ -660,11 +695,17 @@ impl<B: Backend> Controller<B> {
     }
 
     fn backend_event(&mut self, event: BackendEvent) {
+        if self.detail_until.is_some()
+            && let Some(detail) = detail(&event)
+        {
+            self.log(Severity::Debug, &detail);
+        }
         let Some(s) = &mut self.session else { return };
         match event {
             BackendEvent::Log(text) => {
                 self.log(classify(&text), &text);
             }
+            BackendEvent::Note(severity, text) => self.log(severity, &text),
             BackendEvent::Process(process) => {
                 if let Err(e) = self.net.set_engine(Some(process)) {
                     self.fail(&format!("{e:#}"));
@@ -834,6 +875,9 @@ impl<B: Backend> Controller<B> {
         let mut status = Status {
             protocol: PROTOCOL_VERSION,
             version: VERSION.into(),
+            detailed_log_secs: self
+                .detail_until
+                .map(|until| until.saturating_sub(boot_clock()).as_millis().div_ceil(1000) as u64),
             last_error: self.last_error.as_deref().map(printable),
             auth_failed: self.auth_failed,
             // A question that ends the session is asked once it has ended.
@@ -881,6 +925,8 @@ impl<B: Backend> Controller<B> {
         let status = self.status();
         let mut comparable = status.clone();
         comparable.connected_secs = None;
+        comparable.detailed_log_secs =
+            status.detailed_log_secs.map(|_| self.detail_until.unwrap_or_default().as_millis() as u64);
         comparable.pause_remaining_secs = status.pause_remaining_secs.map(|_| {
             // Changes when a new pause begins, not as it counts down.
             let until = self.session.as_ref().and_then(|s| s.pause.as_ref()?.until);
@@ -991,6 +1037,24 @@ fn servers(profile: &Profile) -> Vec<(String, u16, bool)> {
 const NO_NAME_SERVER: &str = "The VPN sent no name server. Name servers on the local network are refused while \
     connected, so names may not resolve. To choose one, add \"dhcp-option DNS <address>\" (OpenVPN) or \
     \"DNS = <address>\" (WireGuard) to the profile.";
+
+/// What a backend's event adds to a detailed log, if anything. Never the words
+/// of a question or anything of a sign-in.
+fn detail(event: &BackendEvent) -> Option<String> {
+    Some(match event {
+        BackendEvent::Progress(step) => format!("Session step: {step:?}"),
+        BackendEvent::Protect { ip, .. } => format!("Keeping {ip} outside the tunnel"),
+        BackendEvent::Resolve { host, .. } => format!("Asked to look up {host}"),
+        BackendEvent::CreateInterface { .. } => "Asked for a kernel WireGuard interface".into(),
+        BackendEvent::BringUp { config, .. } => format!("Bringing up the interface: {config:?}"),
+        BackendEvent::Tunnel { config, .. } => format!("Tunnel settings: {config:?}"),
+        BackendEvent::Process(process) => format!("Started a helper: {process:?}"),
+        BackendEvent::Connected { servers, .. } => format!("Servers in use: {servers:?}"),
+        BackendEvent::Fatal(failure) => format!("Fatal: credentials can help: {}", failure.credentials),
+        BackendEvent::Exit(reason) => format!("Session process ended: {reason:?}"),
+        _ => return None,
+    })
+}
 
 fn describe(details: &mut SessionDetails, config: &TunnelConfig) {
     let address = |v6: bool| config.addresses.iter().find(|a| a.addr().is_ipv6() == v6).map(ToString::to_string);

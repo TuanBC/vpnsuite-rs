@@ -20,6 +20,7 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - `vpnctl` is on the `PATH` on Windows.
 - The app and `vpnctl` say so when the service is of a version that does not fit, as after an update. About shows the
   service's version.
+- `vpnctl log-detail` records details for a limited time.
 - Third-party licence notices in every package, and a bill of materials (SBOM) for the Linux and Windows files.
 - Uninstalling on Windows keeps the imported profiles unless you say otherwise; unattended, `/PURGE` deletes them.
 
