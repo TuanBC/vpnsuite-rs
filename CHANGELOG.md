@@ -19,7 +19,7 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - Windows installer and portable version, experimental: tested by the CI on Windows, but not yet with a VPN server.
 - `vpnctl` is on the `PATH` on Windows.
 - Network changes are noticed at once, as the system reports them, and not only every two seconds: DNS settings that
-  another program rewrote are put back sooner. A connection is also made again when the way to the server was lost and
+  another program rewrote are put back sooner. A connection is also made again when the way to every server was lost and
   came back looking the same, as between two Wi-Fi networks with the same router address.
 - The app and `vpnctl` say so when the service is of a version that does not fit, as after an update. About shows the
   service's version.
@@ -53,4 +53,5 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - What the OpenVPN engine sends the service is limited in line length and in what may wait to be processed, so that an
   engine gone wild cannot use up the service's memory.
 - Passwords and keys are wiped from more of the memory they pass through, the service and its helpers write no core
-  dumps on Linux, and Windows is told to keep the service and the engine out of its error reports.
+  dumps on Linux, and the Windows setup tells the system to keep the service and the engine out of its error reports
+  (not the portable version, which changes no such setting).

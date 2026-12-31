@@ -46,7 +46,7 @@ leave it.
   reconnect, unless the profile or server says `auth-nocache`. One-time codes are not stored.
 - The box "Remember in the system keychain" is off by default. On Windows the entry is stored with "enterprise"
   persistence, so in a domain with roaming profiles Windows may copy it to other computers you sign in to.
-- `vpnctl` saves nothing, except the file that you ask `vpnctl diagnose` for.
+- `vpnctl` saves nothing, except the file that you ask `vpnctl diagnose` for and, after a crash, its crash record.
 
 ## Logs
 
