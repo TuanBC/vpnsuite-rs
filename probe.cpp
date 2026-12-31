@@ -131,7 +131,7 @@ int wmain(int argc, wchar_t **argv)
     out = fopen("C:\\probe\\log.txt", "a"); if (!out) return 3;
     if (argc == 3) return child(argv[2]);
     whoami("parent");
-    spawn(L"mutex", true);
+    load(); { H a = create(L"setup", L"VPN", nullptr); say("installer step", a != nullptr); if (a) closeA(a); }
     spawn(L"create", true);
     spawn(L"create", true);
     fprintf(out, "FINISHED\n"); fclose(out);
