@@ -12,7 +12,7 @@ vpn-gui (Slint, unprivileged, tray)      vpnctl (headless)
         └──────────── JSON lines over a Unix socket / named pipe ───────────┐
 vpn-daemon (root / Windows service)                                         │
    ├── controller   one task, owns the session; all changes are sequential ◄┘
-   ├── core-net     routes, DNS, IPv6 guard, crash journal
+   ├── core-net     routes, DNS, IPv6 guard, packet filter, crash journal
    └── backend      asks for changes, never makes them
          ├── OpenVPN     ovpn3-engine, a process without privileges
          └── WireGuard   the kernel, or wg-userspace, also without privileges
@@ -21,7 +21,7 @@ vpn-daemon (root / Windows service)                                         │
 | Path | Role |
 | :--- | :--- |
 | `crates/protocol` | IPC types, `.ovpn` parser and sanitizer |
-| `crates/core-net` | Journaled route, DNS and IPv6 changes; the only code that alters the system |
+| `crates/core-net` | Journaled route, DNS, IPv6 and packet filter changes; the only code that alters the system |
 | `crates/backend` | The contract between the daemon and a tunnel protocol |
 | `crates/backend-openvpn`, `crates/backend-wireguard` | The two protocols |
 | `crates/daemon` | Session state machine, telemetry, logs, local socket |
@@ -40,7 +40,20 @@ While it reconnects, routes stay in place and traffic waits. If the session ends
 password, wrong certificate, crashed engine), the state becomes **Blocked**: traffic is refused until the user connects again
 or disconnects. Behind every tunnel route stands a second one that refuses the traffic, so there is no gap even when the
 tunnel disappears suddenly. Only Pause and Disconnect allow normal traffic, and a restart of the service after a crash, which
-restores the network.
+restores the network. Connecting again from Blocked stays blocked until the new tunnel is up, and a timed pause that cannot
+end in protection ends in Blocked.
+
+### What routes cannot hold
+
+A network can hand out more specific routes, and a program can bind to a network card. A packet filter (nftables, Windows
+filters) stands next to the routes for that: the server is reachable only by the VPN's programs on the profile's ports,
+name lookups pass only through a full tunnel, and only private and link-local networks count as local. The filter is
+journaled like a route, installed only while traffic is protected, and removed by Pause and Disconnect. Linux needs
+`nftables`; without a filter, connecting fails. See [SECURITY.md](../SECURITY.md) for the limits.
+
+While traffic is held, the system's lookups lead nowhere, so the daemon asks the name servers from before the VPN for the
+server's address. **Open:** OpenVPN 3 Core keeps the addresses of a session, so a server that moves while connected needs
+a new connection.
 
 ## Part A: OpenVPN
 
@@ -51,6 +64,7 @@ restores the network.
 | **M3** Slint UI: four views, tray, `AboutSlint` | **done** on Linux. The file dialogs (import, export) are not tested: they need a desktop portal |
 | **M4** Packages, soak tests | `.deb` **done**, tested as a sandboxed service under systemd. Wi-Fi/LAN switch, forced kill and 200 pause/resume cycles pass. **Open:** a soak test over days, other distributions |
 | VPN Gate | Tested against SoftEther, the server software VPN Gate runs, with an original VPN Gate client certificate. All 97 profiles listed on 2026-12-31 import. **Open:** a session with a public server; the cloud container only lets web traffic out |
+| Leak protection (packet filter, DNS, server exception) | **done** on Linux, groups `blocked` and `filter` in `tests/integration.sh` |
 | Windows: routes, DNS, IPv6 guard, firewall filters | **built**: compiles, and its logic has tests, but it has never run on Windows. Needs Windows 10 2004 or newer |
 | Windows: service, named pipe, OpenVPN 3 engine, WireGuardNT | **built**, never run on Windows. Under Wine the pipe works, and the engine runs a complete session with a real server through a stand-in for `wintun.dll` (`tests/windows-engine/run.sh`) |
 | Windows: installer, CI job | written, never built or run. `tests/windows-package.ps1` checks an installation |

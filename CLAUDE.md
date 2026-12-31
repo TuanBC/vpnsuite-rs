@@ -26,9 +26,9 @@ KERNEL_DIR=... tests/vm.sh tests/integration.sh wireguard                       
 KERNEL_DIR=... PREPARE=tests/package-prepare.sh tests/vm.sh --systemd tests/package.sh       # installed package
 ```
 
-Integration tests need the release binaries and the engine, plus `openvpn`, `iproute2`, `iperf3`, `dnsutils` and `jq`. Each
-group runs in private namespaces and never touches the host's network. If the kernel lacks IPv6 or WireGuard, use
-`tests/vm.sh`; it boots a stock kernel in about 5 s (see its header). Engine build packages: `cmake ninja-build g++
+Integration tests need the release binaries and the engine, plus `openvpn`, `iproute2`, `nftables`, `iperf3`, `dnsutils` and
+`jq`. Each group runs in private namespaces and never touches the host's network. If the kernel lacks IPv6 or WireGuard,
+use `tests/vm.sh`; it boots a stock kernel in about 5 s (see its header). Engine build packages: `cmake ninja-build g++
 libasio-dev libssl-dev liblz4-dev libxxhash-dev libjsoncpp-dev`. Rust 1.95 or newer.
 
 `scripts/ci.sh` runs the whole CI locally, `scripts/ci.sh quick` the part without packaging and end-to-end tests. Security
