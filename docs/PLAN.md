@@ -145,3 +145,20 @@ session code allows for all three. The Windows driver needs Windows.
 - README and About dialog must state: *WireGuard is a registered trademark of Jason A. Donenfeld.* OpenVPN is a trademark of
   OpenVPN Inc. The project is affiliated with neither.
 - The app is called **VPN Suite**, like the repository, because it covers more than OpenVPN.
+
+## Part C: the OpenVPN engine as a package of its own
+
+Decided on 2026-12-31. Starts after the Windows service is merged, because both change the same files.
+
+No existing Rust package lets a desktop program decide about routes and DNS itself *and* runs OpenVPN 3 Core in a separate
+process without privileges. `openvpn-connect` uses Core's own route handling on desktop and replaces OpenSSL;
+`openvpn-rust-bindings` is for programs with their own network stack and does not announce a server's address before it
+connects. So ours is worth sharing.
+
+- It stays in this repository, as one crate with the library, the C++ helper and a small example client. It moves to its own
+  repository when others depend on it or contribute to it.
+- **It must not depend on any other crate of this workspace.** `backend-openvpn` becomes a thin adapter on top of it. CI
+  checks this.
+- Licence: MPL-2.0 is proposed, like OpenVPN 3 Core. Name: open; avoid the OpenVPN trademark.
+- **Nothing is published to crates.io before the owner has approved the name and the licence.** A published version is public
+  and cannot be fully removed.
