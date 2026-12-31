@@ -18,6 +18,7 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   TCP, one of the profile's servers, TLS 1.3 or newer, an HTTP proxy, and not giving up a first connection.
 - HTTP proxy for OpenVPN over TCP, from the profile's `http-proxy` or the setting. Proxies that need a sign-in are refused,
   and SOCKS proxies are not supported.
+- WireGuard tries the next address of a server name that has several, when one does not answer.
 - PKCS#12 (`.p12`) certificates, in the profile or in a file next to it. Checked by hand only.
 - A warning at import for profiles that weaken security, and `vpnctl leak-check` and `vpnctl status` report routes that
   lead past the tunnel (TunnelVision).

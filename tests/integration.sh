@@ -1082,6 +1082,24 @@ test_wireguard() {
     rm /etc/netns/ovl-client/hosts
     start_daemon
 
+    # A name with two addresses, of which the first does not answer.
+    (cat /etc/hosts; printf '%s\n' "198.51.100.9 vpn.two" "198.51.100.10 vpn.two") >/etc/netns/ovl-client/hosts
+    kill "$daemon"
+    wait "$daemon" 2>/dev/null
+    start_daemon
+    (sed "s|^Endpoint = .*|Endpoint = vpn.two:51820|" "$lab_dir/profiles/wg.conf"; echo) >"$work/two.conf"
+    ctl import "$work/two.conf" >/dev/null 2>&1
+    check "a server's next address is tried when one is dead" ctl connect two
+    check "  through the tunnel" wg_web
+    check "  at the one that answers" bash -c "
+        [[ \$(ip netns exec ovl-client '$bin/vpnctl' --json status | jq -r .session.endpoint) == 198.51.100.10:51820 ]]"
+    ctl disconnect >/dev/null
+    check "  and disconnect restores everything" clean
+    kill "$daemon"
+    wait "$daemon" 2>/dev/null
+    rm /etc/netns/ovl-client/hosts
+    start_daemon
+
     ctl connect chatty >/dev/null
     kill -KILL "$daemon"
     wait "$daemon" 2>/dev/null
