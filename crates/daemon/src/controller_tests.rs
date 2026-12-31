@@ -17,6 +17,8 @@ struct World {
     fail_configure: bool,
     fail_dns: bool,
     fail_revert: bool,
+    /// Routes can be added only if they refuse the two halves of everything.
+    fail_put: bool,
     firewall: Option<Firewall>,
 }
 
@@ -61,6 +63,9 @@ impl Backend for Net {
     }
     fn put_routes(&mut self, routes: &[Route]) -> Result<()> {
         let mut w = self.world();
+        if w.fail_put && routes.iter().any(|r| r.dest.prefix_len() != 1) {
+            bail!("cannot add the route");
+        }
         for route in routes {
             let (dev, unreachable, metric) = match &route.target {
                 Target::Dev { dev, .. } => (dev.clone(), false, 57),
@@ -294,6 +299,10 @@ impl Lab {
 
     fn open(&self) -> bool {
         !self.net.blocked("9.9.9.9")
+    }
+
+    fn open_v6(&self) -> bool {
+        !self.net.blocked("2606:4700::1111")
     }
 
     /// Let the timers run as if their time had come.
@@ -677,4 +686,76 @@ fn a_name_is_looked_up_by_the_daemon_while_traffic_is_held() {
     let profile = lab.fakes.get().profile.clone();
     assert!(profile.contains("remote 5.5.5.9") && !profile.contains("vpn.example"), "{profile}");
     assert!(!lab.open());
+}
+
+// Blocking must not depend on what the server pushed: a server is hostile input.
+
+/// More routes than are applied, pushed by a reconnect during a pause.
+fn too_many_routes(full_ipv4: bool) -> TunnelConfig {
+    let routes = (0..1100u32).map(|i| IpNet::from(IpAddr::from([11, (i / 256) as u8, (i % 256) as u8, 1])));
+    TunnelConfig { full_ipv4, routes: routes.collect(), ..full() }
+}
+
+/// Nothing gets out, by the routes and by the filter.
+fn nothing_gets_out(lab: &Lab) {
+    assert!(!lab.open(), "traffic is open: {:?}", lab.net.ours());
+    assert!(!lab.open_v6(), "IPv6 is open: {:?}", lab.net.ours());
+    let filter = lab.net.world().firewall.clone().expect("no packet filter");
+    for half in ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"] {
+        assert!(filter.refused.contains(&half.parse().unwrap()), "the filter lets {half} out: {filter:?}");
+    }
+}
+
+#[test]
+fn a_pause_that_ends_with_routes_that_cannot_be_applied_blocks() {
+    for full_ipv4 in [true, false] {
+        for expires in [true, false] {
+            let mut lab = Lab::new();
+            lab.connected();
+            lab.command(pause(Some(600))).unwrap();
+            lab.event(BackendEvent::Tunnel { id: 3, config: Box::new(too_many_routes(full_ipv4)) });
+            match expires {
+                true => lab.expire_pause(),
+                false => assert!(lab.command(Command::Resume).is_err()),
+            }
+            nothing_gets_out(&lab);
+            lab.exit(None);
+            assert_eq!(lab.state(), State::Blocked);
+            nothing_gets_out(&lab);
+            lab.tick();
+            nothing_gets_out(&lab);
+            lab.command(Command::Disconnect).unwrap();
+            assert!(lab.open() && lab.net.ours().is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_session_that_ends_in_a_timed_pause_with_unusable_routes_blocks() {
+    let mut lab = Lab::new();
+    lab.connected();
+    lab.command(pause(Some(600))).unwrap();
+    lab.event(BackendEvent::Tunnel { id: 3, config: Box::new(too_many_routes(true)) });
+    lab.exit(Some("the server ended the session"));
+    assert_eq!(lab.state(), State::Blocked);
+    nothing_gets_out(&lab);
+}
+
+#[test]
+fn a_route_that_cannot_be_added_does_not_keep_the_filter_away() {
+    let mut lab = Lab::new();
+    lab.connected();
+    lab.command(pause(Some(600))).unwrap();
+    lab.net.world().fail_put = true;
+    lab.expire_pause();
+    nothing_gets_out(&lab);
+    lab.exit(None);
+    assert_eq!(lab.state(), State::Blocked);
+    nothing_gets_out(&lab);
+    // And the filter comes back although the routes still cannot.
+    lab.net.world().firewall = None;
+    lab.net.world().routes.retain(|r| r.dest.prefix_len() != 24 || !r.ours);
+    lab.net.world().firewall = None;
+    lab.tick();
+    assert!(lab.net.world().firewall.is_some(), "not repaired");
 }

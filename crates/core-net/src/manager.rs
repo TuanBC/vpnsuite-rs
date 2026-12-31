@@ -101,7 +101,8 @@ impl<B: Backend> NetManager<B> {
             Target::Dev { dev, .. } if *dev != self.dev => Some((r.dest, dev.clone())),
             _ => None,
         });
-        let local = self.backend.local_networks()?;
+        // Not knowing them must not leave the filter out: it only refuses more.
+        let local = self.backend.local_networks().unwrap_or_default();
         let local = local.into_iter().filter(|(net, dev)| *dev != self.dev && is_local(net));
         let mut direct: Vec<(IpNet, String)> = excluded.chain(local).collect();
         direct.sort();
@@ -153,12 +154,15 @@ impl<B: Backend> NetManager<B> {
 
     /// Repair what must hold while traffic is refused and there is no tunnel.
     pub fn check_blocked(&mut self) -> Result<()> {
-        if !self.routes_present()? {
+        let mut errors = Vec::new();
+        if !self.routes_present().unwrap_or(false) {
             let refusing: Vec<Route> =
                 self.journal.entries.tunnel.iter().filter(|r| r.target == Target::Unreachable).cloned().collect();
-            self.backend.put_routes(&refusing)?;
+            errors.extend(self.backend.put_routes(&refusing).err());
         }
-        self.sync_firewall()
+        // Also if a route cannot be added: the filter refuses that traffic.
+        errors.extend(self.sync_firewall().err());
+        report(errors)
     }
 
     /// Undo everything an earlier run left behind. Returns whether there was
@@ -269,24 +273,52 @@ impl<B: Backend> NetManager<B> {
     pub fn reactivate(&mut self, config: &TunnelConfig) -> Result<()> {
         let Err(error) = self.try_activate(config) else { return Ok(()) };
         Err(match self.block(config) {
-            Ok(()) => error,
+            Ok(None) => error,
+            Ok(Some(_)) => error.context("all traffic is refused instead"),
             Err(e) => error.context(format!("blocking also failed: {e:#}")),
         })
     }
 
     /// Refuse what `config` sends into the tunnel, although there is no tunnel.
     /// Ends with [`Self::teardown`].
-    pub fn block(&mut self, config: &TunnelConfig) -> Result<()> {
-        let mut plan = self.plan(config)?;
-        // The interface may be gone, so only what does not need it.
-        plan.retain(|r| !matches!(&r.target, Target::Dev { dev, .. } if *dev == config.dev));
+    ///
+    /// A server chose the configuration, so it may be impossible to apply. Then
+    /// all traffic is refused instead, and the reason is returned.
+    pub fn block(&mut self, config: &TunnelConfig) -> Result<Option<anyhow::Error>> {
+        let added = self.plan(config).and_then(|mut plan| {
+            // The interface may be gone, so only what does not need it.
+            plan.retain(|r| !matches!(&r.target, Target::Dev { dev, .. } if *dev == config.dev));
+            self.add_routes(plan)
+        });
+        let Err(reason) = added else { return self.hold().map(|()| None) };
+        match self.block_all() {
+            Ok(()) => Ok(Some(reason)),
+            Err(e) => Err(e.context(format!("{reason:#}"))),
+        }
+    }
+
+    /// Refuse everything that leaves the local network, whatever any server
+    /// said. For when what should be refused cannot be told or applied. Ends
+    /// with [`Self::teardown`].
+    pub fn block_all(&mut self) -> Result<()> {
+        let refuse = |dest| Route { dest, target: Target::Unreachable };
+        let mut plan = halves(false).map(refuse).to_vec();
+        if self.backend.ipv6_available() || self.backend.ipv6_exposed() {
+            plan.extend(halves(true).map(refuse));
+        }
+        let mut errors: Vec<anyhow::Error> = self.add_routes(plan).err().into_iter().collect();
+        errors.extend(self.hold().err());
+        report(errors)
+    }
+
+    /// Journal and add routes, keeping those that are there already.
+    fn add_routes(&mut self, routes: Vec<Route>) -> Result<()> {
         let previous = std::mem::take(&mut self.journal.entries.tunnel);
-        let listed: HashSet<&Route> = plan.iter().collect();
-        self.journal.entries.tunnel = plan.clone();
+        let listed: HashSet<&Route> = routes.iter().collect();
+        self.journal.entries.tunnel = routes.clone();
         self.journal.entries.tunnel.extend(previous.into_iter().filter(|r| !listed.contains(r)));
         self.journal.save()?;
-        self.backend.put_routes(&plan)?;
-        self.hold()
+        self.backend.put_routes(&routes)
     }
 
     /// Whether traffic is kept off the normal network, by a tunnel or by
@@ -552,10 +584,7 @@ impl<B: Backend> NetManager<B> {
         if let Err(e) = self.journal.save() {
             errors.push(e);
         }
-        match errors.as_slice() {
-            [] => Ok(()),
-            all => bail!(all.iter().map(|e| format!("{e:#}")).collect::<Vec<_>>().join("; ")),
-        }
+        report(errors)
     }
 
     /// Notice Wi-Fi/LAN switches and repair what the system removed.
@@ -696,6 +725,14 @@ impl<B: Backend> NetManager<B> {
             Egress::Dev(dev) if dev == self.dev => None,
             other => Some(other),
         })
+    }
+}
+
+/// All errors in one.
+fn report(errors: Vec<anyhow::Error>) -> Result<()> {
+    match errors.as_slice() {
+        [] => Ok(()),
+        all => bail!(all.iter().map(|e| format!("{e:#}")).collect::<Vec<_>>().join("; ")),
     }
 }
 

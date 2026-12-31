@@ -678,12 +678,20 @@ impl<B: Backend> Controller<B> {
             }
             self.blocked = Some(s.profile);
             let blocked = match &s.tunnel {
-                Some(tunnel) if !self.net.is_protecting() => self.net.block(tunnel),
-                _ => self.net.hold(),
+                _ if self.net.is_protecting() => self.net.hold().map(|()| None),
+                Some(tunnel) => self.net.block(tunnel),
+                None => self.net.block_all().map(|()| None),
             };
             // The server's exception closes too; nothing needs it any more.
-            match blocked.and_then(|()| self.net.keep_protected(&[])) {
-                Ok(()) => self.log(Severity::Warning, "Traffic is blocked until you connect again or disconnect"),
+            let closed = self.net.keep_protected(&[]);
+            match blocked.and_then(|instead| closed.map(|()| instead)) {
+                Ok(instead) => {
+                    if let Some(reason) = instead {
+                        let reason = format!("All traffic is blocked, not only the VPN's networks: {reason:#}");
+                        self.log(Severity::Warning, &printable(&reason));
+                    }
+                    self.log(Severity::Warning, "Traffic is blocked until you connect again or disconnect");
+                }
                 Err(e) => self.log(Severity::Error, &format!("Traffic is blocked, with errors: {e:#}")),
             }
             return;
