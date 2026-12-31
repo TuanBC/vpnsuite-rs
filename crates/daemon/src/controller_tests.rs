@@ -369,7 +369,7 @@ fn an_exit_while_reconnecting_blocks() {
 }
 
 #[test]
-fn disconnecting_or_shutting_down_while_blocked_opens_traffic() {
+fn disconnecting_while_blocked_opens_traffic() {
     let mut lab = Lab::new();
     lab.blocked();
     lab.command(Command::Disconnect).unwrap();
