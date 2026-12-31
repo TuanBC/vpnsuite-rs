@@ -10,7 +10,7 @@
 
 Both contain the `.deb`, an SBOM (the list of everything inside) and `SHA256SUMS`. Nightlies also contain the Windows
 installer (`-setup.exe`) and the portable version (`-portable.zip`). Releases do not yet, because the Windows version has
-never been tried on Windows; the files of every run are in its artifact `windows`. To change that, download that artifact in
+not yet been tried with a VPN server on Windows; the files of every run are in its artifact `windows`. To change that, download that artifact in
 `release.yml` as `nightly.yml` does.
 
 ## Make a release

@@ -39,8 +39,9 @@ Traffic is **not protected** while paused, and the UI says so.
 While it reconnects, routes stay in place and traffic waits. If the session ends for good without the user asking (rejected
 password, wrong certificate, crashed engine), the state becomes **Blocked**: traffic is refused until the user connects again
 or disconnects. Behind every tunnel route stands a second one that refuses the traffic, so there is no gap even when the
-tunnel disappears suddenly. Only Pause and Disconnect allow normal traffic, and a restart of the service after a crash, which
-restores the network.
+tunnel disappears suddenly. Pause and Disconnect allow normal traffic, and so does a restart of the service after a crash,
+which restores the network. Connecting again from Blocked also lifts the block before the new tunnel is up; the table in
+[SECURITY_MODEL.md](SECURITY_MODEL.md) has every state.
 
 ## Part A: OpenVPN
 
@@ -51,9 +52,9 @@ restores the network.
 | **M3** Slint UI: four views, tray, `AboutSlint` | **done** on Linux. The file dialogs (import, export) are not tested: they need a desktop portal |
 | **M4** Packages, soak tests | `.deb` **done**, tested as a sandboxed service under systemd. Wi-Fi/LAN switch, forced kill and 200 pause/resume cycles pass. **Open:** a soak test over days, other distributions |
 | VPN Gate | Tested against SoftEther, the server software VPN Gate runs, with an original VPN Gate client certificate. All 97 profiles listed on 2026-12-31 import. **Open:** a session with a public server; the cloud container only lets web traffic out |
-| Windows: routes, DNS, IPv6 guard, firewall filters | **built**: compiles, and its logic has tests, but it has never run on Windows. Needs Windows 10 2004 or newer |
-| Windows: service, named pipe, OpenVPN 3 engine, WireGuardNT | **built**, never run on Windows. Under Wine the pipe works, and the engine runs a complete session with a real server through a stand-in for `wintun.dll` (`tests/windows-engine/run.sh`) |
-| Windows: installer, CI job | written, never built or run. `tests/windows-package.ps1` checks an installation |
+| Windows: routes, DNS, IPv6 guard, firewall filters | **done** for what CI runs on a real Windows (`windows_live`): routes, firewall filters, DNS rules, crash recovery. Not run there: the full-tunnel test, which needs a spare adapter. Needs Windows 10 2004 or newer |
+| Windows: service, named pipe, OpenVPN 3 engine, WireGuardNT | **built**. CI on a real Windows runs the service and named pipe, and starts the OpenVPN engine with its adapter against a server that never answers. **Not tested on Windows:** a session with a VPN server, and WireGuardNT. Under Wine the engine runs a complete session with a real server through a stand-in for `wintun.dll` (`tests/windows-engine/run.sh`) |
+| Windows: installer, CI job | **done** for what CI runs: builds the installer and the portable ZIP, then `tests/windows-package.ps1` installs, uses and removes it, and `tests/windows-portable.ps1` runs the portable one. **Not tested:** the window of `vpn-gui`, a restart of Windows, sleep, and a desktop edition on someone's own computer |
 
 Known gaps: the UI uses about 30 MB of memory, above the 9–17 MB goal. One-time codes, browser sign-in, proxies, tap and
 PKCS#12 are not supported.
