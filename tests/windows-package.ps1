@@ -65,8 +65,13 @@ function Start-Silent {
 Check 'the engine starts and contacts the server' { Start-Silent }
 Check '  with an adapter of its own' { Get-NetAdapter -Name vpnsuite0 }
 Check '  as Local Service, not as the system' {
-    $p = Get-CimInstance Win32_Process -Filter "Name='ovpn3-engine.exe'"
-    (Invoke-CimMethod $p -MethodName GetOwnerSid).Sid -eq 'S-1-5-19'
+    # The other one, "--adapter", keeps the adapter and needs the rights of the system.
+    $owners = Get-CimInstance Win32_Process -Filter "Name='ovpn3-engine.exe'" | ForEach-Object {
+        $kind = if ($_.CommandLine -like '*--adapter*') { 'adapter' } else { 'engine' }
+        "$kind $((Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid).Sid)"
+    }
+    Write-Host "      $($owners -join ', ')"
+    ($owners | Sort-Object) -join ', ' -eq 'adapter S-1-5-18, engine S-1-5-19'
 }
 Check '  with low integrity' {
     # whoami cannot look at other processes, but the engine checks itself and ends
