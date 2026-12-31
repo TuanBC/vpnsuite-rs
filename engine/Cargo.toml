@@ -1,0 +1,32 @@
+# This package may move to a repository of its own. It must not depend on any other
+# crate of this workspace, nor inherit settings from it.
+[package]
+name = "ovpn-engine"
+version = "0.1.0"
+description = "Run OpenVPN 3 Core in a separate process without privileges, with your program in charge of routes and DNS"
+edition = "2024"
+rust-version = "1.95"
+license = "MPL-2.0"
+readme = "README.md"
+categories = ["network-programming", "api-bindings"]
+keywords = ["openvpn", "vpn", "tunnel"]
+include = ["/src", "/cpp", "/cmake", "/examples", "/CMakeLists.txt", "/vcpkg.json", "/README.md", "/LICENSE"]
+# The name and the licence are proposals. Do not publish before the owner agrees.
+publish = false
+
+[dependencies]
+ipnet = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "process", "rt", "sync"] }
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+tokio = { version = "1", features = ["fs"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "signal"] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

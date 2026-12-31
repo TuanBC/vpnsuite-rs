@@ -4,10 +4,10 @@
 #   cargo build --release && cmake --build engine/build/engine
 #
 #   tests/integration.sh           every group, in parallel, each in its own lab
-#   tests/integration.sh GROUP     one of: basics pause network crash attacks old ipv6 wireguard
+#   tests/integration.sh GROUP     one of: basics package pause network crash attacks old ipv6 wireguard
 set -uo pipefail
 
-groups=(basics pause network crash attacks old ipv6 wireguard)
+groups=(basics package pause network crash attacks old ipv6 wireguard)
 if (($# == 0)); then
     out="$(mktemp -d)"
     for group in "${groups[@]}"; do
@@ -150,6 +150,22 @@ test_basics() {
     check "  other traffic stays direct" bash -c "ip netns exec ovl-client ip route get 8.8.8.8 | grep -q 'dev eth0'"
     ctl disconnect >/dev/null
     check "  disconnect restores everything" clean
+}
+
+# The engine package by itself, through its example client.
+test_package() {
+    local pid
+    sed "s/^auth-user-pass.*/auth-user-pass/" "$lab_dir/profiles/split.ovpn" >"$work/split.ovpn"
+    ip netns exec ovl-client env VPN_PASSWORD=test "$bin/examples/connect" "$engine" "$work/split.ovpn" test >"$work/example" 2>&1 &
+    pid=$!
+    check "example client: connects" until_true 10 grep -q "^connected to" "$work/example"
+    check "  asked before contacting the server" grep -q "^contacting 198.51.100.10" "$work/example"
+    check "  pushed network uses the tunnel" bash -c "[[ '$(web)' == 10.8.2.* ]]"
+    check "  the engine runs without privileges" unprivileged ovpn3-engine
+    kill -INT "$pid"
+    check "  ends by itself on Ctrl+C" until_true 5 no_engine
+    check "  and leaves nothing behind" until_true 2 clean
+    check "  wrong password is reported" bash -c "! ip netns exec ovl-client env VPN_PASSWORD=no '$bin/examples/connect' '$engine' '$work/split.ovpn' test >$work/example 2>&1 && grep -q 'rejected the username' $work/example"
 }
 
 test_pause() {

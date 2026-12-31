@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "engine",
     "crates/protocol",
     "crates/core-net",
     "crates/backend",
@@ -18,6 +19,7 @@ rust-version = "1.95"
 license = "GPL-3.0-only"
 
 [workspace.dependencies]
+ovpn-engine = { path = "engine" }
 vpnsuite-protocol = { path = "crates/protocol" }
 vpnsuite-core-net = { path = "crates/core-net" }
 vpnsuite-backend = { path = "crates/backend" }

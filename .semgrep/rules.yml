@@ -11,13 +11,13 @@ rules:
       - pattern: CreateProcessW(...)
       - pattern: CreateProcessAsUserW(...)
     paths:
-      include: [/crates]
+      include: [/crates, /engine]
       exclude:
         - /crates/core-net/src/linux.rs
         - /crates/core-net/src/windows.rs
         - /crates/core-net/tests/windows_live.rs
-        - /crates/backend-openvpn/src/unix.rs
-        - /crates/backend-openvpn/src/windows.rs
+        - /engine/src/unix.rs
+        - /engine/src/windows.rs
         - /crates/backend-wireguard/src/session.rs
 
   - id: no-shell
@@ -38,4 +38,4 @@ rules:
     message: The engine hands configuration to the daemon, whose journal covers every change.
     pattern-regex: \b(system|popen|execl|execv|execve|execvp|posix_spawn)\s*\(
     paths:
-      include: [/engine/src]
+      include: [/engine/cpp]

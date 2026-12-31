@@ -18,6 +18,7 @@ mkdir -p "$out"
 cmake -S engine -B engine/build/engine -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build engine/build/engine
 cargo build --locked --release --workspace
+cargo build --locked --release -p ovpn-engine --example connect # tested like the rest
 OUT_DIR="$out" VERSION="$VPNSUITE_VERSION" packaging/linux/build-deb.sh
 rm -rf "$out"/stage-*
 

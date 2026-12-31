@@ -3,7 +3,7 @@
 #
 #   scripts/security-scan.sh [CHECK...]     default: every source check
 #
-# Source checks: inventory semgrep trivy secrets dependencies workflows cpp shell core
+# Source checks: inventory package semgrep trivy secrets dependencies workflows cpp shell core
 # After a build:  binaries   hardening of the release programs
 #                 clang      Clang's static analyzer on the engine
 #
@@ -79,6 +79,21 @@ check_inventory() {
     echo "$(git ls-files | wc -l) files; $(git grep -c 'unsafe {' -- '*.rs' | awk -F: '{n += $2} END {print n + 0}') unsafe blocks"
 }
 
+# The engine package must be able to leave this repository.
+check_package() {
+    local found
+    found="$(cargo metadata --locked --no-deps --format-version 1 |
+        jq -r '.packages[] | select(.name == "ovpn-engine") | .dependencies[] | select(.path != null) | .name')"
+    [[ -z "$found" ]] || fail "ovpn-engine depends on crates of this workspace: $found"
+    ! grep -n 'workspace *= *true' engine/Cargo.toml || fail "ovpn-engine inherits settings from the workspace"
+    ! git grep -niE 'vpn-?suite|vpn-daemon' -- engine/src engine/examples engine/cpp || fail "ovpn-engine knows about this workspace"
+    # Build it from the package alone, as a stranger would.
+    rm -rf target/package/ovpn-engine-*
+    cargo package --locked --allow-dirty -p ovpn-engine --quiet
+    cargo package --allow-dirty -p ovpn-engine --list | grep -q '^cpp/main.cpp$' || fail "the C++ sources are missing"
+    echo "ovpn-engine stands alone"
+}
+
 check_semgrep() {
     python_tool semgrep "$SEMGREP"
     local report="$reports/semgrep.json" args=() rules
@@ -134,7 +149,7 @@ check_workflows() {
 check_cpp() {
     cppcheck --version
     cppcheck --std=c++20 --enable=warning,portability,performance --inline-suppr --suppress=missingInclude \
-        --error-exitcode=1 --quiet engine/src
+        --error-exitcode=1 --quiet engine/cpp
 }
 
 check_shell() {
@@ -190,13 +205,13 @@ check_clang() {
     clang-tidy --version | grep -i version
     clang-tidy -p "$(dirname "$database")" --quiet --warnings-as-errors='*' \
         --checks='-*,clang-analyzer-*,bugprone-*,cert-*,concurrency-*,-bugprone-easily-swappable-parameters' \
-        --header-filter='engine/src/.*' engine/src/main.cpp 2>"$reports/clang.txt" || {
+        --header-filter='engine/cpp/.*' engine/cpp/main.cpp 2>"$reports/clang.txt" || {
         tail -5 "$reports/clang.txt"
         fail "clang-tidy reported findings or could not run"
     }
 }
 
-(($#)) || set -- inventory semgrep trivy secrets dependencies workflows cpp shell core
+(($#)) || set -- inventory package semgrep trivy secrets dependencies workflows cpp shell core
 for check in "$@"; do
     declare -F "check_$check" >/dev/null || fail "unknown check: $check"
     echo "== $check"

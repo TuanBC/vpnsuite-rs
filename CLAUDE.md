@@ -15,7 +15,7 @@ cargo build --release
 cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings          # Windows: compiles only
 tests/integration.sh                          # root; all groups in parallel, about 30 s
-tests/integration.sh network                  # one group: basics, pause, network, crash, attacks, old, ipv6, wireguard
+tests/integration.sh network                  # one group: basics, package, pause, network, crash, attacks, old, ipv6, wireguard
 scripts/build-engine-windows.sh                # ovpn3-engine.exe with MinGW
 tests/windows-engine/run.sh                    # root; runs it under Wine with a stand-in for wintun.dll
 packaging/linux/build-deb.sh                  # dist/vpnsuite_*.deb
@@ -55,6 +55,9 @@ with its reason. A scanner that covered nothing must fail, never pass.
 
 ## Conventions
 
+- `engine/` is a package of its own (`ovpn-engine`, MPL-2.0 proposed). It must not depend on, inherit from or mention the rest
+  of the workspace. Never publish it, or anything else, to crates.io without the owner's explicit approval of name and
+  licence.
 - OpenVPN means OpenVPN 3 Core, on every platform. Do not add OpenVPN 2.x to the product; it is only the test server.
 - Backends report events; only the controller decides. OS-specific code stays behind `core_net::Backend`.
 - UI: colors only in `gui/ui/theme.slint`, state only through the `AppState` global, no blocking calls on the UI thread. A

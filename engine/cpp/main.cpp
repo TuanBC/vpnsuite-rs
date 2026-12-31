@@ -1,4 +1,4 @@
-// ovpn3-engine: runs one OpenVPN 3 Core session for vpn-daemon.
+// ovpn3-engine: runs one OpenVPN 3 Core session for another program.
 //
 // The engine owns the protocol and the tun device. It never touches
 // addresses, routes or DNS: it hands the pushed configuration to the daemon and
@@ -138,7 +138,7 @@ int run(platform::Device &device)
 
     api::Config config;
     config.content = start["config"].asString();
-    config.guiVersion = "vpnsuite " OVPN3_ENGINE_VERSION;
+    config.guiVersion = start["client"].asString();
     config.tunPersist = true; // also caches resolved server addresses
     config.info = true;
     // Old servers compress, and then nothing would get through. Accept what they
@@ -245,7 +245,7 @@ int start(int argc, char *argv[])
     if (!platform::valid_arguments(argc, argv) || argv[1][0] == '-')
     {
         std::cerr << "usage: " << argv[0] << " --version | " << platform::USAGE << '\n'
-                  << "Started by vpn-daemon; speaks JSON lines on stdin and stdout.\n";
+                  << "Started by another program; speaks JSON lines on stdin and stdout.\n";
         return 2;
     }
     // Lives until the process ends: routes depend on the interface.

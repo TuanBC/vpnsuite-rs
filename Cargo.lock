@@ -3867,6 +3867,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ovpn-engine"
+version = "0.1.0"
+dependencies = [
+ "ipnet",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "owned_ttf_parser"
 version = "0.25.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5748,15 +5760,10 @@ name = "vpnsuite-backend-openvpn"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "ipnet",
- "serde",
- "serde_json",
- "tokio",
+ "ovpn-engine",
  "vpnsuite-backend",
  "vpnsuite-core-net",
  "vpnsuite-protocol",
- "windows-sys 0.61.2",
- "zeroize",
 ]
 
 [[package]]

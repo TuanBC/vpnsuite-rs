@@ -168,7 +168,7 @@ fn run(options: &RunOptions, shutdown: impl Future<Output = ()> + Send + 'static
     let programs = Programs {
         openvpn: vpnsuite_backend_openvpn::Options {
             program: program_directory()?.join("ovpn3-engine.exe"),
-            dev: ADAPTER.into(),
+            interface: ADAPTER.into(),
             keep_administrator: options.keep_administrator,
         },
         wireguard: vpnsuite_backend_wireguard::Options {

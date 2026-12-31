@@ -51,7 +51,12 @@ pub fn main() -> Result<()> {
     let account = find_account(&args.engine_user)
         .with_context(|| format!("the account \"{}\" does not exist or is root", args.engine_user))?;
     let programs = Programs {
-        openvpn: vpnsuite_backend_openvpn::Options { program: args.engine, dev: args.dev.clone(), account },
+        openvpn: vpnsuite_backend_openvpn::Options {
+            program: args.engine,
+            interface: args.dev.clone(),
+            uid: account.uid,
+            gid: account.gid,
+        },
         wireguard: vpnsuite_backend_wireguard::Options {
             driver: match args.wireguard_driver {
                 WireGuardDriver::Auto => Driver::Auto,

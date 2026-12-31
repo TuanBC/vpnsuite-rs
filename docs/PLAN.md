@@ -26,7 +26,7 @@ vpn-daemon (root / Windows service)                                         │
 | `crates/backend-openvpn`, `crates/backend-wireguard` | The two protocols |
 | `crates/daemon` | Session state machine, telemetry, logs, local socket |
 | `crates/gui`, `crates/cli` | `vpn-gui` and `vpnctl` |
-| `engine/` | `ovpn3-engine`, a C++ helper around OpenVPN 3 Core |
+| `engine/` | The package `ovpn-engine`: a Rust library and `ovpn3-engine`, a C++ helper around OpenVPN 3 Core |
 | `tests/` | Network-namespace lab with real servers, end-to-end tests |
 
 ### What Pause does
@@ -164,7 +164,7 @@ session code allows for all three. The Windows driver needs Windows.
 
 ## Part C: the OpenVPN engine as a package of its own
 
-Decided on 2026-12-31. Starts after the Windows service is merged, because both change the same files.
+**Done** on 2026-12-31, except publishing: the folder `engine/` is the package `ovpn-engine`.
 
 No existing Rust package lets a desktop program decide about routes and DNS itself *and* runs OpenVPN 3 Core in a separate
 process without privileges. `openvpn-connect` uses Core's own route handling on desktop and replaces OpenSSL;
@@ -174,10 +174,11 @@ connects. So ours is worth sharing.
 - **It offers both OpenVPN 2.6 and OpenVPN 3 behind one interface**, and the caller chooses. OpenVPN 3 comes with the
   package; OpenVPN 2.6 is the `openvpn` program that the user has installed. Both report the same events, both run without
   changing routes or DNS, and both must pass the same end-to-end tests.
-- It stays in this repository, as one crate with the library, the C++ helper and a small example client. It moves to its own
-  repository when others depend on it or contribute to it.
-- **It must not depend on any other crate of this workspace.** `backend-openvpn` becomes a thin adapter on top of it. CI
-  checks this.
+- It stays in this repository, as one crate with the library (`src`), the C++ helper (`cpp`) and a small example client. It
+  moves to its own repository when others depend on it or contribute to it; that is then a move of one folder.
+- **It must not depend on any other crate of this workspace.** `backend-openvpn` is a thin adapter on top of it.
+  `scripts/security-scan.sh package` checks this and builds the package alone; the group `package` in `tests/integration.sh`
+  tests its example client against a real server.
 - Licence: MPL-2.0 is proposed, like OpenVPN 3 Core. Name: open; avoid the OpenVPN trademark.
 - **Nothing is published to crates.io before the owner has approved the name and the licence.** A published version is public
   and cannot be fully removed.

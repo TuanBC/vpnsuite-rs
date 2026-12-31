@@ -22,11 +22,11 @@ list(APPEND CMAKE_MODULE_PATH "${CORE_DIR}/cmake")
 include(findcoredeps)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON) # for clang-tidy
-add_executable(ovpn3-engine src/main.cpp)
+add_executable(ovpn3-engine cpp/main.cpp)
 
 target_compile_definitions(ovpn3-engine PRIVATE OVPN3_ENGINE_VERSION="${PROJECT_VERSION}")
 if(WIN32)
-    # The core asks for a tun client of our own: src/tun_windows.hpp. Its own one
+    # The core asks for a tun client of our own: cpp/tun_windows.hpp. Its own one
     # would set addresses, routes and DNS.
     target_compile_definitions(ovpn3-engine PRIVATE OPENVPN_EXTERNAL_TUN_FACTORY)
 else()
