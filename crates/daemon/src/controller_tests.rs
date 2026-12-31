@@ -865,3 +865,24 @@ fn details_are_logged_only_for_as_long_as_asked() {
 
     assert!(lab.command(Command::SetLogDetail { duration_secs: MAX_LOG_DETAIL_SECS + 1 }).is_err());
 }
+
+#[tokio::test]
+async fn a_reported_network_change_is_acted_on_without_waiting_for_the_next_look() {
+    let mut lab = Lab::new();
+    lab.connected();
+    lab.c.session.as_mut().unwrap().next_network_check = Instant::now() + Duration::from_secs(3600);
+    // Something takes our routes away.
+    lab.net.world().routes.retain(|r| !r.ours);
+    let notify = lab.c.network_changed();
+    notify();
+    notify();
+    lab.c.note_network_change();
+    lab.tick();
+    assert!(lab.net.ours().is_empty(), "looked before the change had settled");
+    lab.c.change_due = Some(Instant::now());
+    lab.tick();
+    assert!(lab.net.ours().contains(&"0.0.0.0/1 tun".to_owned()), "{:?}", lab.net.ours());
+    // The next one is not looked at before the gap is over.
+    lab.c.note_network_change();
+    assert!(lab.c.change_due.unwrap() >= lab.c.change_seen.unwrap() + CHANGE_GAP);
+}

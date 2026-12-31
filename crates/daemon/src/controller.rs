@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use vpnsuite_backend::{BackendEvent, EventSink, Progress, TunnelSession};
@@ -35,6 +35,10 @@ const ROLLBACK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_WAITING_LOGS: usize = 5000;
 const MAX_WAITING_EVENTS: usize = 1000;
 const MAX_WAITING_BYTES: usize = 4 * 1024 * 1024;
+/// After the system tells of a change, wait this long for the rest of it, such
+/// as the new routes of an address, and never look more often than this.
+const CHANGE_SETTLE: Duration = Duration::from_millis(200);
+const CHANGE_GAP: Duration = Duration::from_millis(500);
 const LOG_FLUSH_DELAY: Duration = Duration::from_millis(100);
 
 /// Public resolvers, used only to ask the kernel which way it would route.
@@ -42,8 +46,16 @@ const PROBE_V4: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8));
 const PROBE_V6: IpAddr = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888));
 
 pub enum Msg {
-    Command { command: Command, reply: oneshot::Sender<Reply> },
-    Backend { session: u64, event: BackendEvent },
+    Command {
+        command: Command,
+        reply: oneshot::Sender<Reply>,
+    },
+    Backend {
+        session: u64,
+        event: BackendEvent,
+    },
+    /// The system says that the network changed.
+    NetworkChanged,
     Shutdown,
 }
 
@@ -212,6 +224,12 @@ pub struct Controller<B: Backend> {
     /// Until when details are logged, in [`boot_clock`] time.
     detail_until: Option<Duration>,
     log_flush: Option<Instant>,
+    /// Set while a [`Msg::NetworkChanged`] is on its way or not yet acted on, so
+    /// that there is only ever one.
+    change_pending: Arc<AtomicBool>,
+    /// When to look because of it, and when that was last done.
+    change_due: Option<Instant>,
+    change_seen: Option<Instant>,
     telemetry: Telemetry,
     published: Status,
     next_tick: Instant,
@@ -248,6 +266,9 @@ impl<B: Backend> Controller<B> {
             logs: Logs::default(),
             detail_until: None,
             log_flush: None,
+            change_pending: Arc::default(),
+            change_due: None,
+            change_seen: None,
             telemetry: Telemetry::default(),
             published: Status::default(), // so that the first one is sent
             next_tick: Instant::now(),
@@ -271,6 +292,16 @@ impl<B: Backend> Controller<B> {
         }
     }
 
+    /// What to call, from any thread, when the network changes.
+    pub fn network_changed(&self) -> impl Fn() + Send + Sync + 'static {
+        let (tx, pending) = (self.tx.clone(), self.change_pending.clone());
+        move || {
+            if !pending.swap(true, Ordering::Relaxed) {
+                let _ = tx.send(Msg::NetworkChanged);
+            }
+        }
+    }
+
     /// Undo what a crashed predecessor left behind. Runs before serving clients.
     pub fn recover(&mut self) {
         match self.net.recover() {
@@ -286,6 +317,9 @@ impl<B: Backend> Controller<B> {
             if let Some(flush) = self.log_flush {
                 wake = wake.min(flush);
             }
+            if let Some(due) = self.change_due {
+                wake = wake.min(due);
+            }
             tokio::select! {
                 msg = rx.recv() => match msg {
                     Some(Msg::Command { command, reply }) => {
@@ -294,6 +328,7 @@ impl<B: Backend> Controller<B> {
                         let _ = reply.send(answer);
                     }
                     Some(Msg::Backend { session, event }) => self.receive(session, event),
+                    Some(Msg::NetworkChanged) => self.note_network_change(),
                     Some(Msg::Shutdown) | None => {
                         self.shutting_down = true;
                         if let Err(e) = self.disconnect() {
@@ -325,6 +360,9 @@ impl<B: Backend> Controller<B> {
                     self.log_flush = Some(now); // the rest did not fit
                 }
             }
+        }
+        if self.change_due.is_some_and(|due| due <= now) {
+            self.follow_network_change(now);
         }
         if self.next_tick > now {
             return;
@@ -362,6 +400,29 @@ impl<B: Backend> Controller<B> {
             let _ = self.resume(); // it says why, and blocks if it cannot
         }
         self.check_network(now);
+    }
+
+    fn note_network_change(&mut self) {
+        let soon = Instant::now() + CHANGE_SETTLE;
+        self.change_due = Some(self.change_seen.map_or(soon, |seen| soon.max(seen + CHANGE_GAP)));
+    }
+
+    /// Look now instead of at the next regular time, which stays as the fallback
+    /// for what the system does not tell.
+    fn follow_network_change(&mut self, now: Instant) {
+        self.change_due = None;
+        self.change_seen = Some(now);
+        // From here on a further change is news again.
+        self.change_pending.store(false, Ordering::Relaxed);
+        self.log(Severity::Debug, "The system reports a network change");
+        match &mut self.session {
+            Some(s) => {
+                s.next_network_check = now;
+                self.check_network(now);
+            }
+            None if self.blocked.is_some() => self.check_blocked(),
+            None => {}
+        }
     }
 
     fn check_network(&mut self, now: Instant) {

@@ -76,6 +76,11 @@ fn block_on_daemon(
             platform::record_event(platform::Event::Warning, "The VPN Suite service had crashed. Its log says more.");
         }
 
+        // Without it, changes are still found, only later.
+        if let Err(e) = vpnsuite_core_net::watch_network(controller.network_changed()) {
+            controller.log(Severity::Warning, &format!("Network changes are only polled for: {e:#}"));
+        }
+
         let listener = listen()?;
         tokio::spawn(ipc::listen(listener, ipc::Hub { commands: tx.clone(), events }));
         tokio::spawn(async move {

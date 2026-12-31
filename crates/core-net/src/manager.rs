@@ -51,6 +51,8 @@ pub struct NetManager<B: Backend> {
     /// The filter as last installed by this process.
     installed: Option<Firewall>,
     /// The name servers in use before the tunnel changed them.
+    /// At the last look there was no way to a server.
+    offline: bool,
     resolvers: Vec<IpAddr>,
     /// The search domains of that time.
     search: Vec<String>,
@@ -72,6 +74,7 @@ impl<B: Backend> NetManager<B> {
             ports: Vec::new(),
             installed: None,
             resolvers: Vec::new(),
+            offline: false,
             search: Vec::new(),
             lookups: Vec::new(),
             asked_only: HashSet::new(),
@@ -574,6 +577,7 @@ impl<B: Backend> NetManager<B> {
         self.remove_interface(&mut errors);
         let pins = std::mem::take(&mut self.journal.entries.pins);
         self.journal.entries.pins = self.delete_all(pins, &mut errors);
+        self.offline = false;
         self.journal.entries.engine = None;
         self.finish(errors)
     }
@@ -599,11 +603,13 @@ impl<B: Backend> NetManager<B> {
     /// Notice Wi-Fi/LAN switches and repair what the system removed.
     pub fn check_network(&mut self) -> Result<NetworkChange> {
         let mut change = NetworkChange::None;
+        let mut offline = false;
         for pin in self.journal.entries.pins.clone() {
             let ip = pin.dest.addr();
             let routes = self.backend.routes(ip.is_ipv6())?;
             let Some(now) = direct_route(&routes, &self.dev, ip) else {
-                continue; // offline: keep holding traffic until a network returns
+                offline = true;
+                continue; // keep holding traffic until a network returns
             };
             let present = routes.iter().any(|r| r.ours && r.dest == pin.dest);
             if now != pin || !present {
@@ -612,6 +618,14 @@ impl<B: Backend> NetManager<B> {
             if now != pin {
                 change = NetworkChange::Moved;
             }
+        }
+        // Another network can look just like the one before, with the same
+        // interface and gateway. That the server could not be reached in between
+        // is then the only sign of it.
+        if offline {
+            self.offline = true;
+        } else if std::mem::take(&mut self.offline) {
+            change = NetworkChange::Moved;
         }
         if let Some(config) = self.active.clone() {
             let dns_lost = self.journal.entries.dns.as_ref().is_some_and(|b| !self.backend.dns_intact(b));
@@ -1179,6 +1193,21 @@ mod tests {
         s.fake.0.lock().unwrap().routes.retain(|r| r.dev != "wlan0");
         assert_eq!(m.check_network().unwrap(), NetworkChange::None);
         assert!(s.ours().contains(&"0.0.0.0/1 tun".to_owned()));
+    }
+
+    #[test]
+    fn a_network_that_returns_looking_the_same_counts_as_moved() {
+        let s = Setup::new();
+        let mut m = s.manager();
+        m.protect(ip("5.5.5.5")).unwrap();
+        m.activate(&full()).unwrap();
+        let before = s.world().routes;
+        s.fake.0.lock().unwrap().routes.retain(|r| r.dev == "tun");
+        assert_eq!(m.check_network().unwrap(), NetworkChange::None);
+        // As after joining another Wi-Fi network with the same router address.
+        s.fake.0.lock().unwrap().routes = before;
+        assert_eq!(m.check_network().unwrap(), NetworkChange::Moved);
+        assert_eq!(m.check_network().unwrap(), NetworkChange::None);
     }
 
     #[test]

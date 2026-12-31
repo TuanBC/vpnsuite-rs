@@ -18,6 +18,9 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   that is protecting traffic. `vpn-daemon --recover` puts the network back if the service is gone.
 - Windows installer and portable version, experimental: tested by the CI on Windows, but not yet with a VPN server.
 - `vpnctl` is on the `PATH` on Windows.
+- Network changes are noticed at once, as the system reports them, and not only every two seconds: DNS settings that
+  another program rewrote are put back sooner. A connection is also made again when the way to the server was lost and
+  came back looking the same, as between two Wi-Fi networks with the same router address.
 - The app and `vpnctl` say so when the service is of a version that does not fit, as after an update. About shows the
   service's version.
 - On Windows the service writes its log to a file of bounded size that only administrators can read, and notes its
