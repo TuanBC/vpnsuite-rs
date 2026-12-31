@@ -75,6 +75,9 @@ Not covered: no scanner recognises the vendored OpenVPN 3 Core, so watch its rel
 
 Decisions that differ from the first draft:
 
+- **OpenVPN 3 on every platform.** The first draft allowed OpenVPN 2.6 with its management interface on Windows. The owner
+  decided against it (2026-12-31): Windows uses the same `ovpn3-engine`, with its own Wintun adapter through Core's external
+  tun hook. OpenVPN 2.6 is only the server in our tests.
 - **OpenVPN 3 Core library instead of `openvpn3-linux`.** Core hands routes and DNS to the caller. That is what makes the
   route flip and the journal possible. `openvpn3-linux` applies them itself, and its own pause drops the connection.
 - **Slint `Path` instead of `slintplot`** for the graph: one less dependency.
