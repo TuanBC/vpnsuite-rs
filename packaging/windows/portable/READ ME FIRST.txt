@@ -1,9 +1,10 @@
 VPN Suite, portable version for Windows 10 (2004 or later) and 11, 64-bit
 =========================================================================
 
-THIS HAS NOT BEEN TRIED ON A REAL WINDOWS COMPUTER YET. Save your work first. If the
-network does not work afterwards, restart Windows; that removes the changes to routes
-and the firewall. If names still cannot be resolved, start and close VPN Suite once more.
+THIS HAS NOT BEEN TRIED WITH A VPN SERVER ON WINDOWS, NOR ON ANYBODY'S OWN COMPUTER.
+Save your work first. If the network does not work
+afterwards, restart Windows; that removes the changes to routes and the firewall. If
+names still cannot be resolved, start and close VPN Suite once more.
 
 1. Unpack the whole ZIP file into a folder. Do not start it from inside the ZIP file.
 2. Double-click "Start VPN Suite.cmd" and allow administrator rights.

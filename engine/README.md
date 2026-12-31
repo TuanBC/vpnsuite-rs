@@ -9,7 +9,7 @@ Run [OpenVPN 3 Core](https://github.com/OpenVPN/openvpn3) from Rust, with your p
 - **No `unsafe` in your code**, and no C++ in your build: the library only starts the program `ovpn3-engine`.
 
 **Status: not published, name not final.** Tested on Linux against OpenVPN 2.6 and SoftEther servers. The Windows part
-compiles and was partly run under Wine, but never on Windows.
+is built; a complete session has only run under Wine, never against a server on Windows.
 
 ## Use
 

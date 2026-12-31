@@ -16,7 +16,11 @@ signed in, so resuming takes milliseconds and never asks for your password. Paus
 - After a crash or `kill -9`, routes, DNS and the filter are restored when the service restarts.
   [SECURITY.md](SECURITY.md) says how to remove them by hand.
 
-**Status:** Linux works. The Windows version is tested by the CI on a real Windows, but not yet with a VPN server.
+**Status:** Linux works. The Windows version is tested by the CI on a real Windows, but not yet with a VPN server, and its
+newest packet filter rules have never run on Windows. One-time codes and PKCS#12 were checked by hand on Linux only, and
+have no end-to-end test. That containers and other VPNs stay reachable was tested with stand-ins, not with the real ones.
+
+**Help:** [user guide](docs/USER_GUIDE.md), [troubleshooting](docs/TROUBLESHOOTING.md), [privacy](PRIVACY.md).
 
 ## Windows (experimental)
 
@@ -53,13 +57,15 @@ vpnctl resume
 
 While paused your traffic is **not** protected. If the connection drops by itself, traffic is held back instead, until the
 VPN is back or you pause or disconnect. Connecting again from that state keeps traffic held until the new tunnel is up, and
-so does a timed pause that ends when the VPN is gone.
+so does a timed pause that ends when the VPN is gone. Stopping the service or shutting down the computer removes the
+protection.
 
 The Linux service needs `nftables`, which the package depends on. Without a working packet filter it does not connect.
 
 ## Security and releases
 
-How the program protects itself and how to report a problem: [SECURITY.md](SECURITY.md). How versions and nightly builds are
+How the program protects itself and how to report a problem: [SECURITY.md](SECURITY.md) and
+[what each state lets through](docs/SECURITY_MODEL.md). How versions and nightly builds are
 made: [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Build

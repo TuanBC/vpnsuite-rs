@@ -1,0 +1,108 @@
+# What is protected, and when
+
+This describes what the code does. See [SECURITY.md](../SECURITY.md) for the threats and for reporting a problem.
+
+"Refused" means that routes and a packet filter reject the traffic. The routes say where traffic goes. The filter (Linux:
+the nftables table `inet vpnsuite`; Windows: filters of this program's provider) holds what does not follow them. "Full
+tunnel" means the VPN takes all traffic; a "split tunnel" takes only some networks, and everything else is always on the
+normal network.
+
+## Traffic by state
+
+| State | Traffic the VPN takes | DNS | IPv6, if the VPN has none | Linux test (`tests/integration.sh`) |
+| :--- | :--- | :--- | :--- | :--- |
+| Disconnected | Normal network | Normal | Normal | `basics` |
+| Connecting, from Disconnected | Normal network until the tunnel is up | Normal | Normal | `wireguard` (wrong key leaves traffic alone) |
+| Connected, full tunnel | Into the VPN | The VPN's servers, if it supplies any; lookups past the tunnel are refused | Refused | `basics`, `filter`, `ipv6`, `wireguard` |
+| Connected, split tunnel | Its networks into the VPN | Depends on the VPN's settings; none are refused | Untouched | `basics`, `filter`, `ipv6` |
+| Reconnecting | Held: not sent any other way | Still set to the VPN's | Full tunnel: still refused. Split tunnel: untouched | `network`, `wireguard` |
+| Paused | Normal network | Normal | Normal | `pause`, `filter`, `ipv6`, `wireguard` |
+| Disconnecting | As before, until the engine has ended | As before | As before | only the result is checked |
+| Blocked | Refused | See below | Full tunnel: refused. Split tunnel: untouched | `network`, `crash`, `blocked`, `filter`, `attacks` |
+| Connecting again from Blocked | **Still refused** until the new tunnel is up | As while Blocked; the service itself looks up the server, see below | As while Blocked | `blocked`, `wireguard` |
+| Service stopped, or the computer shut down | **Normal network** | Restored | Normal | `crash` |
+| Service killed while Blocked | Still refused, until the service is back and restores the normal network | See below | As while Blocked | `crash` |
+| Service killed while Connected or Reconnecting: OpenVPN, or WireGuard in user space | Refused until the service is back, which then restores the normal network | See below | As while Connected | `filter` (OpenVPN); **not tested** for WireGuard in user space |
+| Service killed while Connected or Reconnecting: WireGuard in the kernel | **Still into the VPN**: the interface, routes and filter stay until the service is back | Still set to the VPN's | As while Connected | only that a restart restores (`wireguard`) |
+| Service killed while Disconnected, Paused, or connecting for the first time | Normal network | Normal | Normal | only that a restart after Paused restores (`crash`) |
+| After a reboot | Normal network; nothing connects by itself | Restored from the journal if needed | Normal | not tested |
+
+The service manager starts a killed service again within seconds (on Linux systemd does, on Windows the service's recovery
+settings ask for it), and it then restores the normal network.
+
+Only Linux has end-to-end tests of these states, with OpenVPN and WireGuard servers in network namespaces. On Windows,
+`crates/core-net/tests/windows_live.rs` (run by CI, except the full-tunnel test) checks routes, the filters that follow them,
+DNS rules and recovery on a real Windows. The filter rules for the server's address and for name lookups have unit tests
+only and have never run on Windows, and no test runs a VPN session there.
+
+Details that matter:
+
+- **Blocked** happens when a session that had protected traffic ends without the user asking. So does a session that ends
+  during a timed pause, a pause that cannot resume, and a new attempt from Blocked that fails. A first connection that fails
+  before it is up, and a session that ends during an open-ended pause, end Disconnected.
+- **Connecting again** from Blocked keeps the traffic refused. Only the VPN's own programs may reach the new server.
+  Because lookups lead nowhere, the service reads the hosts file and then asks the name servers that were in use before the
+  VPN, past the tunnel, without encryption. An answer only decides which address the VPN programs may contact.
+- **DNS while Blocked, or after the service was killed.** In a full tunnel the filter refuses lookups that would leave the
+  computer, so they fail. In a split tunnel lookups are left alone: whether they work depends on whether the servers still
+  configured can be reached. With systemd-resolved the VPN's settings belong to the tunnel interface and go away with it, so
+  your usual DNS servers are asked again. The split-tunnel case is not tested.
+- **Upgrading the Linux package** does not restart a service that is protecting traffic (`blocked`, and `tests/package.sh`
+  in a virtual machine).
+
+## What stays outside the tunnel on purpose
+
+- The **VPN server's address**, for the VPN's own programs and the profile's ports only. On Linux they are told apart by
+  user id or socket mark, on Windows by program path. **WireGuard on Windows is the exception:** its driver sends from the
+  kernel, so any program can reach that address on that UDP port.
+- **Directly connected private and link-local networks**, such as your printer. A public range that the network declares
+  to be local goes through a full tunnel. In a full tunnel, name lookups to local addresses are refused.
+- Networks that the server or profile **excludes**. The app shows them under "Outside the VPN".
+- On Linux, private addresses of **containers and virtual machines** on this computer, and private networks that **another
+  tunnel** (a tun or WireGuard interface, such as another VPN) leads to. Name lookups to the latter are refused in a full
+  tunnel. [SECURITY.md](../SECURITY.md#while-connected-or-blocked) says exactly which interfaces count.
+- Loopback, DHCP, IPv6 neighbor discovery, and on Linux local multicast.
+
+## Differences between the platforms
+
+- **Linux:** every tunnel route has a second, `unreachable` one behind it, and the nftables table also refuses what other
+  software routes elsewhere, for example by its own routing table, apart from the exceptions above. It also covers traffic
+  forwarded for containers and virtual machines.
+- **Windows:** Windows Filtering Platform filters stand next to the routes, because a program bound to one adapter's address
+  ignores other adapters' routes. They outlive the service and are gone after a restart of Windows. Traffic forwarded for
+  virtual machines is covered by the routes only.
+
+## Known limits
+
+- Stopping the service, shutting down, and the restart of a service that was killed put the normal network back. Nothing
+  keeps traffic blocked across a restart.
+- A network that uses private addresses is trusted as local: whoever runs it sees what you send to those addresses.
+- Anybody who can run a program as root (on Windows: as an administrator), or as the VPN's own account, can get past the
+  filter.
+- In a full tunnel without DNS servers from the VPN, your usual DNS settings stay, but a server on your local network is
+  refused, so names may not resolve. The app says so.
+- Routes that a local network pushes to pull addresses out of the tunnel (TunnelVision) are refused by the filter and
+  reported by `vpnctl status` and `vpnctl leak-check`. On Windows this has not been tried, and traffic forwarded for virtual
+  machines is not held.
+- Members of the `vpnsuite` group choose where the computer's traffic goes, and can disconnect.
+- With kernel WireGuard, packets are handled in the kernel.
+
+## Attack review
+
+An independent review on 2026-12-31 attacked the code with proofs of concept and fuzzing. As summarised in
+[PLAN.md](PLAN.md#security-checks), it found no way to root, no access to root's files and no memory error, but 11 problems,
+all fixed. The fixes, as recorded in the repository's history:
+
+- A session that ended by itself, for example through a wrong certificate from someone on the way to the server, left
+  traffic unprotected. Every tunnel route now has a refusing one behind it, and the state is Blocked.
+- A profile could copy private files into itself. Only PEM blocks from ordinary files next to it are included.
+- Logs from a hostile server could become unreadable or use much memory. They are paged and limited.
+- Profiles are limited in size, and the list of them is kept in memory.
+- Pushed routes are applied in one batch and limited to 1,000.
+- Text from servers and profiles is stripped of control characters.
+- A server could forge the reported cipher. It is read only from the engine's own log lines.
+- Excluded networks are shown, and servers no longer in use lose their exception from the tunnel.
+- Connections to the service are limited per user, and idle ones are closed.
+- Stopping during start-up took 5 seconds.
+
+The group `attacks` in `tests/integration.sh` repeats several of these attacks. The full report is not in the repository.

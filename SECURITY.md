@@ -41,13 +41,15 @@ filters of this program's provider) repeats that for traffic that does not follo
 - "Local network" means private and link-local ranges only. A public range that the network declares to be local goes
   through the tunnel. DHCP and neighbor discovery stay open.
 - To find a server's address while the tunnel is down, the daemon reads the hosts file, then asks the name servers that
-  were in use before the VPN, completing a single word with the search domains of that time. For WireGuard, the system
-  is asked as a last resort; what it sends is held by the same filter. The answer is not authenticated, as with any first connection; it only decides which address the VPN programs may
-  contact, and the VPN protocol authenticates the server. After a move to another network those name servers may not
-  answer; disconnecting and connecting again helps.
+  were in use before the VPN, completing a single word with the search domains of that time. For WireGuard, the system is
+  asked as a last resort; what it sends is held by the same filter. The answer is not authenticated, as with any first
+  connection; it only decides which address the VPN programs may contact, and the VPN protocol authenticates the server.
+  After a move to another network those name servers may not answer; disconnecting and connecting again helps.
 - `vpnctl leak-check` and `vpnctl status` report routes that lead past the tunnel and public ranges declared as local.
 
-A server can push more than can be applied. Then all traffic off the local network is refused, also in a split tunnel.
+A server can push more than can be applied. At a first connection, that connection fails and the network stays as it was.
+Where traffic has to be held instead, as when a timed pause ends, all traffic off the local network is refused, also in a
+split tunnel.
 
 While the service runs, only Pause and Disconnect remove the protection. **Stopping the service removes it too**, and so
 do shutting down and restarting after a crash: the service puts the network back as it was. A package upgrade on Linux
@@ -79,12 +81,20 @@ computer.
   includes a private range that it routes to make you believe a public service is local (by DNS, for example).
 - Anybody who can run a program as root, or as the VPN's own user, can pass the filter.
 - A resolver that runs on this computer and forwards over the network is refused in a full tunnel unless it uses the tunnel.
-- Traffic that containers and virtual machines send out through this computer is held by the same filter on Linux. What
-  stays on the computer is tested with a stand-in for a container network, not with a container runtime.
+- Traffic that containers and virtual machines send out through this computer is held by the same filter on Linux. That,
+  and what stays on the computer, is tested with a stand-in for a container network (network namespaces), not with a
+  container runtime or a virtual machine.
 - A bridge that holds a network card is a way out, also if containers share it; their lookups there are refused in a full
   tunnel.
 - With kernel WireGuard, packets are handled in the kernel.
-- The Windows filters and the name lookup on Windows are built and their logic is tested, but they have not run on Windows.
+- On Windows, the CI's test on a real Windows covers the filters that follow the routes. The rules for the server's address
+  and for name lookups, and the lookup past the tunnel, have unit tests only: they have never run on Windows. No VPN
+  session has been run against a server there.
+- On Windows, traffic forwarded for virtual machines is held by the routes only, so a more specific route can take it
+  past the tunnel.
 
 In the installed Windows version the engine runs with almost no rights. The portable version leaves it administrator rights:
 use the installer where the VPN server is not fully trusted.
+
+What each state lets through, per platform: [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md). What the program stores and
+sends: [PRIVACY.md](PRIVACY.md).

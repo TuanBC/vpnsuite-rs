@@ -1,0 +1,174 @@
+# VPN Suite user guide
+
+Problems are covered in [TROUBLESHOOTING.md](TROUBLESHOOTING.md), what is stored and sent in [PRIVACY.md](../PRIVACY.md),
+and exactly what traffic each state lets through in [SECURITY_MODEL.md](SECURITY_MODEL.md).
+
+**Status:** Linux works (tested on Ubuntu 24.04). Windows is experimental: the automatic tests install and run it on a real
+Windows, but it has not yet been tried with a VPN server there.
+
+## Download and check
+
+Files are on the project's **Releases** page. Releases and nightly builds contain the Linux `.deb` with `SHA256SUMS`, the
+Windows installer and portable ZIP with `SHA256SUMS-windows`, and the SBOMs (the list of what is inside). You can also build
+them yourself, see [README](../README.md#build).
+
+Download the checksum file next to the program and compare:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing          # Linux
+```
+
+```powershell
+Get-FileHash .\vpnsuite-<version>-setup.exe -Algorithm SHA256   # Windows: compare with SHA256SUMS-windows
+```
+
+A checksum from the same page shows that the download is complete and unchanged on the way. The files are **not signed**,
+so it cannot prove who made them.
+
+## Linux
+
+```bash
+sudo apt install ./vpnsuite_<version>_amd64.deb
+sudo usermod -aG vpnsuite "$USER"      # then sign out and in again
+```
+
+The service `vpnsuite` starts with the computer. It does **not** connect by itself. Open **VPN Suite** from the menu, or run
+`vpn-gui`; `vpn-gui --hidden` starts in the tray, if you want to add it to your desktop's autostart.
+
+The service needs `nftables`, which the package depends on. Without a working packet filter it does not connect.
+
+Upgrading the package does not restart a service that is protecting your traffic (connected, reconnecting, blocked or in a
+timed pause): the new version starts after you disconnect and run `sudo systemctl restart vpnsuite`, or after a reboot.
+Otherwise the upgrade restarts the service, which also ends a session that is paused without a time or still connecting for
+the first time.
+
+### Uninstall
+
+```bash
+sudo apt remove vpnsuite     # keeps the imported profiles
+sudo apt purge vpnsuite      # also deletes them
+```
+
+Removing the package disconnects and puts the network back as it was.
+
+The group `vpnsuite` and the account `vpnsuite-engine` stay; `sudo groupdel vpnsuite` and `sudo userdel vpnsuite-engine`
+remove them. Saved passwords stay in your keyring.
+
+## Windows (experimental)
+
+Needs 64-bit Windows 10 version 2004 or later, or Windows 11.
+
+### Install
+
+1. Check the download as above.
+2. Run the setup. As the files are unsigned, SmartScreen may say "Windows protected your PC": choose **More info**, then
+   **Run anyway**, only if the checksum matched.
+3. Choose who may use the VPN: **Only me**, or **Everyone who signs in to this computer**. Anyone allowed can change where
+   all traffic of the computer goes. To change it later, run the setup again. Unattended: `/VPNUSERS=me` or
+   `/VPNUSERS=everyone`.
+4. Start **VPN Suite** from the Start menu. You do not need to sign out.
+
+To let one more person in, run `net localgroup vpnsuite NAME /add` as administrator; they then sign out and in again.
+
+`vpnctl.exe` is in `C:\Program Files\VPN Suite`, which the setup adds to the `PATH`.
+
+### Portable version
+
+Unpack the whole ZIP, then double-click **Start VPN Suite.cmd** and allow administrator rights. Closing the window called
+"VPN Suite" disconnects and ends it. Compared with the installer:
+
+- The part that talks to OpenVPN servers keeps administrator rights.
+- Anyone who can change files in the folder gets administrator rights the next time you start it.
+- Nothing starts with Windows, and nothing repairs the network after a crash until you start it again.
+- Profiles are still stored in `C:\ProgramData\VPN Suite`, and the Wintun driver stays in Windows
+  (`ovpn3-engine.exe --remove-driver` removes it).
+- It refuses to start if VPN Suite is installed.
+
+### Uninstall
+
+Use **Settings → Apps**. The uninstaller stops the service, restores the network, and asks whether to delete the imported
+profiles; the answer offered is No. Unattended, the profiles stay unless you give `/PURGE`. Entries in Credential Manager
+stay.
+
+## Using the VPN
+
+### Import a profile
+
+In the app choose **Import profile** and pick an `.ovpn` or a WireGuard `.conf` file, or:
+
+```bash
+vpnctl import office.ovpn
+```
+
+Certificates, keys and PKCS#12 bundles (`.p12`) that the profile names must be in the same folder or below it. Settings
+that VPN Suite does not support are left out and listed after the import. Some common OpenVPN settings are left out
+without being listed, among them `dev`, `verb`, `persist-tun`, `setenv`, `block-outside-dns`, `register-dns`,
+`resolv-retry` and `route-delay`; so is the name of a password file after `auth-user-pass`, as you are asked instead.
+Commands in profiles (`up`, `PostUp`, plugins) are never run.
+
+The import also says when a profile weakens security, for example by turning encryption off or by not requiring a server
+certificate. The profile is still used.
+
+### Connect, pause, disconnect
+
+```bash
+vpnctl connect office -u alice     # asks for the password
+vpnctl status
+vpnctl pause 15m                   # or without a time: until you resume
+vpnctl resume
+vpnctl disconnect
+```
+
+In the app you can tick **Remember in the system keychain** when signing in. It is off by default. A one-time code is never
+remembered.
+
+### One-time codes
+
+If the profile asks for a code (`static-challenge`), or the server asks for one while you sign in, the app shows its
+question and `vpnctl connect` prompts for the answer. With `vpnctl connect --password-stdin`, give one line each, as needed:
+the password, the code, the key passphrase, and then codes the server asks for. If a server is waiting for an answer and no
+program is asking for it, `vpnctl status` shows the question and `vpnctl respond` answers it. Codes were tried by hand on
+Linux with an OpenVPN 2.6 server only. Signing in with a browser is not supported.
+
+- **Paused:** your traffic is **not** protected. You stay signed in, so resuming needs no password. A timed pause resumes by
+  itself; the longest is 24 hours. If the VPN ends during a timed pause, or cannot resume, you are **Blocked**. If it ends
+  during a pause without a time, you stay on your normal network.
+- **Reconnecting:** the connection dropped and is being re-established. Traffic for the VPN waits; it does not go out
+  another way.
+- **Blocked:** the VPN ended without you asking. Traffic that used it is refused, also while you connect again, until the
+  new tunnel is up. See [how to leave it](TROUBLESHOOTING.md#blocked-nothing-gets-through).
+- **Connecting:** unless you were Blocked, traffic still uses your normal network until the tunnel is up.
+
+Closing the window leaves the app in the tray. **Quit** closes the app only; the VPN stays as it is. Stopping the service or
+shutting down the computer removes the VPN and its protection.
+
+### What else is held while connected
+
+A packet filter refuses traffic that would go around the tunnel, also from programs bound to a network card. With a full
+tunnel this includes name lookups to your router or another server on your local network; printers and other local devices
+stay reachable by address. On Linux, containers, virtual machines and the private networks of another VPN stay reachable,
+but the other VPN's own connection to its servers goes through this tunnel or is refused. That was tested with stand-ins,
+not with a container runtime, a virtual machine or another VPN product.
+
+### Check where traffic goes
+
+```bash
+vpnctl leak-check
+```
+
+It reports where IPv4, IPv6 and DNS traffic would go, and fails if something goes around the tunnel. It also reports routes
+that lead past the tunnel, as a hostile local network may push them (TunnelVision), and public addresses that the network
+claims to be local; the filter holds that traffic. If the VPN supplies no DNS servers, your usual settings stay, but in a
+full tunnel a server on your local network is refused: add `dhcp-option DNS <address>` (OpenVPN) or `DNS = <address>`
+(WireGuard) to the profile and import it again.
+
+### Logs
+
+The **Logs** view in the app, with **Export**, or `vpnctl logs` (`-f` to follow). On Linux also
+`journalctl -u vpnsuite`. Logs can contain server names, addresses and your user name; see [PRIVACY.md](../PRIVACY.md#logs).
+
+## Not supported
+
+Browser sign-in, proxies, bridged (tap) and static-key profiles, `fragment`, certificates from the Windows certificate
+store or a smart card, `verify-hash`, `x509-username-field`, and Blowfish or 3DES encryption. There is no automatic
+connection at start-up and no per-application split tunneling.
