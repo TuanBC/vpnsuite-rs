@@ -38,7 +38,10 @@ pub enum ToUi {
         logs: Vec<LogLine>,
         telemetry: Vec<Sample>,
     },
-    Unavailable(String),
+    Unavailable {
+        title: &'static str,
+        message: String,
+    },
     Event(Event),
     Error(String),
     Notice(String),
@@ -73,14 +76,18 @@ async fn run(
             Ok(()) => return, // the UI is gone
             Err(e) => e,
         };
-        deliver(ToUi::Unavailable(match error.kind() {
-            std::io::ErrorKind::PermissionDenied => {
+        let (title, message) = match error.kind() {
+            std::io::ErrorKind::PermissionDenied => (
+                "No access to the VPN service",
                 "Your account may not control the VPN. Ask an administrator to add you to the \"vpnsuite\" group, then \
-                 sign out and in again."
-                    .into()
-            }
-            _ => "It starts with the computer. If it was just installed or updated, wait a moment.".into(),
-        }));
+                 sign out and in again.",
+            ),
+            _ => (
+                "The VPN service is not running",
+                "It starts with the computer. If it was just installed or updated, wait a moment.",
+            ),
+        };
+        deliver(ToUi::Unavailable { title, message: message.into() });
         let retry = tokio::time::sleep(RETRY);
         tokio::pin!(retry);
         loop {

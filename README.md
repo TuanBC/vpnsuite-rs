@@ -18,6 +18,9 @@ There is an installer and a portable version, which needs no installation but ad
 installer is the better choice: only then does the part that talks to VPN servers give up its rights. The CI builds both
 on Windows, see `.github/workflows/package.yml`.
 
+The installer asks who may use the VPN: only you, or everyone who signs in to the computer. You can use it right away,
+without signing out. Unattended setup takes `/VPNUSERS=me` or `/VPNUSERS=everyone`.
+
 ## Install on Ubuntu 24.04
 
 ```bash
