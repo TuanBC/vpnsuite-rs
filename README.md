@@ -37,6 +37,8 @@ Uninstalling keeps your imported VPN profiles unless you choose otherwise; unatt
 
 ## Install on Ubuntu 24.04
 
+Packages for 64-bit ARM and for Fedora 43 are experimental: see the notes of a release.
+
 Download the `.deb` and `SHA256SUMS` from the Releases page into one folder, then:
 
 ```bash
