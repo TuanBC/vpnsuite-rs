@@ -47,6 +47,10 @@ API void *WINAPI WintunCreateAdapter(LPCWSTR name, LPCWSTR kind, const GUID *id)
     static int adapter;
     return &adapter;
 }
+API void *WINAPI WintunOpenAdapter(LPCWSTR name)
+{
+    return WintunCreateAdapter(name, NULL, NULL);
+}
 API void WINAPI WintunCloseAdapter(void *adapter)
 {
 }

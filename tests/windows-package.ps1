@@ -58,7 +58,7 @@ Check 'a profile can be imported' { & $ctl import $ovpn | Out-Host; $LASTEXITCOD
 
 function Start-Silent {
     'x' | & $ctl connect silent -u x --password-stdin --no-wait | Out-Host
-    foreach ($i in 1..100) { Start-Sleep -Milliseconds 100; if ($listener.Pending()) { return $true } }
+    foreach ($i in 1..300) { Start-Sleep -Milliseconds 100; if ($listener.Pending()) { return $true } }
     & $ctl logs | Out-Host
     $false
 }

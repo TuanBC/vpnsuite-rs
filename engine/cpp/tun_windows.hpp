@@ -6,9 +6,11 @@
 // filters. So the core is built with OPENVPN_EXTERNAL_TUN_FACTORY and gets its tun
 // client from here.
 //
-// Privileges: the daemon starts this process as "Local Service", with its own full
-// rights lent to the first thread only. drop_privileges() ends that loan and gives
-// up what is left, before any input is read.
+// Privileges: Windows lets only a process with full rights create an adapter. That
+// is a second instance of this program ("--adapter"), which never sees any data. The
+// one that does is started as "Local Service", with the daemon's rights lent to its
+// first thread only, which it needs to open the adapter. drop_privileges() ends that
+// loan and gives up what is left, before any input is read.
 #pragma once
 
 #include "protocol.hpp"
@@ -17,6 +19,8 @@
 #include <openvpn/tun/client/tunprop.hpp>
 #include <openvpn/tun/extern/config.hpp>
 
+#include <charconv>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <system_error>
@@ -29,13 +33,30 @@
 
 namespace platform {
 
-constexpr char USAGE[] = "DEV [--keep-administrator] | --install-driver | --remove-driver";
-// For tests by hand, outside of the service. The daemon never says it there.
+constexpr char USAGE[] = "DEV PIPE | DEV --keep-administrator | --adapter DEV | --install-driver | --remove-driver";
+// For tests by hand, outside of the service. The daemon never says it there. The
+// engine then makes the adapter itself.
 constexpr char KEEP_ADMINISTRATOR[] = "--keep-administrator";
+// What "--adapter" says once the adapter exists. Anything else is an error message.
+constexpr char READY[] = "ready";
+
+inline bool keeps_administrator(char *argv[])
+{
+    return std::strcmp(argv[2], KEEP_ADMINISTRATOR) == 0;
+}
+
+// PIPE is the number of an inherited handle, on which "--adapter" reports.
+inline HANDLE pipe_argument(const char *text)
+{
+    std::uintptr_t number = 0;
+    const char *end = text + std::strlen(text);
+    const auto result = std::from_chars(text, end, number);
+    return result.ec == std::errc() && result.ptr == end ? reinterpret_cast<HANDLE>(number) : nullptr;
+}
 
 inline bool valid_arguments(int argc, char *argv[])
 {
-    return argc == 2 || (argc == 3 && std::strcmp(argv[2], KEEP_ADMINISTRATOR) == 0);
+    return argc == 3 && (keeps_administrator(argv) || pipe_argument(argv[2]));
 }
 
 // Must be called with GetLastError() still intact.
@@ -63,6 +84,7 @@ class Wintun
     using Session = void *;
 
     Adapter(WINAPI *create)(LPCWSTR name, LPCWSTR kind, const GUID *id);
+    Adapter(WINAPI *open_existing)(LPCWSTR name);
     void(WINAPI *close)(Adapter);
     Session(WINAPI *start)(Adapter, DWORD capacity);
     HANDLE(WINAPI *read_event)(Session);
@@ -88,6 +110,7 @@ class Wintun
         if (!library)
             fail("cannot load wintun.dll from the program's directory");
         get(library, "WintunCreateAdapter", create);
+        get(library, "WintunOpenAdapter", open_existing);
         get(library, "WintunCloseAdapter", close);
         get(library, "WintunStartSession", start);
         get(library, "WintunGetReadWaitEvent", read_event);
@@ -98,14 +121,24 @@ class Wintun
         get(library, "WintunDeleteDriver", delete_driver);
     }
 
-    Adapter open(const std::string &name) const
+    Adapter make(const std::string &name) const
     {
         // Always the same, or Windows would see a new network at every connection.
         static constexpr GUID ID = {0x2f0c6e1b, 0x7a55, 0x4e0f, {0x9c, 0x3d, 0x1b, 0x7f, 0x52, 0x86, 0xd4, 0x0e}};
-        const std::wstring wide(name.begin(), name.end()); // ASCII, see Device
+        const std::wstring wide(name.begin(), name.end()); // ASCII, see checked_name()
         const Adapter adapter = create(wide.c_str(), L"VPN", &ID);
         if (!adapter)
             fail("cannot create the network adapter " + name);
+        return adapter;
+    }
+
+    // One that another process has made, and keeps.
+    Adapter open(const std::string &name) const
+    {
+        const std::wstring wide(name.begin(), name.end());
+        const Adapter adapter = open_existing(wide.c_str());
+        if (!adapter)
+            fail("cannot open the network adapter " + name);
         return adapter;
     }
 
@@ -121,10 +154,55 @@ class Wintun
     }
 };
 
+inline std::string checked_name(const char *name)
+{
+    const std::string text(name);
+    if (text.empty() || text.size() > 100
+        || text.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_ ") != std::string::npos)
+        throw std::runtime_error("invalid adapter name");
+    return text;
+}
+
+// Everything until the other end is closed, or the first line.
+inline std::string read_line(HANDLE pipe)
+{
+    std::string line;
+    char c = 0;
+    DWORD size = 0;
+    while (line.size() < 1000 && ::ReadFile(pipe, &c, 1, &size, nullptr) && size == 1 && c != '\n')
+        line += c;
+    return line;
+}
+
+// Make an adapter and keep it until standard input is closed. Windows also removes
+// it when this process ends in any other way.
+inline int keep_adapter(const char *name)
+{
+    try
+    {
+        const Wintun wintun;
+        const Wintun::Adapter adapter = wintun.make(checked_name(name));
+        std::cout << READY << std::endl;
+        (void)read_line(::GetStdHandle(STD_INPUT_HANDLE));
+        wintun.close(adapter);
+        return 0;
+    }
+    catch (const std::exception &e)
+    {
+        std::cout << e.what() << std::endl;
+        return 1;
+    }
+}
+
 // Creating an adapter for the first time installs Wintun's signed driver. The
 // installer does it once with full rights, so that later nothing is left to install.
 inline bool other_command(int argc, char *argv[], int &result)
 {
+    if (argc == 3 && std::strcmp(argv[1], "--adapter") == 0)
+    {
+        result = keep_adapter(argv[2]);
+        return true;
+    }
     if (argc != 2)
         return false;
     const bool install = std::strcmp(argv[1], "--install-driver") == 0;
@@ -134,7 +212,7 @@ inline bool other_command(int argc, char *argv[], int &result)
     {
         const Wintun wintun;
         if (install)
-            wintun.close(wintun.open("vpn-setup"));
+            wintun.close(wintun.make("vpn-setup"));
         else if (!wintun.delete_driver())
             fail("cannot remove the driver");
         std::cout << "done\n";
@@ -155,7 +233,6 @@ struct Device
 
     std::string name;
     Wintun wintun;
-    // Windows removes the adapter when the process ends, however it ends.
     Wintun::Adapter adapter;
     // One for the whole life of the process: the adapter stays connected while the
     // core reconnects, and with it the routes stay in place.
@@ -163,22 +240,25 @@ struct Device
     // What the daemon has set up.
     std::string configured;
 
-    // Needs full rights.
+    // Needs full rights, at least lent ones.
     explicit Device(char *argv[])
-        : name(checked(argv[1])), adapter(wintun.open(name)), session(wintun.start(adapter, RING))
+        : name(checked_name(argv[1])), adapter(get_adapter(argv[2])), session(wintun.start(adapter, RING))
     {
         if (!session)
             fail("cannot use the network adapter " + name);
     }
 
   private:
-    static std::string checked(const char *name)
+    Wintun::Adapter get_adapter(const char *source) const
     {
-        const std::string text(name);
-        if (text.empty() || text.size() > 100
-            || text.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_ ") != std::string::npos)
-            throw std::runtime_error("invalid adapter name");
-        return text;
+        if (std::strcmp(source, KEEP_ADMINISTRATOR) == 0)
+            return wintun.make(name);
+        const HANDLE pipe = pipe_argument(source);
+        const std::string answer = read_line(pipe);
+        ::CloseHandle(pipe);
+        if (answer != READY)
+            throw std::runtime_error(answer.empty() ? "cannot create the network adapter " + name : answer);
+        return wintun.open(name);
     }
 };
 
@@ -253,7 +333,7 @@ inline void restrict_process()
 
 // Become an ordinary process for good. Everything after this point handles data
 // from the network, so a flaw there must not lead to control of the system.
-inline void drop_privileges(int argc, char *[])
+inline void drop_privileges(int, char *argv[])
 {
     // The daemon's rights, lent to this thread. No handle to them is left.
     if (!::RevertToSelf())
@@ -305,7 +385,7 @@ inline void drop_privileges(int argc, char *[])
     const bool system = ::IsWellKnownSid(reinterpret_cast<TOKEN_USER *>(user.data())->User.Sid, WinLocalSystemSid) != FALSE;
     if (system || is_administrator())
     {
-        if (argc == 2)
+        if (!keeps_administrator(argv))
             throw std::runtime_error("still runs as an administrator");
         emit_log("Warning: the engine still runs as an administrator, as asked");
     }
