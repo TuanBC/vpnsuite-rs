@@ -1,4 +1,4 @@
-export enum Phase { disconnected, connecting, connected, paused, reconnecting, disconnecting }
+export enum Phase { disconnected, connecting, connected, paused, reconnecting, disconnecting, blocked }
 
 export struct ProfileRow {
     id: string,
@@ -65,6 +65,7 @@ export global AppState {
     callback submit-credentials();
     callback cancel-credentials();
     callback disconnect();
+    callback reconnect();
     callback pause(int); // seconds, 0 for no limit
     callback resume();
     callback import();
@@ -83,5 +84,6 @@ export global AppState {
         : phase == Phase.paused ? "Paused"
         : phase == Phase.connecting ? "Connecting"
         : phase == Phase.reconnecting ? "Reconnecting"
-        : phase == Phase.disconnecting ? "Disconnecting" : "Disconnected";
+        : phase == Phase.disconnecting ? "Disconnecting"
+        : phase == Phase.blocked ? "Blocked" : "Disconnected";
 }

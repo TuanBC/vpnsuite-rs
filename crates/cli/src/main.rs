@@ -198,6 +198,9 @@ fn print_status(s: &Status) {
             Some(s.pause_remaining_secs.map_or("when you run `vpnctl resume`".into(), |t| format!("in {t} s"))),
         );
     }
+    if s.state == State::Blocked {
+        show("Traffic", Some("blocked; `vpnctl disconnect` allows normal traffic".into()));
+    }
     if let Some(d) = &s.session {
         show("IPv4", d.ipv4.clone());
         show("IPv6", d.ipv6.clone().or_else(|| Some(format!("{:?}", d.ipv6_mode).to_lowercase())));
@@ -205,6 +208,7 @@ fn print_status(s: &Status) {
         show("Cipher", d.data_cipher.clone());
         show("DNS", Some(d.dns.join(", ")));
         show("Routes", Some(d.routes.join(", ")));
+        show("Outside", Some(d.excluded.join(", ")));
     }
     show("Error", s.last_error.clone());
 }
@@ -236,12 +240,25 @@ fn human(bytes: f64) -> String {
     format!("{value:.1} TB")
 }
 
+/// Every buffered log line. The daemon sends them in pages.
+async fn all_logs(client: &mut Client) -> Result<Vec<LogLine>> {
+    let mut lines: Vec<LogLine> = Vec::new();
+    loop {
+        let after_seq = lines.last().map_or(0, |l| l.seq);
+        match call(client, Command::Logs { after_seq }).await? {
+            Reply::Logs(page) if page.is_empty() => return Ok(lines),
+            Reply::Logs(page) => lines.extend(page),
+            _ => bail!("unexpected reply"),
+        }
+    }
+}
+
 async fn wait_connected(client: &mut Client) -> Result<Status> {
     let Reply::Status(mut status) = call(client, Command::Subscribe).await? else { bail!("unexpected reply") };
     loop {
         match status.state {
             State::Connected | State::Paused => return Ok(*status),
-            State::Disconnected => bail!(status.last_error.unwrap_or_else(|| "disconnected".into())),
+            State::Disconnected | State::Blocked => bail!(status.last_error.unwrap_or_else(|| "disconnected".into())),
             _ => {}
         }
         loop {
@@ -322,12 +339,11 @@ async fn run(cli: Cli) -> Result<()> {
             if follow {
                 call(&mut client, Command::Subscribe).await?;
             }
-            let reply = call(&mut client, Command::Logs { after_seq: 0 }).await?;
-            let Reply::Logs(lines) = &reply else { bail!("unexpected reply") };
+            let lines = all_logs(&mut client).await?;
             if !follow {
-                reply
+                Reply::Logs(lines)
             } else {
-                print_logs(lines);
+                print_logs(&lines);
                 let mut last = lines.last().map_or(0, |l| l.seq);
                 loop {
                     if let ServerMsg::Event { event: Event::Logs(mut lines) } = client.recv().await? {

@@ -8,7 +8,8 @@
 use base64::Engine as _;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::io::Read as _;
+use std::path::Path;
 
 /// Directives that only affect the protocol, TLS or pushed network settings.
 /// Nothing here can name a file, load a module or run a command.
@@ -110,6 +111,9 @@ const INLINE: &[&str] =
 /// OpenVPN 2 reads config files in 256-byte chunks. A longer line would be
 /// split there, and its tail could be read as a closing tag.
 const MAX_LINE: usize = 250;
+
+/// OpenVPN 3 accepts no larger profile.
+pub const MAX_PROFILE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileError(pub String);
@@ -248,6 +252,67 @@ fn render_items(items: &[Item]) -> String {
     out
 }
 
+/// Keep only what belongs into a block: PEM sections, or fingerprints.
+///
+/// OpenVPN 3 reads `# OVPN_ACCESS_SERVER_...` comments as options wherever they
+/// are, so nothing else may pass. It also keeps other content of a file, which a
+/// hostile profile could name, from being copied.
+fn block_content<'a>(tag: &str, lines: impl Iterator<Item = &'a str>) -> Result<Vec<String>, ProfileError> {
+    let mut kept = Vec::new();
+    let mut inside = false;
+    for line in lines.map(str::trim) {
+        if tag == "peer-fingerprint" {
+            if !line.is_empty() && line.chars().all(|c| c.is_ascii_hexdigit() || c == ':') {
+                kept.push(line.to_owned());
+            }
+            continue;
+        }
+        let label = |l: &str| l.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ');
+        let marker = |start: &str| line.strip_prefix(start).and_then(|l| l.strip_suffix("-----")).is_some_and(label);
+        let data = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=');
+        // Encrypted keys in the older format have these two headers.
+        let header = |c: char| c.is_ascii_alphanumeric() || matches!(c, ',' | '-' | ' ');
+        let is_header =
+            ["Proc-Type: ", "DEK-Info: "].iter().any(|h| line.strip_prefix(h).is_some_and(|v| v.chars().all(header)));
+        if marker("-----BEGIN ") {
+            inside = true;
+            kept.push(line.to_owned());
+        } else if inside && marker("-----END ") {
+            inside = false;
+            kept.push(line.to_owned());
+        } else if inside && (line.is_empty() || line.chars().all(data) || is_header) {
+            kept.push(line.to_owned());
+        } else if inside && !line.starts_with('#') {
+            return err(format!("{tag} is damaged"));
+        }
+    }
+    if inside || kept.is_empty() {
+        return err(format!("{tag} contains no complete PEM block"));
+    }
+    Ok(kept)
+}
+
+/// Read a file that a profile refers to. The profile may be hostile, so only
+/// ordinary files next to it or below are read, and never more than fits.
+fn read_beside(base_dir: &Path, name: &str) -> Result<String, String> {
+    let base = base_dir.canonicalize().map_err(|e| e.to_string())?;
+    let path = base.join(name).canonicalize().map_err(|e| e.to_string())?;
+    if !path.starts_with(&base) {
+        return Err("it is outside of the profile's folder; copy it there if you trust the profile".into());
+    }
+    if !path.is_file() {
+        return Err("it is not an ordinary file".into());
+    }
+    let mut text = String::new();
+    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let read = file.take(MAX_PROFILE_BYTES as u64 + 1).read_to_string(&mut text);
+    read.map_err(|_| "it is not a text (PEM) file".to_owned())?;
+    if text.len() > MAX_PROFILE_BYTES {
+        return Err("it is too large".into());
+    }
+    Ok(text)
+}
+
 /// Replace `ca ca.crt`-style references with inline blocks.
 ///
 /// Runs in the client, with the user's own file permissions, so the daemon
@@ -270,18 +335,12 @@ pub fn inline_external_files(text: &str, base_dir: &Path) -> Result<String, Prof
             out.push(item);
             continue;
         };
-        let path = if Path::new(file).is_absolute() { PathBuf::from(file) } else { base_dir.join(file) };
         let content =
-            std::fs::read(&path).map_err(|e| ProfileError(format!("{tag}: cannot read {}: {e}", path.display())))?;
-        let content = String::from_utf8(content)
-            .map_err(|_| ProfileError(format!("{tag}: {} is not a text (PEM) file", path.display())))?;
+            read_beside(base_dir, file).map_err(|e| ProfileError(format!("{tag}: cannot use {file}: {e}")))?;
         if let Some(direction) = tokens.get(2).filter(|_| tag == "tls-auth") {
             out.push(Item::Directive(vec!["key-direction".into(), direction.clone()]));
         }
-        out.push(Item::Inline {
-            tag: tag.to_owned(),
-            lines: content.lines().map(|l| l.trim_end().to_owned()).collect(),
-        });
+        out.push(Item::Inline { tag: tag.to_owned(), lines: block_content(tag, content.lines())? });
     }
     Ok(render_items(&out))
 }
@@ -289,6 +348,9 @@ pub fn inline_external_files(text: &str, base_dir: &Path) -> Result<String, Prof
 impl Profile {
     /// Parse and sanitize. The second value lists directives that were left out.
     pub fn parse(text: &str) -> Result<(Self, Vec<String>), ProfileError> {
+        if text.len() > MAX_PROFILE_BYTES {
+            return err("the profile is too large");
+        }
         let mut dropped = BTreeSet::<String>::new();
         let keep = |tokens: &[String], dropped: &mut BTreeSet<String>| -> Result<bool, ProfileError> {
             let name = tokens[0].as_str();
@@ -330,7 +392,8 @@ impl Profile {
                     items.push(Item::Directive(vec![tag]));
                 }
                 Item::Inline { tag, lines } if INLINE.contains(&tag.as_str()) => {
-                    items.push(Item::Inline { tag, lines })
+                    let lines = block_content(&tag, lines.iter().map(String::as_str))?;
+                    items.push(Item::Inline { tag, lines });
                 }
                 Item::Inline { tag, .. } if tag == "pkcs12" => {
                     return err("PKCS#12 bundles are not supported; convert the profile to PEM ca, cert and key");
@@ -354,8 +417,18 @@ impl Profile {
         if profile.render().lines().any(|l| l.len() > MAX_LINE) {
             return err(format!("the profile has a line longer than {MAX_LINE} characters"));
         }
-        if profile.remotes().is_empty() {
+        let remotes = profile.remotes();
+        if remotes.is_empty() {
             return err("the profile has no remote server");
+        }
+        let host = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':');
+        for r in remotes {
+            if r.host.is_empty() || r.host.len() > 253 || !r.host.chars().all(host) {
+                return err("a remote server has an invalid name");
+            }
+            if r.port.parse::<u16>().is_err() || !r.proto.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                return err("a remote server has an invalid port or protocol");
+            }
         }
         let warnings = dropped.into_iter().map(|d| format!("ignored: {d}")).collect();
         Ok((profile, warnings))
@@ -449,7 +522,7 @@ pub fn decode_base64_profile(data: &str) -> Result<String, ProfileError> {
 mod tests {
     use super::*;
 
-    const BASE: &str = "client\ndev tun\nproto udp\nremote vpn.example.com 1194\n<ca>\nCERT\n</ca>\n";
+    const BASE: &str = "client\ndev tun\nproto udp\nremote vpn.example.com 1194\n<ca>\n-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n</ca>\n";
 
     fn parse(extra: &str) -> (Profile, Vec<String>) {
         Profile::parse(&format!("{BASE}{extra}")).unwrap()
@@ -465,7 +538,10 @@ mod tests {
         let (profile, warnings) = parse(dangerous);
         for line in profile.render().lines() {
             let name = line.split(' ').next().unwrap();
-            assert!(ALLOWED.contains(&name) || line.contains("ca>") || line == "CERT", "{line}");
+            assert!(
+                ALLOWED.contains(&name) || line.contains("ca>") || line.starts_with("-----") || line == "QUJD",
+                "{line}"
+            );
         }
         assert!(warnings.contains(&"ignored: up".to_owned()));
         assert!(warnings.contains(&"ignored: plugin".to_owned()));
@@ -503,14 +579,54 @@ mod tests {
     #[test]
     fn external_files_are_inlined_by_the_client() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("ta.key"), "KEY\n").unwrap();
+        std::fs::write(
+            dir.path().join("ta.key"),
+            "secret=1\n-----BEGIN OpenVPN Static key V1-----\nab12\n-----END OpenVPN Static key V1-----\n# OVPN_X=1\n",
+        )
+        .unwrap();
         let text = inline_external_files("client\nremote a\ntls-auth ta.key 1\nauth-user-pass pass.txt\n", dir.path())
             .unwrap();
         let (p, _) = Profile::parse(&text).unwrap();
         assert!(p.has_inline("tls-auth"));
         assert_eq!(p.value("key-direction"), Some("1"));
         assert!(p.needs_credentials());
-        assert!(!p.render().contains("pass.txt"));
+        assert!(!p.render().contains("pass.txt") && !p.render().contains("secret") && !p.render().contains("OVPN_X"));
+    }
+
+    #[test]
+    fn a_profile_cannot_collect_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (inside, outside) = (dir.path().join("vpn"), dir.path().join("netrc"));
+        std::fs::create_dir(&inside).unwrap();
+        std::fs::write(&outside, "-----BEGIN X-----\nQUJD\n-----END X-----\n").unwrap();
+        std::fs::write(inside.join("notes.txt"), "password = hunter2\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, inside.join("link.crt")).unwrap();
+        for file in [outside.to_str().unwrap(), "../netrc", "link.crt", "notes.txt", "/dev/zero", ".", "missing"] {
+            let text = format!("client\nremote a\nextra-certs {file}\n");
+            assert!(inline_external_files(&text, &inside).is_err(), "{file}");
+        }
+    }
+
+    #[test]
+    fn options_hidden_in_blocks_are_removed() {
+        let pem = "-----BEGIN CERTIFICATE-----\n# OVPN_ACCESS_SERVER_http-proxy=x\nQUJD\n-----END CERTIFICATE-----";
+        let text = format!("client\nremote a\n<ca>\n# OVPN_ACCESS_SERVER_PROFILE=x\n{pem}\n</ca>\n");
+        assert!(!Profile::parse(&text).unwrap().0.render().contains("OVPN_"));
+        for bad in [
+            "<ca>\nhello\n</ca>",
+            "<ca>\n-----BEGIN X-----\nQUJD\n</ca>",
+            "<ca>\n-----BEGIN X-----\na b\n-----END X-----\n</ca>",
+        ] {
+            assert!(Profile::parse(&format!("client\nremote a\n{bad}\n")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn server_names_are_checked() {
+        for bad in ["remote \"a\u{9b}b\"", "remote \"a b\"", "remote a 99999", "remote a 1 \"u d\""] {
+            assert!(Profile::parse(&format!("client\n{bad}\n")).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -538,7 +654,9 @@ mod tests {
 
     #[test]
     fn detects_what_to_ask_for() {
-        let (p, _) = parse("auth-user-pass\n<key>\n-----BEGIN ENCRYPTED PRIVATE KEY-----\n</key>\n");
+        let (p, _) = parse(
+            "auth-user-pass\n<key>\n-----BEGIN ENCRYPTED PRIVATE KEY-----\nQUJD\n-----END ENCRYPTED PRIVATE KEY-----\n</key>\n",
+        );
         assert!(p.needs_credentials() && p.needs_key_passphrase());
         assert!(!parse("").0.needs_credentials());
     }

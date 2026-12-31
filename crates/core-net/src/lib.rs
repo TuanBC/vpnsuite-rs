@@ -63,7 +63,12 @@ pub struct Route {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {
-    Dev { dev: String, gateway: Option<IpAddr> },
+    Dev {
+        dev: String,
+        gateway: Option<IpAddr>,
+    },
+    /// Refuse the traffic. Must lose against a `Dev` route to the same place, so
+    /// that it only takes effect when the tunnel's route has disappeared.
     Unreachable,
 }
 
@@ -74,6 +79,8 @@ pub struct KernelRoute {
     pub dev: String,
     pub gateway: Option<IpAddr>,
     pub metric: u32,
+    /// Refuses traffic instead of carrying it.
+    pub unreachable: bool,
     /// Created by this program.
     pub ours: bool,
 }
@@ -117,10 +124,11 @@ pub struct DnsServer {
 /// The operating system operations [`NetManager`] is built on.
 pub trait Backend: Send {
     fn routes(&self, ipv6: bool) -> Result<Vec<KernelRoute>>;
-    /// Add the route, replacing an earlier one of ours to the same destination.
-    fn put_route(&mut self, route: &Route) -> Result<()>;
-    /// Succeeds when the route is already gone.
-    fn del_route(&mut self, route: &Route) -> Result<()>;
+    /// Add routes in order, each replacing an earlier one of ours to the same
+    /// destination and of the same kind (`Dev` or `Unreachable`).
+    fn put_routes(&mut self, routes: &[Route]) -> Result<()>;
+    /// Delete routes. Those that are already gone do not count as errors.
+    fn del_routes(&mut self, routes: &[Route]) -> Result<()>;
     /// Fails if the kernel does not support WireGuard.
     fn create_wireguard(&mut self, dev: &str) -> Result<()>;
     /// Succeeds when the interface is already gone.

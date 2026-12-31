@@ -22,6 +22,15 @@ pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 /// Longest timed pause (24 h).
 pub const MAX_PAUSE_SECS: u64 = 24 * 60 * 60;
 
+/// Remove characters that could control a terminal or disguise text: control
+/// codes (C0 and C1), and invisible or direction-changing ones. For everything
+/// that a server or profile can influence and a person will read.
+pub fn printable(text: &str) -> String {
+    let disguise =
+        |c: char| matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    text.chars().filter(|c| !c.is_control() && !disguise(*c)).collect()
+}
+
 /// A string that is wiped on drop and never shown by `Debug`.
 #[derive(Clone, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop, PartialEq, Eq)]
 #[serde(transparent)]
@@ -76,7 +85,8 @@ pub enum Command {
         dormant: bool,
     },
     Resume,
-    /// Buffered log lines with a sequence number above `after_seq`.
+    /// The next buffered log lines after `after_seq`. Ask again until none are
+    /// left: a reply holds only as many as fit.
     Logs {
         after_seq: u64,
     },
@@ -128,6 +138,9 @@ pub enum State {
     /// place, so traffic is held rather than leaked.
     Reconnecting,
     Disconnecting,
+    /// The session ended by itself. Traffic that used it is refused until the
+    /// user disconnects or connects again.
+    Blocked,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -190,6 +203,9 @@ pub struct SessionDetails {
     pub full_tunnel: bool,
     pub ipv6_mode: Ipv6Mode,
     pub routes: Vec<String>,
+    /// Networks that the server or profile keeps outside the tunnel.
+    #[serde(default)]
+    pub excluded: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,6 +326,11 @@ mod tests {
     fn tells_profiles_apart() {
         assert_eq!(ProfileKind::detect("\u{feff}# x\n [interface] \nPrivateKey = a"), ProfileKind::WireGuard);
         assert_eq!(ProfileKind::detect("client\nremote a\n<ca>\n</ca>\n"), ProfileKind::OpenVpn);
+    }
+
+    #[test]
+    fn untrusted_text_is_defused() {
+        assert_eq!(printable("a\x1b[31m\u{9b}b\u{202e}c\r\n\u{200b}é"), "a[31mbcé");
     }
 
     #[test]

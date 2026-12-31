@@ -14,6 +14,9 @@ pub enum NetworkChange {
     Moved,
 }
 
+/// More than any real network pushes, and few enough to apply quickly.
+const MAX_ROUTES: usize = 1000;
+
 pub struct NetManager<B: Backend> {
     backend: B,
     journal: Journal,
@@ -71,19 +74,63 @@ impl<B: Backend> NetManager<B> {
             self.journal.entries.pins.push(route.clone());
             self.journal.save()?;
         }
-        self.backend.put_route(&route)
+        self.backend.put_routes(&[route])
+    }
+
+    /// Forget servers that are not in use any more: their addresses would stay
+    /// reachable outside the tunnel.
+    pub fn keep_protected(&mut self, servers: &[IpAddr]) -> Result<()> {
+        let pins = std::mem::take(&mut self.journal.entries.pins);
+        let (keep, drop): (Vec<_>, Vec<_>) = pins.into_iter().partition(|p| servers.contains(&p.dest.addr()));
+        self.journal.entries.pins = keep;
+        let mut errors = Vec::new();
+        let left = self.delete_all(drop, &mut errors);
+        self.journal.entries.pins.extend(left);
+        self.finish(errors)
     }
 
     /// Direct traffic into the tunnel. Also used to apply a changed
     /// configuration: new routes go in before stale ones come out, so there is
     /// no moment without protection.
     pub fn activate(&mut self, config: &TunnelConfig) -> Result<()> {
+        let protected = self.is_protecting();
         let Err(error) = self.try_activate(config) else { return Ok(()) };
-        // Half a tunnel is worse than none.
-        Err(match self.deactivate() {
+        // Half a tunnel is worse than none. But if traffic was protected before,
+        // it must not get out now.
+        let undone = if protected { self.hold() } else { self.deactivate() };
+        Err(match undone {
             Ok(()) => error,
             Err(e) => error.context(format!("rollback also failed: {e:#}")),
         })
+    }
+
+    /// Whether traffic is kept off the normal network, by a tunnel or by
+    /// [`Self::hold`].
+    pub fn is_protecting(&self) -> bool {
+        !self.journal.entries.tunnel.is_empty()
+    }
+
+    /// The tunnel is gone, but nobody asked for unprotected traffic: refuse
+    /// everything that would have used it. Ends with [`Self::teardown`].
+    pub fn hold(&mut self) -> Result<()> {
+        self.active = None;
+        let mut errors = Vec::new();
+        let tunnel = std::mem::take(&mut self.journal.entries.tunnel);
+        let into_tunnel = |r: &Route| matches!(&r.target, Target::Dev { dev, .. } if *dev == self.dev);
+        let (gone, mut keep): (Vec<_>, Vec<_>) = tunnel.into_iter().partition(into_tunnel);
+        keep.extend(self.delete_all(gone, &mut errors));
+        self.journal.entries.tunnel = keep;
+        self.remove_interface(&mut errors);
+        self.finish(errors)
+    }
+
+    fn remove_interface(&mut self, errors: &mut Vec<anyhow::Error>) {
+        if let Some(dev) = self.journal.entries.interface.take()
+            && let Err(e) = self.backend.delete_interface(&dev)
+        {
+            errors.push(e);
+            self.journal.entries.interface = Some(dev);
+        }
     }
 
     /// Create the kernel WireGuard interface. It is deleted by [`Self::teardown`].
@@ -113,12 +160,11 @@ impl<B: Backend> NetManager<B> {
         both.extend(previous.iter().filter(|r| !wanted.contains(r)).cloned());
         self.journal.entries.tunnel = both;
         self.journal.save()?;
-        for route in &wanted {
-            self.backend.put_route(route)?;
-        }
-        for stale in previous.iter().filter(|old| !wanted.iter().any(|new| new.dest == old.dest)) {
-            self.backend.del_route(stale)?;
-        }
+        self.backend.put_routes(&wanted)?;
+        let kind = |r: &Route| (r.dest, r.target == Target::Unreachable);
+        let stale: Vec<Route> =
+            previous.iter().filter(|old| !wanted.iter().any(|new| kind(new) == kind(old))).cloned().collect();
+        self.backend.del_routes(&stale)?;
         self.journal.entries.tunnel = wanted;
 
         self.apply_dns(&config.dns, config.full_ipv4)?;
@@ -173,7 +219,17 @@ impl<B: Backend> NetManager<B> {
                 unique.push(route);
             }
         }
-        Ok(unique)
+        if unique.len() > MAX_ROUTES {
+            bail!("the server sent {} routes; at most {MAX_ROUTES} are supported", unique.len());
+        }
+        // Behind every tunnel route stands one that refuses the traffic. If the
+        // tunnel disappears for any reason, the system falls back to that one and
+        // not to the normal network. They go in first.
+        let guarded = |r: &&Route| matches!(&r.target, Target::Dev { dev, .. } if *dev == config.dev);
+        let guards = unique.iter().filter(guarded).map(|r| Route { dest: r.dest, target: Target::Unreachable });
+        let mut all: Vec<Route> = guards.collect();
+        all.extend(unique);
+        Ok(all)
     }
 
     fn apply_dns(&mut self, dns: &DnsConfig, full: bool) -> Result<()> {
@@ -219,12 +275,7 @@ impl<B: Backend> NetManager<B> {
         if let Err(e) = self.deactivate() {
             errors.push(e);
         }
-        if let Some(dev) = self.journal.entries.interface.take()
-            && let Err(e) = self.backend.delete_interface(&dev)
-        {
-            errors.push(e);
-            self.journal.entries.interface = Some(dev);
-        }
+        self.remove_interface(&mut errors);
         let pins = std::mem::take(&mut self.journal.entries.pins);
         self.journal.entries.pins = self.delete_all(pins, &mut errors);
         self.journal.entries.engine = None;
@@ -233,14 +284,13 @@ impl<B: Backend> NetManager<B> {
 
     /// Returns the routes that could not be deleted.
     fn delete_all(&mut self, routes: Vec<Route>, errors: &mut Vec<anyhow::Error>) -> Vec<Route> {
-        let mut left = Vec::new();
-        for route in routes {
-            if let Err(e) = self.backend.del_route(&route) {
+        match self.backend.del_routes(&routes) {
+            Ok(()) => Vec::new(),
+            Err(e) => {
                 errors.push(e);
-                left.push(route);
+                routes // deleting some of them again does no harm
             }
         }
-        left
     }
 
     fn finish(&mut self, mut errors: Vec<anyhow::Error>) -> Result<()> {
@@ -282,7 +332,9 @@ impl<B: Backend> NetManager<B> {
     fn routes_present(&self) -> Result<bool> {
         let mut kernel = self.backend.routes(false)?;
         kernel.extend(self.backend.routes(true)?);
-        Ok(self.journal.entries.tunnel.iter().all(|t| kernel.iter().any(|k| k.ours && k.dest == t.dest)))
+        Ok(self.journal.entries.tunnel.iter().all(|t| {
+            kernel.iter().any(|k| k.ours && k.dest == t.dest && k.unreachable == (t.target == Target::Unreachable))
+        }))
     }
 
     /// Every DNS server in use, with where its queries go; `None` for the tunnel.
@@ -344,18 +396,28 @@ mod tests {
         fn routes(&self, ipv6: bool) -> Result<Vec<KernelRoute>> {
             Ok(self.0.lock().unwrap().routes.iter().filter(|r| r.dest.addr().is_ipv6() == ipv6).cloned().collect())
         }
-        fn put_route(&mut self, route: &Route) -> Result<()> {
-            let (dev, gateway) = match &route.target {
-                Target::Dev { dev, gateway } => (dev.clone(), *gateway),
-                Target::Unreachable => ("lo".into(), None),
-            };
-            self.change(|w| {
-                w.routes.retain(|r| !(r.ours && r.dest == route.dest));
-                w.routes.push(KernelRoute { dest: route.dest, dev, gateway, metric: 57, ours: true });
-            })
+        fn put_routes(&mut self, routes: &[Route]) -> Result<()> {
+            for route in routes {
+                let (dev, gateway, unreachable) = match &route.target {
+                    Target::Dev { dev, gateway } => (dev.clone(), *gateway, false),
+                    Target::Unreachable => ("block".into(), None, true),
+                };
+                let dest = route.dest;
+                self.change(|w| {
+                    w.routes.retain(|r| !(r.ours && r.dest == dest && r.unreachable == unreachable));
+                    w.routes.push(KernelRoute { dest, dev, gateway, metric: 57, unreachable, ours: true });
+                })?;
+            }
+            Ok(())
         }
-        fn del_route(&mut self, route: &Route) -> Result<()> {
-            self.change(|w| w.routes.retain(|r| !(r.ours && r.dest == route.dest)))
+        fn del_routes(&mut self, routes: &[Route]) -> Result<()> {
+            for route in routes {
+                let unreachable = route.target == Target::Unreachable;
+                self.change(|w| {
+                    w.routes.retain(|r| !(r.ours && r.dest == route.dest && r.unreachable == unreachable));
+                })?;
+            }
+            Ok(())
         }
         fn create_wireguard(&mut self, dev: &str) -> Result<()> {
             self.change(|w| w.interface = Some(dev.to_owned()))
@@ -403,7 +465,14 @@ mod tests {
     }
 
     fn kernel(dest: &str, dev: &str, gw: &str, metric: u32) -> KernelRoute {
-        KernelRoute { dest: dest.parse().unwrap(), dev: dev.into(), gateway: Some(ip(gw)), metric, ours: false }
+        KernelRoute {
+            dest: dest.parse().unwrap(),
+            dev: dev.into(),
+            gateway: Some(ip(gw)),
+            metric,
+            unreachable: false,
+            ours: false,
+        }
     }
 
     fn world() -> World {
@@ -465,14 +534,18 @@ mod tests {
         assert_eq!(
             s.ours(),
             [
+                "0.0.0.0/1 block",
                 "0.0.0.0/1 tun",
+                "10.8.0.0/24 block",
                 "10.8.0.0/24 tun",
+                "128.0.0.0/1 block",
                 "128.0.0.0/1 tun",
+                "172.16.0.0/12 block",
                 "172.16.0.0/12 tun",
                 "192.0.2.0/24 eth0",
                 "5.5.5.5/32 eth0",
-                "8000::/1 lo",
-                "::/1 lo"
+                "8000::/1 block",
+                "::/1 block"
             ]
         );
         assert_eq!(s.world().dns, [ip("10.8.0.1")]);
@@ -489,7 +562,7 @@ mod tests {
     #[test]
     fn a_crash_at_any_point_is_recoverable() {
         let mut crashes = 0;
-        for steps in 0..60 {
+        for steps in 0..90 {
             let s = Setup::new();
             let mut m = s.manager();
             m.set_engine(Some(ProcessRef { pid: 42, started: 1 })).unwrap();
@@ -529,11 +602,11 @@ mod tests {
             fn routes(&self, v6: bool) -> Result<Vec<KernelRoute>> {
                 self.0.routes(v6)
             }
-            fn put_route(&mut self, r: &Route) -> Result<()> {
-                self.0.put_route(r)
+            fn put_routes(&mut self, r: &[Route]) -> Result<()> {
+                self.0.put_routes(r)
             }
-            fn del_route(&mut self, r: &Route) -> Result<()> {
-                self.0.del_route(r)
+            fn del_routes(&mut self, r: &[Route]) -> Result<()> {
+                self.0.del_routes(r)
             }
             fn create_wireguard(&mut self, d: &str) -> Result<()> {
                 self.0.create_wireguard(d)
@@ -571,6 +644,47 @@ mod tests {
         assert!(m.activate(&full()).is_err());
         assert!(!m.is_active());
         assert_eq!(s.ours(), ["5.5.5.5/32 eth0"]);
+    }
+
+    #[test]
+    fn traffic_stays_blocked_when_the_tunnel_disappears() {
+        let s = Setup::new();
+        let mut m = s.manager();
+        m.protect(ip("5.5.5.5")).unwrap();
+        m.create_wireguard().unwrap();
+        m.activate(&full()).unwrap();
+        // The kernel removes the interface's routes on its own.
+        s.fake.0.lock().unwrap().routes.retain(|r| r.dev != "tun");
+        assert!(s.ours().contains(&"0.0.0.0/1 block".to_owned()));
+        m.hold().unwrap();
+        assert!(!m.is_active() && m.is_protecting());
+        assert_eq!(s.world().interface, None);
+        assert!(s.ours().contains(&"128.0.0.0/1 block".to_owned()) && s.ours().contains(&"::/1 block".to_owned()));
+        m.teardown().unwrap();
+        assert_eq!(s.world(), world());
+        assert!(!m.is_protecting());
+    }
+
+    #[test]
+    fn a_failed_change_of_an_active_tunnel_blocks_instead_of_leaking() {
+        let s = Setup::new();
+        let mut m = s.manager();
+        m.activate(&full()).unwrap();
+        let many = (0..2000u32).map(|i| IpNet::from(IpAddr::from([20, (i >> 8) as u8, i as u8, 0])));
+        let too_many = TunnelConfig { routes: many.collect(), ..full() };
+        assert!(m.activate(&too_many).unwrap_err().to_string().contains("routes"));
+        assert!(s.ours().contains(&"0.0.0.0/1 block".to_owned()) && !s.ours().contains(&"0.0.0.0/1 tun".to_owned()));
+        assert_eq!(s.world().dns, [ip("10.8.0.1")]);
+    }
+
+    #[test]
+    fn unused_servers_lose_their_exception() {
+        let s = Setup::new();
+        let mut m = s.manager();
+        m.protect(ip("5.5.5.5")).unwrap();
+        m.protect(ip("6.6.6.6")).unwrap();
+        m.keep_protected(&[ip("6.6.6.6")]).unwrap();
+        assert_eq!(s.ours(), ["6.6.6.6/32 eth0"]);
     }
 
     #[test]
@@ -613,7 +727,7 @@ mod tests {
         m.activate(&full()).unwrap();
         let split = TunnelConfig { full_ipv4: false, dns: DnsConfig::default(), excluded: vec![], ..full() };
         m.activate(&split).unwrap();
-        assert_eq!(s.ours(), ["10.8.0.0/24 tun", "172.16.0.0/12 tun"]);
+        assert_eq!(s.ours(), ["10.8.0.0/24 block", "10.8.0.0/24 tun", "172.16.0.0/12 block", "172.16.0.0/12 tun"]);
         assert_eq!(s.world().dns, [ip("10.0.0.1")]);
     }
 
@@ -625,8 +739,11 @@ mod tests {
             s.manager().activate(c).unwrap();
             s.ours().into_iter().filter(|r| r.contains("::")).collect::<Vec<_>>()
         };
-        assert_eq!(v6(&full(), false), ["8000::/1 lo", "::/1 lo"]);
-        assert_eq!(v6(&TunnelConfig { full_ipv6: true, ..full() }, false), ["8000::/1 tun", "::/1 tun"]);
+        assert_eq!(v6(&full(), false), ["8000::/1 block", "::/1 block"]);
+        assert_eq!(
+            v6(&TunnelConfig { full_ipv6: true, ..full() }, false),
+            ["8000::/1 block", "8000::/1 tun", "::/1 block", "::/1 tun"]
+        );
         assert!(v6(&TunnelConfig { full_ipv4: false, ..full() }, false).is_empty());
         assert!(v6(&full(), true).is_empty());
     }

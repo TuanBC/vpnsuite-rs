@@ -41,6 +41,8 @@ pub enum BackendEvent {
         /// `address:port`
         endpoint: String,
         transport: String,
+        /// Every server in use. Others lose their exception from the tunnel.
+        servers: Vec<IpAddr>,
     },
     Cipher {
         data: Option<String>,

@@ -4,7 +4,8 @@ import { AppState, Phase, ProfileRow } from "state.slint";
 
 component StatusPill inherits Rectangle {
     property <color> tint: AppState.phase == Phase.connected ? Theme.good
-        : AppState.phase == Phase.disconnected ? Theme.idle : Theme.warning;
+        : AppState.phase == Phase.disconnected ? Theme.idle
+        : AppState.phase == Phase.blocked ? Theme.critical : Theme.warning;
     height: 30px;
     width: row.preferred-width;
     border-radius: 15px;
@@ -118,6 +119,22 @@ component SessionCard inherits Card {
                     toggled => { self.checked = true; AppState.disconnect(); }
                 }
             }
+        }
+
+        if AppState.phase == Phase.blocked: Text {
+            text: "The VPN connection ended without you asking for it. Your traffic is blocked, so that nothing gets out unprotected.";
+            color: Theme.text;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        if AppState.phase == Phase.blocked: ActionButton {
+            text: "Connect again";
+            primary: true;
+            clicked => { AppState.reconnect(); }
+        }
+        if AppState.phase == Phase.blocked: ActionButton {
+            text: "Use the normal connection";
+            clicked => { AppState.disconnect(); }
         }
 
         if AppState.phase != Phase.paused && (AppState.detail != "" || AppState.elapsed != ""): Text {

@@ -32,8 +32,15 @@ vpn-daemon (root / Windows service)                                         │
 ### What Pause does
 
 Pause removes the tunnel's routes and restores DNS. The session and the interface stay up, so resume needs no sign-in.
-Traffic is **not protected** while paused, and the UI says so. When a connection drops *without* a pause, routes stay in
-place and traffic is held, not leaked.
+Traffic is **not protected** while paused, and the UI says so.
+
+### What happens when the VPN ends by itself
+
+While it reconnects, routes stay in place and traffic waits. If the session ends for good without the user asking (rejected
+password, wrong certificate, crashed engine), the state becomes **Blocked**: traffic is refused until the user connects again
+or disconnects. Behind every tunnel route stands a second one that refuses the traffic, so there is no gap even when the
+tunnel disappears suddenly. Only Pause and Disconnect allow normal traffic, and a restart of the service after a crash, which
+restores the network.
 
 ## Part A: OpenVPN
 
@@ -55,6 +62,11 @@ PKCS#12 are not supported.
 `.semgrep/rules.yml` for this project's own), Trivy, cargo-deny, gitleaks, zizmor, cppcheck, ShellCheck, and searches for
 binaries, invisible characters and unsafe downloads. CodeQL runs on GitHub only. Actions are pinned to commits, scanners to
 checksums. Every check was tried against a planted problem.
+
+**Attack review (2026-12-31).** An independent review attacked the code with proofs of concept and about 27 million fuzzing
+runs. It found no way to root, no access to root's files and no memory error, but 11 problems, all fixed. The worst: anyone
+on the way to the server could end a session with a wrong certificate, and traffic went out unprotected. The group `attacks`
+in `tests/integration.sh` repeats these attacks.
 
 Not covered: no scanner recognises the vendored OpenVPN 3 Core, so watch its releases and update the pin in
 `scripts/fetch-openvpn3-core.sh`. Scanners find known patterns; they do not prove that there are no vulnerabilities.

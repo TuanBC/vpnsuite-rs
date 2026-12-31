@@ -111,7 +111,15 @@ async fn session(
     let unexpected = || std::io::Error::other("unexpected reply");
     let Reply::Status(status) = client.call(Command::Subscribe).await? else { return Err(unexpected()) };
     let Reply::Profiles(profiles) = client.call(Command::ListProfiles).await? else { return Err(unexpected()) };
-    let Reply::Logs(logs) = client.call(Command::Logs { after_seq: 0 }).await? else { return Err(unexpected()) };
+    let mut logs: Vec<LogLine> = Vec::new();
+    loop {
+        let after_seq = logs.last().map_or(0, |l| l.seq);
+        let Reply::Logs(page) = client.call(Command::Logs { after_seq }).await? else { return Err(unexpected()) };
+        if page.is_empty() {
+            break;
+        }
+        logs.extend(page);
+    }
     let Reply::Telemetry(telemetry) = client.call(Command::TelemetryHistory).await? else { return Err(unexpected()) };
     deliver(ToUi::Snapshot { status, profiles, logs, telemetry });
 

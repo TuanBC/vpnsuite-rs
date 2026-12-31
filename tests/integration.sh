@@ -4,10 +4,10 @@
 #   cargo build --release && cmake --build engine/build/engine
 #
 #   tests/integration.sh           every group, in parallel, each in its own lab
-#   tests/integration.sh GROUP     one of: basics pause network crash ipv6 wireguard
+#   tests/integration.sh GROUP     one of: basics pause network crash attacks ipv6 wireguard
 set -uo pipefail
 
-groups=(basics pause network crash ipv6 wireguard)
+groups=(basics pause network crash attacks ipv6 wireguard)
 if (($# == 0)); then
     out="$(mktemp -d)"
     for group in "${groups[@]}"; do
@@ -224,9 +224,11 @@ test_network() {
     ctl import "$work/nocache.ovpn" >/dev/null
     connect nocache
     "$lab" restart-server full >/dev/null 2>&1
-    check "auth-nocache: a dropped session is not retried without the password" until_true 30 is state disconnected
+    check "auth-nocache: a dropped session is not retried without the password" until_true 30 is state blocked
     check "  and says why" bash -c "ip netns exec ovl-client '$bin/vpnctl' status | grep -q 'Sign in again'"
-    check "  and restores everything" clean
+    check "  and traffic stays blocked" equal "$(web)" ""
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
 }
 
 test_crash() {
@@ -245,14 +247,106 @@ test_crash() {
     check "SIGKILL while paused: restart restores everything" clean
     connect full
     pkill -KILL -x ovpn3-engine
-    check "engine crash is noticed" until_true 5 is state disconnected
-    check "  and cleaned up" clean
+    check "engine crash is noticed" until_true 5 is state blocked
+    check "  traffic is blocked, not leaked" equal "$(web)" ""
+    check "  leak check agrees" ctl leak-check
+    check "  connecting again works" connect full
+    check "    through the tunnel" in_tunnel
+    pkill -KILL -x ovpn3-engine
+    until_true 5 is state blocked
+    kill -KILL "$daemon"
+    wait "$daemon" 2>/dev/null
+    check "SIGKILL while blocked: still blocked" equal "$(web)" ""
+    start_daemon
+    check "  restart restores everything" clean
     connect full
     check "a second daemon refuses to start" bash -c "! ip netns exec ovl-client '$bin/vpn-daemon' --socket $work/b.sock --state-dir $work/state --engine '$engine' 2>/dev/null"
     check "  and does not disturb the session" in_tunnel
     kill -TERM "$daemon"
     wait "$daemon" 2>/dev/null
     check "SIGTERM restores everything" clean
+}
+
+# A server that somebody hostile runs: evil NAME PORT CONFIG-LINE...
+evil() {
+    local name="$1" port="$2" pki="$lab_dir/pki"
+    shift 2
+    {
+        printf '%s\n' "port $port" "proto udp" "local 198.51.100.10" "dev ovs-$name" "dev-type tun" \
+            "ca $pki/ca.crt" "cert $pki/server.crt" "key $pki/server.key" "dh none" "topology subnet" \
+            "server 10.66.${port: -1}.0 255.255.255.0" "keepalive 2 8" "script-security 2" "username-as-common-name" \
+            "auth-user-pass-verify /bin/true via-file" "management 127.0.0.1 $((port + 1000))" "verb 3"
+        printf '%s\n' "$@"
+    } >"$work/$name.conf"
+    ip netns exec ovl-inet openvpn --config "$work/$name.conf" >"$work/$name.log" 2>&1 &
+    evils+=($!)
+    until_true 5 grep -q "Initialization Sequence Completed" "$work/$name.log" || tail -5 "$work/$name.log"
+    sed "s/^remote .*/remote 198.51.100.10 $port/; s/^data-ciphers.*//" "$lab_dir/profiles/full.ovpn" |
+        sed '/^<tls-crypt>/,/^<\/tls-crypt>/d' >"$work/$name.ovpn"
+    ctl import "$work/$name.ovpn" >/dev/null
+}
+
+# Each of these once worked; see docs/PLAN.md.
+test_attacks() {
+    local evils=() start took i lines pad
+
+    # Someone on the way to the server answers a reconnect with a wrong certificate.
+    connect legacy vpn vpn
+    "$lab" stop-server legacy >/dev/null 2>&1
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$work/k" -out "$work/c" -subj /CN=rogue -days 2 2>/dev/null
+    sed "s|^ca .*|ca $work/c|; s|^cert .*|cert $work/c|; s|^key .*|key $work/k|; s|^log .*||; s|^writepid.*||; s|^daemon.*||" \
+        "$lab_dir/conf/server-legacy.conf" >"$work/rogue.conf"
+    ip netns exec ovl-inet openvpn --config "$work/rogue.conf" >"$work/rogue.log" 2>&1 &
+    evils+=($!)
+    check "wrong certificate on reconnect: the session ends" until_true 40 is state blocked
+    check "  and nothing leaves unprotected" equal "$(web)" ""
+    ctl disconnect >/dev/null
+    check "  until the user disconnects" clean
+
+    # A profile that names a private file.
+    mkdir "$work/victim"
+    echo "password = TOPSECRET" >"$work/netrc"
+    (grep -v '^extra' "$lab_dir/profiles/full.ovpn"; echo "extra-certs $work/netrc") >"$work/victim/p.ovpn"
+    check "a profile cannot collect private files" bash -c "! ip netns exec ovl-client '$bin/vpnctl' import '$work/victim/p.ovpn' 2>$work/err"
+    check "  and the reason is given" grep -q "outside of the profile's folder" "$work/err"
+
+    # A server that floods the log and forges its lines.
+    pad="$(printf 'A%.0s' {1..180})"
+    lines=('push "redirect-gateway def1"' 'push "setenv-safe y \"SSL Handshake: cipher: FAKE_TLS TLSv9\""')
+    for ((i = 0; i < 2000; i++)); do lines+=("push \"setenv-safe k$i $pad\""); done
+    evil flood 1300 "${lines[@]}"
+    for i in 1 2 3; do
+        connect flood
+        [[ $i == 3 ]] || ctl disconnect >/dev/null
+    done
+    check "a flooded log can still be read" bash -c "[[ \$(ip netns exec ovl-client '$bin/vpnctl' logs | wc -l) -ge 4000 ]]"
+    check "a server cannot forge the cipher" bash -c "ip netns exec ovl-client '$bin/vpnctl' --json status | jq -e '.session.control_cipher | startswith(\"TLS_\")'"
+    ctl disconnect >/dev/null
+
+    # A server that pushes more routes than any network has.
+    lines=('push "redirect-gateway def1"')
+    for ((i = 0; i < 900; i++)); do lines+=("push \"route 11.$((i / 256)).$((i % 256)).0 255.255.255.0\""); done
+    evil routes 1301 "${lines[@]}"
+    start=$(now_ms)
+    check "900 routes" connect routes
+    ctl disconnect >/dev/null
+    took=$(($(now_ms) - start))
+    check "  are applied and removed quickly ($took ms)" test "$took" -lt 3000
+    check "  completely" clean
+    for ((i = 0; i < 300; i++)); do lines+=("push \"route 12.0.$((i % 256)).$((i / 256 * 128)) 255.255.255.128\""); done
+    evil many 1302 "${lines[@]}"
+    check "too many routes are refused" bash -c "! echo x | ip netns exec ovl-client '$bin/vpnctl' connect many -u x --password-stdin 2>$work/err"
+    check "  with the reason" grep -q "at most" "$work/err"
+    check "  leaving nothing behind" clean
+
+    # Stopping before the session has begun.
+    ctl connect full -u test --password-stdin --no-wait <<<test >/dev/null
+    start=$(now_ms)
+    ctl disconnect >/dev/null
+    took=$(($(now_ms) - start))
+    check "disconnecting at once is quick ($took ms)" test "$took" -lt 2000
+
+    kill "${evils[@]}" 2>/dev/null
 }
 
 test_ipv6() {

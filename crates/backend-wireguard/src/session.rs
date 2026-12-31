@@ -279,7 +279,11 @@ impl Session {
                         }
                     }
                     let endpoint = self.addresses.values().next().map(ToString::to_string).unwrap_or_default();
-                    self.shared.emit(BackendEvent::Connected { endpoint, transport: "UDP".into() });
+                    self.shared.emit(BackendEvent::Connected {
+                        endpoint,
+                        transport: "UDP".into(),
+                        servers: self.addresses.values().map(SocketAddr::ip).collect(),
+                    });
                     Link::Up(None)
                 }
                 Link::Waiting(until) if now >= until => {

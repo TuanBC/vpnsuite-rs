@@ -413,7 +413,13 @@ int run(const std::string &dev, int tun_fd)
         }
         stopping = true;
         acks.close();
-        client.stop(); })
+        // The core forgets a stop that comes before the session has begun, so
+        // repeat it until the process ends.
+        for (;;)
+        {
+            client.stop();
+            std::this_thread::sleep_for(100ms);
+        } })
         .detach();
 
     std::thread([&]

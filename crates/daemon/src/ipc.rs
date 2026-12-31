@@ -2,15 +2,20 @@
 
 use crate::controller::Msg;
 use anyhow::Result;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
-use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use vpnsuite_protocol::transport::{read_message, write_message};
 use vpnsuite_protocol::{Command, Event, Reply, Request, ServerMsg};
 use zeroize::Zeroize;
 
-const MAX_CLIENTS: usize = 32;
+const MAX_CLIENTS: usize = 128;
+/// So that one user cannot lock the others out.
+const MAX_CLIENTS_PER_USER: usize = 16;
+/// Clients that only ask questions have no reason to stay longer.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
@@ -59,6 +64,7 @@ async fn serve<S: AsyncRead + AsyncWrite>(stream: S, hub: Hub) -> std::io::Resul
                 };
                 write(&mut writer, &ServerMsg::Reply { id, reply }).await?;
             }
+            () = tokio::time::sleep(IDLE_TIMEOUT), if events.is_none() => return Ok(()),
             event = next_event(&mut events) => {
                 let Some(event) = event else { return Ok(()) };
                 write(&mut writer, &ServerMsg::Event { event }).await?;
@@ -67,13 +73,36 @@ async fn serve<S: AsyncRead + AsyncWrite>(stream: S, hub: Hub) -> std::io::Resul
     }
 }
 
-fn spawn<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, hub: &Hub, slots: &Arc<Semaphore>) {
-    if let Ok(slot) = slots.clone().try_acquire_owned() {
-        let hub = hub.clone();
-        tokio::spawn(async move {
-            let _ = serve(stream, hub).await;
-            drop(slot);
-        });
+/// Open connections by user id.
+type Users = Arc<Mutex<HashMap<u32, usize>>>;
+
+/// Counts a connection for as long as it exists.
+struct Slot {
+    users: Users,
+    uid: u32,
+}
+
+impl Slot {
+    fn take(users: &Users, uid: u32) -> Option<Self> {
+        let mut counts = users.lock().unwrap_or_else(PoisonError::into_inner);
+        if counts.values().sum::<usize>() >= MAX_CLIENTS || counts.get(&uid).is_some_and(|n| *n >= MAX_CLIENTS_PER_USER)
+        {
+            return None;
+        }
+        *counts.entry(uid).or_default() += 1;
+        Some(Self { users: users.clone(), uid })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut counts = self.users.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = counts.get_mut(&self.uid) {
+            *n -= 1;
+            if *n == 0 {
+                counts.remove(&self.uid);
+            }
+        }
     }
 }
 
@@ -111,14 +140,39 @@ fn group_id(name: &str) -> Option<u32> {
 }
 
 pub async fn listen(listener: tokio::net::UnixListener, hub: Hub) -> Result<()> {
-    let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
+    let users = Users::default();
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => spawn(stream, &hub, &slots),
+            Ok((stream, _)) => {
+                let Ok(peer) = stream.peer_cred() else { continue };
+                if let Some(slot) = Slot::take(&users, peer.uid()) {
+                    let hub = hub.clone();
+                    tokio::spawn(async move {
+                        let _ = serve(stream, hub).await;
+                        drop(slot);
+                    });
+                }
+            }
             Err(e) => {
                 eprintln!("accept: {e}");
                 tokio::time::sleep(Duration::from_millis(200)).await; // out of descriptors
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_user_cannot_take_every_connection() {
+        let users = Users::default();
+        let mine: Vec<_> = (0..MAX_CLIENTS_PER_USER).map(|_| Slot::take(&users, 1000).unwrap()).collect();
+        assert!(Slot::take(&users, 1000).is_none());
+        assert!(Slot::take(&users, 1001).is_some());
+        drop(mine);
+        assert!(Slot::take(&users, 1000).is_some());
+        assert!(users.lock().unwrap().is_empty());
     }
 }
