@@ -118,9 +118,14 @@ fn a_route_can_be_added_listed_and_deleted() {
     assert_eq!((&now[0].dev, now[0].gateway), (&dev, gateway));
     assert_eq!(b.egress(ip("192.0.2.77")).unwrap(), Egress::Dev(dev.clone()));
 
-    b.put_routes(&[via(None)]).unwrap();
-    let now = to(&b, DEST);
-    assert_eq!((now.len(), now[0].gateway), (1, None), "the new route must replace the old one: {now:?}");
+    // As after a move to another network, then without a gateway, and back again.
+    let Some(IpAddr::V4(router)) = gateway else { panic!("this test needs an IPv4 router") };
+    let other = IpAddr::V4((u32::from(router) ^ 2).into());
+    for next in [Some(other), None, gateway] {
+        b.put_routes(&[via(next)]).unwrap();
+        let now = to(&b, DEST);
+        assert_eq!((now.len(), now[0].gateway), (1, next), "the new route must replace the old one: {now:?}");
+    }
 
     b.del_routes(&route).unwrap();
     b.del_routes(&route).unwrap();

@@ -685,7 +685,26 @@ impl System {
     }
 }
 
-fn create_row(row: &Row) -> Result<()> {
+/// Create a route, normally before the `stale` ones that it replaces are deleted.
+/// Windows can refuse a route because of another one to the same destination on the
+/// same interface, even if the next hop differs. Then ours has to go first.
+fn replace_row(row: &Row, system: &System, stale: &[usize]) -> Result<()> {
+    let old = |i: &&usize| {
+        let key = system.rows[**i].key;
+        (key.luid, key.dest) == (row.key.luid, row.key.dest)
+    };
+    let old: Vec<usize> = stale.iter().filter(old).copied().collect();
+    match create_row(row) {
+        ERROR_OBJECT_ALREADY_EXISTS if !old.is_empty() => {
+            delete_rows(&system.table, &old)?;
+            check(create_row(row))
+        }
+        code => check(code),
+    }
+    .with_context(|| format!("cannot add the route to {}", row.key.dest))
+}
+
+fn create_row(row: &Row) -> WIN32_ERROR {
     let mut new = MIB_IPFORWARD_ROW2::default();
     // SAFETY: the call only fills in the row.
     unsafe { InitializeIpForwardEntry(&mut new) };
@@ -696,7 +715,7 @@ fn create_row(row: &Row) -> Result<()> {
     new.Metric = row.metric;
     new.Protocol = row.protocol;
     // SAFETY: the row is completely initialized.
-    check(unsafe { CreateIpForwardEntry2(&new) }).with_context(|| format!("cannot add the route to {}", row.key.dest))
+    unsafe { CreateIpForwardEntry2(&new) }
 }
 
 /// One error for many, since a batch carries on after a failure.
@@ -797,8 +816,8 @@ impl Backend for WindowsBackend {
         after.extend(system.rows.iter().enumerate().filter(|(i, _)| !stale.contains(i)).map(|(_, r)| *r));
         after.extend(&create);
         windows_filter::set(&self.fence(&after, &system.interfaces))?;
-        errors.extend(create.iter().filter_map(|row| create_row(row).err()));
-        // Only now, so that there is no moment without a route.
+        errors.extend(create.iter().filter_map(|row| replace_row(row, &system, &stale).err()));
+        // Only now, so that there is normally no moment without a route.
         errors.extend(delete_rows(&system.table, &stale).err());
         combine(errors)
     }
