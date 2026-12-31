@@ -47,6 +47,9 @@ Commands in profiles (`up`, `PostUp`, plugins) are never run.
 
 ## Licence
 
-GPL-3.0-only, except the folder `engine/`, for which MPL-2.0 is proposed. Built with [Slint](https://slint.dev) and [OpenVPN 3 Core](https://github.com/OpenVPN/openvpn3).
+GPL-3.0-only, with a permission to ship the Windows drivers of the WireGuard project: see
+[LICENSE-EXCEPTION.md](LICENSE-EXCEPTION.md). The folder `engine/` is a package of its own under MPL-2.0.
+
+Built with [Slint](https://slint.dev) and [OpenVPN 3 Core](https://github.com/OpenVPN/openvpn3).
 OpenVPN is a trademark of OpenVPN Inc. WireGuard is a registered trademark of Jason A. Donenfeld. This project is not
 affiliated with or endorsed by either.

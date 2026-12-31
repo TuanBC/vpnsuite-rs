@@ -55,9 +55,10 @@ with its reason. A scanner that covered nothing must fail, never pass.
 
 ## Conventions
 
-- `engine/` is a package of its own (`ovpn-engine`, MPL-2.0 proposed). It must not depend on, inherit from or mention the rest
-  of the workspace. Never publish it, or anything else, to crates.io without the owner's explicit approval of name and
-  licence.
+- `engine/` is a package of its own (`ovpn-engine`, MPL-2.0). It must not depend on, inherit from or mention the rest
+  of the workspace. Never publish it, or anything else, to crates.io without the owner's explicit approval of the name.
+- Everything else is GPL-3.0-only with the permission in `LICENSE-EXCEPTION.md`. Do not add dependencies that conflict with
+  it, and never change `LICENSE` itself.
 - OpenVPN means OpenVPN 3 Core, on every platform. Do not add OpenVPN 2.x to the product; it is only the test server.
 - Backends report events; only the controller decides. OS-specific code stays behind `core_net::Backend`.
 - UI: colors only in `gui/ui/theme.slint`, state only through the `AppState` global, no blocking calls on the UI thread. A

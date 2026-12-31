@@ -63,6 +63,8 @@ Source: "{#PartsDir}\wintun-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PartsDir}\wireguard.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PartsDir}\wireguard-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "LICENSE-EXCEPTION.md"; DestDir: "{app}"; DestName: "LICENSE-EXCEPTION.txt"; Flags: ignoreversion
+Source: "engine\LICENSE"; DestDir: "{app}"; DestName: "ovpn3-engine-LICENSE.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\VPN Suite"; Filename: "{app}\vpn-gui.exe"

@@ -61,7 +61,9 @@ install -m 0644 "$SCRIPT_DIR/$PKG.desktop" "$STAGE/usr/share/applications/$PKG.d
 install -m 0644 "$SCRIPT_DIR/$PKG.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/$PKG.svg"
 
 mkdir -p "$STAGE/usr/share/doc/$PKG"
-install -m 0644 "$REPO_DIR/LICENSE" "$STAGE/usr/share/doc/$PKG/copyright"
+cat "$REPO_DIR/LICENSE-EXCEPTION.md" "$REPO_DIR/LICENSE" >"$STAGE/usr/share/doc/$PKG/copyright"
+chmod 0644 "$STAGE/usr/share/doc/$PKG/copyright"
+install -m 0644 "$REPO_DIR/engine/LICENSE" "$STAGE/usr/share/doc/$PKG/ovpn3-engine-LICENSE"
 
 # Linked libraries, found by dpkg-shlibdeps. It insists on a debian/control file.
 SHLIBS=$(mktemp -d)

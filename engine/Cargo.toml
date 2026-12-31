@@ -11,7 +11,7 @@ readme = "README.md"
 categories = ["network-programming", "api-bindings"]
 keywords = ["openvpn", "vpn", "tunnel"]
 include = ["/src", "/cpp", "/cmake", "/examples", "/CMakeLists.txt", "/vcpkg.json", "/README.md", "/LICENSE"]
-# The name and the licence are proposals. Do not publish before the owner agrees.
+# The licence is decided; the name is not. Do not publish before the owner agrees.
 publish = false
 
 [dependencies]

@@ -150,13 +150,15 @@ session code allows for all three. The Windows driver needs Windows.
 
 ### Licences and attribution
 
-- The project is GPLv3 (`LICENSE`). OpenVPN 3 Core is MPL-2.0 or AGPLv3, Slint is used under GPLv3, `boringtun` is BSD-3.
-- **Decide before shipping Windows builds:** `wireguard.dll` and `wintun.dll` may be distributed unchanged, beside software that
-  uses only the functions in their header files. But their licence forbids reverse engineering and other uses, and GPLv3 allows
-  no such extra restrictions on a combined work. Their sources are GPLv2 only, which does not fit GPLv3 either. Loading a library
-  into a program probably makes them one work. Two ways out: an additional permission under section 7 of the GPLv3 that names
-  both files, given by the copyright holder of this project; or, for the engine, a licence like MPL-2.0 (see Part C), which has no
-  such rule. Without either, leave the two files out of the Windows package. This is not legal advice.
+- **Decided on 2026-12-31:** GPL-3.0-only with an additional permission under section 7 (`LICENSE-EXCEPTION.md`), and MPL-2.0 for
+  `engine/`. OpenVPN 3 Core is MPL-2.0 or AGPLv3, Slint is used under GPLv3, `boringtun` is BSD-3, `wireguard-control` LGPL-2.1
+  or later.
+- Why the permission: `wireguard.dll` and `wintun.dll` may be distributed unchanged beside software that uses only the functions
+  in their header files, but their licence forbids reverse engineering, and GPLv3 allows no such extra restriction on a combined
+  work. The permission covers only our own code. That is enough as long as no GPL code of others is in the programs that load
+  these files: Slint is only in `vpn-gui`, which does not. Keep it that way. This is not legal advice.
+- Outside contributors keep the copyright of their code. To be able to change the licence later, for example for Apple's App
+  Store, ask them for permission from the start.
 - Third-party files come only from the official downloads. `packaging/windows/hashes.iss` pins their SHA-256.
 - README and About dialog must state: *WireGuard is a registered trademark of Jason A. Donenfeld.* OpenVPN is a trademark of
   OpenVPN Inc. The project is affiliated with neither.
@@ -179,6 +181,7 @@ connects. So ours is worth sharing.
 - **It must not depend on any other crate of this workspace.** `backend-openvpn` is a thin adapter on top of it.
   `scripts/security-scan.sh package` checks this and builds the package alone; the group `package` in `tests/integration.sh`
   tests its example client against a real server.
-- Licence: MPL-2.0 is proposed, like OpenVPN 3 Core. Name: open; avoid the OpenVPN trademark.
-- **Nothing is published to crates.io before the owner has approved the name and the licence.** A published version is public
+- Licence: MPL-2.0, like OpenVPN 3 Core (owner's decision, 2026-12-31). The name `ovpn-engine` is not approved yet; avoid the
+  OpenVPN trademark.
+- **Nothing is published to crates.io before the owner has approved the name.** A published version is public
   and cannot be fully removed.
