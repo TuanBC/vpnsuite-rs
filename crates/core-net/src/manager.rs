@@ -408,13 +408,14 @@ mod tests {
     struct Setup {
         fake: Fake,
         journal: PathBuf,
+        _dir: tempfile::TempDir,
     }
 
     impl Setup {
-        fn new(name: &str) -> Self {
-            let journal = std::env::temp_dir().join(format!("ovpn-journal-{name}-{}.json", std::process::id()));
-            let _ = std::fs::remove_file(&journal);
-            Self { fake: Fake(Arc::new(Mutex::new(world()))), journal }
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let journal = dir.path().join("journal.json");
+            Self { fake: Fake(Arc::new(Mutex::new(world()))), journal, _dir: dir }
         }
         fn manager(&self) -> NetManager<Fake> {
             NetManager::new(self.fake.clone(), self.journal.clone(), "tun").unwrap()
@@ -430,15 +431,9 @@ mod tests {
         }
     }
 
-    impl Drop for Setup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.journal);
-        }
-    }
-
     #[test]
     fn pause_restores_the_network_but_keeps_the_server_pinned() {
-        let s = Setup::new("pause");
+        let s = Setup::new();
         let mut m = s.manager();
         m.protect(ip("5.5.5.5")).unwrap();
         m.activate(&full()).unwrap();
@@ -470,7 +465,7 @@ mod tests {
     fn a_crash_at_any_point_is_recoverable() {
         let mut crashes = 0;
         for steps in 0..60 {
-            let s = Setup::new(&format!("crash{steps}"));
+            let s = Setup::new();
             let mut m = s.manager();
             m.set_engine(Some(ProcessRef { pid: 42, started: 1 })).unwrap();
             s.fake.0.lock().unwrap().changes_left = Some(steps);
@@ -496,7 +491,7 @@ mod tests {
 
     #[test]
     fn failed_activation_rolls_back() {
-        let s = Setup::new("partial");
+        let s = Setup::new();
         let mut m = s.manager();
         m.protect(ip("5.5.5.5")).unwrap();
         // An exclusive failure: the DNS change fails, later deletions work.
@@ -548,7 +543,7 @@ mod tests {
 
     #[test]
     fn switching_networks_moves_the_pin_and_exclusions() {
-        let s = Setup::new("switch");
+        let s = Setup::new();
         let mut m = s.manager();
         m.protect(ip("5.5.5.5")).unwrap();
         m.activate(&full()).unwrap();
@@ -569,7 +564,7 @@ mod tests {
 
     #[test]
     fn dns_rewritten_by_another_program_becomes_the_new_original() {
-        let s = Setup::new("dns");
+        let s = Setup::new();
         let mut m = s.manager();
         m.activate(&full()).unwrap();
         s.fake.0.lock().unwrap().dns = vec![ip("192.168.7.1")];
@@ -581,7 +576,7 @@ mod tests {
 
     #[test]
     fn changed_configuration_replaces_stale_routes() {
-        let s = Setup::new("reconfigure");
+        let s = Setup::new();
         let mut m = s.manager();
         m.activate(&full()).unwrap();
         let split = TunnelConfig { full_ipv4: false, dns: DnsConfig::default(), excluded: vec![], ..full() };
@@ -593,7 +588,7 @@ mod tests {
     #[test]
     fn ipv6_is_tunneled_blocked_or_left_alone() {
         let v6 = |c: &TunnelConfig, no_ipv6| {
-            let s = Setup::new("v6");
+            let s = Setup::new();
             s.fake.0.lock().unwrap().no_ipv6 = no_ipv6;
             s.manager().activate(c).unwrap();
             s.ours().into_iter().filter(|r| r.contains("::")).collect::<Vec<_>>()
@@ -606,7 +601,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_journal_is_reported_not_ignored() {
-        let s = Setup::new("corrupt");
+        let s = Setup::new();
         std::fs::write(&s.journal, "{").unwrap();
         assert!(NetManager::new(s.fake.clone(), s.journal.clone(), "tun").is_err());
     }

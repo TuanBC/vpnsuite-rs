@@ -1,5 +1,5 @@
 [Unit]
-Description=OVPN Pause daemon
+Description=VPN Suite daemon
 # Early, so that recovery after a crash runs before the network is used.
 After=systemd-resolved.service dbus.service
 
@@ -7,13 +7,13 @@ After=systemd-resolved.service dbus.service
 Type=simple
 User=root
 Group=root
-ExecStart=/usr/libexec/ovpn-pause/vpn-daemon
+ExecStart=/usr/libexec/vpnsuite/vpn-daemon
 Restart=always
 RestartSec=1
 KillMode=control-group
-RuntimeDirectory=ovpn-pause
+RuntimeDirectory=vpnsuite
 RuntimeDirectoryMode=0755
-StateDirectory=ovpn-pause
+StateDirectory=vpnsuite
 StateDirectoryMode=0700
 
 # Privilege and filesystem hardening. The daemon must keep CAP_NET_ADMIN and

@@ -13,43 +13,39 @@ mod telemetry;
 use anyhow::{Context, Result};
 use clap::Parser;
 use controller::{Controller, Msg};
-use ovpn_core_net::{NetManager, SystemBackend};
-use ovpn_protocol::Severity;
 use std::path::PathBuf;
 use tokio::sync::{broadcast, mpsc};
+use vpnsuite_core_net::{NetManager, SystemBackend};
+use vpnsuite_protocol::Severity;
 
 #[derive(Parser)]
-#[command(version, about = "Privileged VPN daemon for OVPN Pause")]
+#[command(version, about = "Privileged VPN daemon for VPN Suite")]
 struct Args {
     /// Socket that vpn-gui and vpnctl connect to
-    #[arg(long, default_value = ovpn_protocol::transport::DEFAULT_ADDRESS)]
+    #[arg(long, default_value = vpnsuite_protocol::transport::DEFAULT_ADDRESS)]
     socket: PathBuf,
     /// Profiles and the crash-recovery journal
-    #[arg(long, default_value = "/var/lib/ovpn-pause")]
+    #[arg(long, default_value = "/var/lib/vpnsuite")]
     state_dir: PathBuf,
-    /// Protocol engine; defaults to ovpn3-engine next to this program
-    #[arg(long)]
-    engine: Option<PathBuf>,
+    /// Program that speaks the OpenVPN protocol
+    #[arg(long, default_value = "/usr/libexec/vpnsuite/ovpn3-engine")]
+    engine: PathBuf,
     /// Members of this group may control the VPN
-    #[arg(long, default_value = "ovpn-pause")]
+    #[arg(long, default_value = "vpnsuite")]
     group: String,
     /// Name of the tunnel interface
-    #[arg(long, default_value = "ovpnp0")]
+    #[arg(long, default_value = "vpnsuite0")]
     dev: String,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    // One thread: the engine's parent-death signal is tied to the thread that
-    // spawned it, and the controller is sequential anyway.
+    // One thread: the engine asks to be killed when the thread that spawned it
+    // ends, and the controller is sequential anyway.
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(run(args))
 }
 
 async fn run(args: Args) -> Result<()> {
-    let engine = match args.engine {
-        Some(path) => path,
-        None => std::env::current_exe()?.with_file_name("ovpn3-engine"),
-    };
     let store = store::Store::open(args.state_dir.join("profiles"))?;
 
     // Recovery would tear down a running daemon's session, so there must be
@@ -60,7 +56,7 @@ async fn run(args: Args) -> Result<()> {
     let net = NetManager::new(SystemBackend::default(), args.state_dir.join("journal.json"), &args.dev)?;
     let (tx, rx) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(1024);
-    let mut controller = Controller::new(net, store, engine, args.dev, tx.clone(), events.clone());
+    let mut controller = Controller::new(net, store, args.engine, args.dev, tx.clone(), events.clone());
     controller.recover();
     controller.log(Severity::Info, concat!("vpn-daemon ", env!("CARGO_PKG_VERSION"), " started"));
 

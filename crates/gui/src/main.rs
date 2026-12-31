@@ -4,15 +4,16 @@
 
 mod format;
 mod graph;
+mod keychain;
 mod link;
 
 use link::{ToLink, ToUi};
-use ovpn_protocol::{Command, Credentials, Event, Ipv6Mode, LogLine, ProfileInfo, Sample, Secret, State, Status};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+use vpnsuite_protocol::{Command, Credentials, Event, Ipv6Mode, LogLine, ProfileInfo, Sample, Secret, State, Status};
 
 slint::include_modules!();
 
@@ -374,7 +375,10 @@ fn tray() -> Option<AppTray> {
 fn main() -> anyhow::Result<()> {
     let mut hidden = false;
     let mut file = None;
-    for arg in std::env::args_os().skip(1) {
+    // Only options and a profile to open, all chosen by the user who runs this.
+    for arg in std::env::args_os() /* nosemgrep: rust.lang.security.args-os.args-os */
+        .skip(1)
+    {
         match arg.to_str() {
             Some("--hidden") => hidden = true, // start in the tray, for autostart
             Some("--version") => {

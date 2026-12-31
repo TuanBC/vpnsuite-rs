@@ -123,7 +123,7 @@ component SignIn inherits Overlay {
 component About inherits Overlay {
     in property <string> version;
     callback close;
-    Text { text: "OVPN Pause " + root.version; color: Theme.text; font-size: 18px; font-weight: 600; }
+    Text { text: "VPN Suite " + root.version; color: Theme.text; font-size: 18px; font-weight: 600; }
     Text {
         text: "An independent VPN client built on OpenVPN 3 Core. Free software under the GNU GPL, version 3. Not affiliated with or endorsed by OpenVPN Inc.; OpenVPN is its trademark.";
         color: Theme.text-soft;
@@ -139,7 +139,7 @@ export component AppWindow inherits Window {
     in-out property <int> view;
     property <bool> about;
 
-    title: "OVPN Pause";
+    title: "VPN Suite";
     icon: @image-url("icons/app.svg");
     preferred-width: 400px;
     preferred-height: 680px;
@@ -157,7 +157,7 @@ export component AppWindow inherits Window {
                 padding-right: 8px;
                 Text {
                     horizontal-stretch: 1;
-                    text: "OVPN Pause";
+                    text: "VPN Suite";
                     color: Theme.on-accent;
                     font-size: 18px;
                     font-weight: 600;
@@ -207,8 +207,8 @@ export component AppTray inherits SystemTrayIcon {
 
     icon: root.can-resume ? @image-url("icons/tray-paused.svg")
         : root.can-pause ? @image-url("icons/tray-on.svg") : @image-url("icons/tray-off.svg");
-    title: "OVPN Pause";
-    tooltip: "OVPN Pause: " + root.status;
+    title: "VPN Suite";
+    tooltip: "VPN Suite: " + root.status;
     clicked => { root.open(); }
 
     Menu {

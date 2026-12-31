@@ -1,7 +1,7 @@
 //! Bounded log buffer, streamed to clients in batches.
 
-use ovpn_protocol::{LogLine, Severity};
 use std::collections::VecDeque;
+use vpnsuite_protocol::{LogLine, Severity};
 
 const CAPACITY: usize = 5000;
 const MAX_LINE: usize = 2000;

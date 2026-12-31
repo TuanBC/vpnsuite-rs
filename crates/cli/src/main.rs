@@ -2,13 +2,13 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use ovpn_protocol::profile::inline_external_files;
-use ovpn_protocol::transport::{self, Client};
-use ovpn_protocol::{
-    Command, Credentials, Egress, Event, LogLine, ProfileInfo, Reply, Secret, ServerMsg, State, Status,
-};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
+use vpnsuite_protocol::profile::inline_external_files;
+use vpnsuite_protocol::transport::{self, Client};
+use vpnsuite_protocol::{
+    Command, Credentials, Egress, Event, LogLine, ProfileInfo, Reply, Secret, ServerMsg, State, Status,
+};
 
 #[derive(Parser)]
 #[command(version, about = "Control the VPN from the command line")]
@@ -121,30 +121,25 @@ fn prompt_secret(label: &str) -> Result<Secret> {
 
 #[cfg(unix)]
 mod echo {
+    use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
+
     /// Turns terminal echo off until dropped.
-    pub struct Hidden(Option<libc::termios>);
+    pub struct Hidden(Option<Termios>);
 
     impl Hidden {
         pub fn new() -> Self {
-            // SAFETY: `t` is valid for writes and only used if tcgetattr filled it.
-            unsafe {
-                let mut t: libc::termios = std::mem::zeroed();
-                if libc::tcgetattr(0, &mut t) != 0 {
-                    return Self(None);
-                }
-                let original = t;
-                t.c_lflag &= !libc::ECHO;
-                libc::tcsetattr(0, libc::TCSAFLUSH, &t);
-                Self(Some(original))
-            }
+            let Ok(original) = tcgetattr(std::io::stdin()) else { return Self(None) };
+            let mut hidden = original.clone();
+            hidden.local_modes.remove(LocalModes::ECHO);
+            let _ = tcsetattr(std::io::stdin(), OptionalActions::Flush, &hidden);
+            Self(Some(original))
         }
     }
 
     impl Drop for Hidden {
         fn drop(&mut self) {
             if let Some(original) = &self.0 {
-                // SAFETY: restores the attributes read in `new`.
-                unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, original) };
+                let _ = tcsetattr(std::io::stdin(), OptionalActions::Flush, original);
             }
         }
     }
@@ -259,7 +254,7 @@ async fn run(cli: Cli) -> Result<()> {
     let address = transport::address();
     let mut client = Client::connect(&address).await.map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied => {
-            anyhow::anyhow!("not allowed to control the VPN; join the \"ovpn-pause\" group and sign in again")
+            anyhow::anyhow!("not allowed to control the VPN; join the \"vpnsuite\" group and sign in again")
         }
         _ => anyhow::anyhow!("cannot reach the VPN service at {address}: {e}"),
     })?;

@@ -12,7 +12,7 @@ name = "vpn-gui"
 path = "src/main.rs"
 
 [dependencies]
-ovpn-protocol.workspace = true
+vpnsuite-protocol.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
@@ -21,7 +21,7 @@ slint.workspace = true
 rfd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { workspace = true, features = ["async-secret-service", "crypto-rust", "tokio"] }
+secret-service = { version = "5.2", default-features = false, features = ["rt-tokio", "crypto-rust"] }
 
 [target.'cfg(windows)'.dependencies]
 keyring = { workspace = true, features = ["windows-native"] }
@@ -32,3 +32,6 @@ slint-build.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[lints]
+workspace = true

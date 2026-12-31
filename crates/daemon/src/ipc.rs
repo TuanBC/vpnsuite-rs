@@ -2,12 +2,12 @@
 
 use crate::controller::Msg;
 use anyhow::Result;
-use ovpn_protocol::transport::{read_message, write_message};
-use ovpn_protocol::{Command, Event, Reply, Request, ServerMsg};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
+use vpnsuite_protocol::transport::{read_message, write_message};
+use vpnsuite_protocol::{Command, Event, Reply, Request, ServerMsg};
 use zeroize::Zeroize;
 
 const MAX_CLIENTS: usize = 32;
@@ -88,10 +88,10 @@ pub fn bind(path: &std::path::Path, group: &str) -> Result<tokio::net::UnixListe
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    // SAFETY: umask has no preconditions; restored right after the bind.
-    let old = unsafe { libc::umask(0o177) };
+    // Nobody may connect before the group is set below.
+    let old = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o177));
     let listener = tokio::net::UnixListener::bind(path);
-    unsafe { libc::umask(old) };
+    rustix::process::umask(old);
     let listener = listener.with_context(|| format!("cannot listen on {}", path.display()))?;
     if let Some(gid) = group_id(group) {
         chown(path, None, Some(gid))?;

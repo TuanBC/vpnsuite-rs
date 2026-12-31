@@ -45,6 +45,16 @@ place and traffic is held, not leaked.
 Known gaps: the UI uses about 30 MB of memory, above the 9–17 MB goal. One-time codes, browser sign-in, proxies, tap and
 PKCS#12 are not supported.
 
+### Security checks
+
+`scripts/security-scan.sh` runs the same checks locally and in CI, on every push and weekly: Semgrep (public rules plus
+`.semgrep/rules.yml` for this project's own), Trivy, cargo-deny, gitleaks, zizmor, cppcheck, ShellCheck, and searches for
+binaries, invisible characters and unsafe downloads. CodeQL runs on GitHub only. Actions are pinned to commits, scanners to
+checksums. Every check was tried against a planted problem.
+
+Not covered: no scanner recognises the vendored OpenVPN 3 Core, so watch its releases and update the pin in
+`scripts/fetch-openvpn3-core.sh`. Scanners find known patterns; they do not prove that there are no vulnerabilities.
+
 Decisions that differ from the first draft:
 
 - **OpenVPN 3 Core library instead of `openvpn3-linux`.** Core hands routes and DNS to the caller. That is what makes the
@@ -132,4 +142,4 @@ driver needs Windows.
 - Bundle those DLLs only from the official downloads, and verify hash and signature in the installer build.
 - README and About dialog must state: *WireGuard is a registered trademark of Jason A. Donenfeld.* OpenVPN is a trademark of
   OpenVPN Inc. The project is affiliated with neither.
-- **Open question:** the app is currently called "OVPN Pause", which will not fit once it does WireGuard too.
+- The app is called **VPN Suite**, like the repository, because it covers more than OpenVPN.

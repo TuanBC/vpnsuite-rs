@@ -1,11 +1,11 @@
 //! Imported profiles on disk, one JSON file each, readable by root only.
 
 use anyhow::{Context, Result, bail};
-use ovpn_core_net::write_atomic;
-use ovpn_protocol::ProfileInfo;
-use ovpn_protocol::profile::Profile;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use vpnsuite_core_net::write_atomic;
+use vpnsuite_protocol::ProfileInfo;
+use vpnsuite_protocol::profile::Profile;
 
 const MAX_PROFILES: usize = 500;
 
@@ -103,8 +103,8 @@ mod tests {
 
     #[test]
     fn import_list_remove() {
-        let dir = std::env::temp_dir().join(format!("ovpn-store-{}", std::process::id()));
-        let store = Store::open(dir.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("profiles")).unwrap();
         let (b, warnings) = store.import("b\n", "client\nremote h 443 tcp-client\nup /x\nauth-user-pass\n").unwrap();
         store.import("A", "client\nremote h\n").unwrap();
         assert_eq!(warnings, ["ignored: up"]);
@@ -117,6 +117,5 @@ mod tests {
         }
         store.remove(&b.id).unwrap();
         assert_eq!(store.list().len(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

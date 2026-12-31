@@ -1,8 +1,8 @@
 //! Turns speed samples into SVG path data for a 1000 x 1000 box.
 
-use ovpn_protocol::Sample;
 use std::collections::VecDeque;
 use std::fmt::Write;
+use vpnsuite_protocol::Sample;
 
 /// Enough for a curve without visible corners at this widget's width.
 const MAX_POINTS: usize = 240;

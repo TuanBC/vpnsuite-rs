@@ -1,15 +1,15 @@
 //! Background thread: the daemon connection, file dialogs and the keychain.
 //! None of these may ever block the UI.
 
-use ovpn_protocol::profile::inline_external_files;
-use ovpn_protocol::transport::{self, Client};
-use ovpn_protocol::{Command, Credentials, Event, LogLine, ProfileInfo, Reply, Sample, ServerMsg, Status};
+use crate::keychain;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
+use vpnsuite_protocol::profile::inline_external_files;
+use vpnsuite_protocol::transport::{self, Client};
+use vpnsuite_protocol::{Command, Credentials, Event, LogLine, ProfileInfo, Reply, Sample, ServerMsg, Status};
 
 const RETRY: Duration = Duration::from_secs(2);
-const KEYCHAIN_SERVICE: &str = "ovpn-pause";
 
 /// Requests from the UI.
 pub enum ToLink {
@@ -73,7 +73,7 @@ async fn run(
         };
         deliver(ToUi::Unavailable(match error.kind() {
             std::io::ErrorKind::PermissionDenied => {
-                "Your account may not control the VPN. Ask an administrator to add you to the \"ovpn-pause\" group, then \
+                "Your account may not control the VPN. Ask an administrator to add you to the \"vpnsuite\" group, then \
                  sign out and in again."
                     .into()
             }
@@ -138,26 +138,31 @@ async fn session(
                     }
                     ToLink::Connect(profile) => {
                         let (tx, deliver) = (tx.clone(), deliver.clone());
-                        tokio::task::spawn_blocking(move || match keychain::load(&profile.id) {
-                            Some(credentials) => {
-                                let _ = tx.send(ToLink::Command(Command::Connect { profile_id: profile.id, credentials }));
+                        tokio::spawn(async move {
+                            match keychain::load(&profile.id).await {
+                                Ok(Some(credentials)) => {
+                                    let command = Command::Connect { profile_id: profile.id, credentials };
+                                    let _ = tx.send(ToLink::Command(command));
+                                }
+                                _ => deliver(ToUi::AskCredentials { profile, known: Credentials::default() }),
                             }
-                            None => deliver(ToUi::AskCredentials { profile, known: Credentials::default() }),
                         });
                     }
                     ToLink::SignIn { profile, credentials, remember } => {
                         let command = Command::Connect { profile_id: profile.id.clone(), credentials: credentials.clone() };
                         client.send(command).await?;
                         let deliver = deliver.clone();
-                        tokio::task::spawn_blocking(move || {
+                        tokio::spawn(async move {
                             if !remember {
-                                keychain::forget(&profile.id);
-                            } else if keychain::save(&profile.id, &credentials).is_err() {
+                                let _ = keychain::forget(&profile.id).await;
+                            } else if keychain::save(&profile.id, &credentials).await.is_err() {
                                 deliver(ToUi::Error("The password could not be saved in the system keychain".into()));
                             }
                         });
                     }
-                    ToLink::Forget(id) => drop(tokio::task::spawn_blocking(move || keychain::forget(&id))),
+                    ToLink::Forget(id) => {
+                        tokio::spawn(async move { keychain::forget(&id).await.is_ok() });
+                    }
                     ToLink::Import(path) => import(path, tx.clone(), deliver.clone()),
                     ToLink::ExportLogs(text) => export(text, deliver.clone()),
                 }
@@ -187,7 +192,7 @@ fn import(path: Option<PathBuf>, tx: Sender, deliver: impl Fn(ToUi) + Send + 'st
 }
 
 fn read_profile(path: &std::path::Path) -> Result<Command, Box<dyn std::error::Error>> {
-    if std::fs::metadata(path)?.len() > ovpn_protocol::MAX_MESSAGE_BYTES as u64 / 2 {
+    if std::fs::metadata(path)?.len() > vpnsuite_protocol::MAX_MESSAGE_BYTES as u64 / 2 {
         return Err("the file is too large to be a VPN profile".into());
     }
     let text = String::from_utf8(std::fs::read(path)?).map_err(|_| "this is not a text file")?;
@@ -198,7 +203,7 @@ fn read_profile(path: &std::path::Path) -> Result<Command, Box<dyn std::error::E
 
 fn export(text: String, deliver: impl Fn(ToUi) + Send + 'static) {
     tokio::spawn(async move {
-        let dialog = rfd::AsyncFileDialog::new().set_title("Export logs").set_file_name("ovpn-pause.log");
+        let dialog = rfd::AsyncFileDialog::new().set_title("Export logs").set_file_name("vpnsuite.log");
         if let Some(file) = dialog.save_file().await {
             deliver(match std::fs::write(file.path(), text) {
                 Ok(()) => ToUi::Notice(format!("Saved {}", file.file_name())),
@@ -213,27 +218,6 @@ fn capitalize(text: &str) -> String {
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
-mod keychain {
-    use super::{Credentials, KEYCHAIN_SERVICE};
-    use zeroize::Zeroizing;
-
-    pub fn load(profile_id: &str) -> Option<Credentials> {
-        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, profile_id).ok()?;
-        serde_json::from_str(&Zeroizing::new(entry.get_password().ok()?)).ok()
-    }
-
-    pub fn save(profile_id: &str, credentials: &Credentials) -> Result<(), Box<dyn std::error::Error>> {
-        let secret = Zeroizing::new(serde_json::to_string(credentials)?);
-        Ok(keyring::Entry::new(KEYCHAIN_SERVICE, profile_id)?.set_password(&secret)?)
-    }
-
-    pub fn forget(profile_id: &str) {
-        if let Ok(entry) = keyring::Entry::new(KEYCHAIN_SERVICE, profile_id) {
-            let _ = entry.delete_credential();
-        }
-    }
-}
-
 /// One window per user: a second start only raises the first.
 pub mod single_instance {
     use super::ToUi;
@@ -244,7 +228,7 @@ pub mod single_instance {
     #[cfg(unix)]
     pub fn acquire(deliver: impl Fn(ToUi) + Send + 'static) -> bool {
         let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else { return true };
-        let path = std::path::Path::new(&dir).join("ovpn-pause-gui.sock");
+        let path = std::path::Path::new(&dir).join("vpnsuite-gui.sock");
         if UnixStream::connect(&path).is_ok() {
             return false;
         }
@@ -258,7 +242,7 @@ pub mod single_instance {
     #[cfg(windows)]
     pub fn acquire(deliver: impl Fn(ToUi) + Send + 'static) -> bool {
         use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
-        let name = format!(r"\\.\pipe\ovpn-pause-gui-{}", std::env::var("USERNAME").unwrap_or_default());
+        let name = format!(r"\\.\pipe\vpnsuite-gui-{}", std::env::var("USERNAME").unwrap_or_default());
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
         {
             let _guard = runtime.enter();

@@ -9,15 +9,15 @@ use crate::logs::{Logs, classify};
 use crate::store::Store;
 use crate::telemetry::{self, Telemetry};
 use anyhow::{Context, Result, bail};
-use ovpn_core_net::{NetManager, NetworkChange, ProcessRef, SystemBackend, TunnelConfig};
-use ovpn_protocol::{
-    Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_PAUSE_SECS, PROTOCOL_VERSION,
-    ProfileInfo, Reply, SessionDetails, Severity, State, Status,
-};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot};
+use vpnsuite_core_net::{NetManager, NetworkChange, ProcessRef, SystemBackend, TunnelConfig};
+use vpnsuite_protocol::{
+    Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_PAUSE_SECS, PROTOCOL_VERSION,
+    ProfileInfo, Reply, SessionDetails, Severity, State, Status,
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -84,9 +84,7 @@ fn unix_ms() -> u64 {
 
 /// Time since boot, including time spent asleep, unaffected by clock changes.
 fn boot_clock() -> Duration {
-    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: `t` is a valid timespec to write to.
-    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t) };
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
     Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
 
@@ -514,10 +512,10 @@ impl Controller {
     }
 
     fn leak_check(&self) -> Result<LeakReport> {
-        let convert = |e: Option<ovpn_core_net::Egress>| match e {
+        let convert = |e: Option<vpnsuite_core_net::Egress>| match e {
             None => Egress::Tunnel,
-            Some(ovpn_core_net::Egress::Dev(dev)) => Egress::Direct(dev),
-            Some(ovpn_core_net::Egress::Unreachable) => Egress::Unreachable,
+            Some(vpnsuite_core_net::Egress::Dev(dev)) => Egress::Direct(dev),
+            Some(vpnsuite_core_net::Egress::Unreachable) => Egress::Unreachable,
         };
         let ipv4 = convert(self.net.egress(PROBE_V4)?);
         let ipv6 = convert(self.net.egress(PROBE_V6)?);

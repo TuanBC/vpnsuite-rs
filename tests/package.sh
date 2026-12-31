@@ -31,12 +31,12 @@ ip -n ovl-inet addr add 10.90.9.1/24 dev to-host && ip -n ovl-inet link set to-h
 resolvectl dns up0 203.0.113.53
 sleep 1
 
-check "service is active" systemctl is-active ovpn-pause
+check "service is active" systemctl is-active vpnsuite
 check "resolv.conf points at systemd-resolved" bash -c 'readlink /etc/resolv.conf | grep -q stub'
 check "direct access" sees 10.90.9.2
 check "direct DNS" resolves 203.0.113.53
-check "group owns the socket" bash -c '[[ $(stat -c %G:%a /run/ovpn-pause/daemon.sock) == ovpn-pause:660 ]]'
-useradd -m alice && useradd -m -G ovpn-pause bob
+check "group owns the socket" bash -c '[[ $(stat -c %G:%a /run/vpnsuite/daemon.sock) == vpnsuite:660 ]]'
+useradd -m alice && useradd -m -G vpnsuite bob
 check "a user outside the group is refused" bash -c '! runuser -u alice -- vpnctl status 2>/dev/null'
 cp /run/ovpn-lab/profiles/full.ovpn /tmp/ && chmod 644 /tmp/full.ovpn
 check "a group member can import" runuser -u bob -- vpnctl import /tmp/full.ovpn
@@ -53,16 +53,16 @@ check "  direct DNS" resolves 203.0.113.53
 vpnctl resume >/dev/null
 check "resume: tunnel" sees '10.8.0.*'
 check "  tunnel DNS" resolves 10.8.0.1
-systemctl kill -s KILL ovpn-pause 2>/dev/null
+systemctl kill -s KILL vpnsuite 2>/dev/null
 check "SIGKILL: systemd restarts the service" bash -c 'for i in {1..50}; do sleep 0.1; vpnctl status 2>/dev/null | grep -q Disconnected && exit; done; exit 1'
 check "  direct access again" sees 10.90.9.2
 check "  direct DNS again" resolves 203.0.113.53
 check "  none of our routes are left" bash -c '[[ -z $(ip route show proto 157; ip -6 route show proto 157) ]]'
 check "  profiles are kept" bash -c 'vpnctl profiles | grep -q full'
 check "graphical program starts" bash -c 'xvfb-run -a env SLINT_BACKEND=winit-software timeout 6 vpn-gui; [[ $? == 124 ]]'
-check "package removes cleanly" dpkg --purge ovpn-pause
-check "  service is gone" bash -c '! systemctl is-active ovpn-pause'
-check "  state is gone" test ! -e /var/lib/ovpn-pause
-((failed)) && journalctl -u ovpn-pause --no-pager | tail -40
+check "package removes cleanly" dpkg --purge vpnsuite
+check "  service is gone" bash -c '! systemctl is-active vpnsuite'
+check "  state is gone" test ! -e /var/lib/vpnsuite
+((failed)) && journalctl -u vpnsuite --no-pager | tail -40
 echo "RESULT package: $failed failed"
 ((failed == 0))

@@ -502,12 +502,10 @@ mod tests {
 
     #[test]
     fn external_files_are_inlined_by_the_client() {
-        let dir = std::env::temp_dir().join(format!("ovpn-inline-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("ta.key"), "KEY\n").unwrap();
-        let text =
-            inline_external_files("client\nremote a\ntls-auth ta.key 1\nauth-user-pass pass.txt\n", &dir).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ta.key"), "KEY\n").unwrap();
+        let text = inline_external_files("client\nremote a\ntls-auth ta.key 1\nauth-user-pass pass.txt\n", dir.path())
+            .unwrap();
         let (p, _) = Profile::parse(&text).unwrap();
         assert!(p.has_inline("tls-auth"));
         assert_eq!(p.value("key-direction"), Some("1"));

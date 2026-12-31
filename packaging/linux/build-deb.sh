@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build ovpn-pause_<version>_<arch>.deb from already-built release binaries.
+# Build vpnsuite_<version>_<arch>.deb from already-built release binaries.
 #
 # Usage: packaging/linux/build-deb.sh
 # Environment overrides:
@@ -21,7 +21,7 @@ REL_DIR=$TARGET_DIR/release
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO_DIR/Cargo.toml" | head -n 1)
 ARCH=$(dpkg --print-architecture)
-PKG=ovpn-pause
+PKG=vpnsuite
 STAGE=$OUT_DIR/stage-$PKG
 DEB=$OUT_DIR/${PKG}_${VERSION}_${ARCH}.deb
 
@@ -74,7 +74,7 @@ Version: $VERSION
 Section: net
 Priority: optional
 Architecture: $ARCH
-Maintainer: The ovpn-pause authors <root@localhost>
+Maintainer: The vpnsuite authors <root@localhost>
 Depends: $LINKED, iproute2, systemd, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0
 Recommends: xdg-desktop-portal, gnome-keyring | kwalletmanager
 Description: desktop VPN client for OpenVPN servers with pause and resume
@@ -86,16 +86,16 @@ cat > "$STAGE/DEBIAN/postinst" <<'POSTINST'
 #!/bin/sh
 set -e
 
-if ! getent group ovpn-pause >/dev/null; then
-    groupadd --system ovpn-pause
+if ! getent group vpnsuite >/dev/null; then
+    groupadd --system vpnsuite
 fi
 
 if [ "$1" = "configure" ]; then
-    systemctl enable ovpn-pause.service || true
+    systemctl enable vpnsuite.service || true
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload || true
         # Also on upgrades. The daemon restores the network when it stops.
-        systemctl restart ovpn-pause.service || true
+        systemctl restart vpnsuite.service || true
     fi
 fi
 
@@ -108,8 +108,8 @@ set -e
 
 if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
     if [ -d /run/systemd/system ]; then
-        systemctl stop ovpn-pause.service || true
-        systemctl disable ovpn-pause.service || true
+        systemctl stop vpnsuite.service || true
+        systemctl disable vpnsuite.service || true
     fi
 fi
 
@@ -124,7 +124,7 @@ if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
 fi
 if [ "$1" = "purge" ]; then
-    rm -rf /var/lib/ovpn-pause
+    rm -rf /var/lib/vpnsuite
 fi
 
 exit 0

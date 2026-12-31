@@ -346,7 +346,7 @@ int run()
 
     api::Config config;
     config.content = start["config"].asString();
-    config.guiVersion = "ovpn-pause " OVPN3_ENGINE_VERSION;
+    config.guiVersion = "vpnsuite " OVPN3_ENGINE_VERSION;
     config.tunPersist = true; // also caches resolved server addresses
     config.info = true;
     config.dhcpSearchDomainsAsSplitDomains = false;
@@ -445,6 +445,9 @@ int main(int argc, char *argv[])
                   << "Started by vpn-daemon; speaks JSON lines on stdin and stdout.\n";
         return 2;
     }
+    // Die with the daemon, even if it is killed. If it is already gone, standard
+    // input is closed and run() ends by itself.
+    ::prctl(PR_SET_PDEATHSIG, SIGKILL);
     ::prctl(PR_SET_DUMPABLE, 0); // holds credentials: no core dumps or ptrace
     std::signal(SIGPIPE, SIG_IGN);
     return run();

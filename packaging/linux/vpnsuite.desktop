@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=OVPN Pause
+Name=VPN Suite
 GenericName=VPN Client
 Comment=VPN client with pause and resume
 Exec=vpn-gui %f
-Icon=ovpn-pause
+Icon=vpnsuite
 Terminal=false
 Categories=Network;Security;
 MimeType=application/x-openvpn-profile;

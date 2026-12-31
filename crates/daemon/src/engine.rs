@@ -1,9 +1,6 @@
 //! Supervision of the process that speaks the OpenVPN protocol.
 
 use anyhow::{Context, Result};
-use ovpn_core_net::{DnsConfig, TunnelConfig};
-use ovpn_protocol::Credentials;
-use ovpn_protocol::profile::Profile;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -12,6 +9,9 @@ use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc;
+use vpnsuite_core_net::{DnsConfig, TunnelConfig};
+use vpnsuite_protocol::Credentials;
+use vpnsuite_protocol::profile::Profile;
 use zeroize::Zeroize;
 
 /// What the engine tells the controller.
@@ -61,15 +61,6 @@ impl Engine {
     ) -> Result<Self> {
         let mut command = Command::new(program);
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-        #[cfg(target_os = "linux")]
-        // SAFETY: prctl is async-signal-safe and takes no pointers. The signal is
-        // tied to the spawning thread, which is the daemon's only runtime thread.
-        unsafe {
-            command.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                Ok(())
-            });
-        }
         let mut child = command.spawn().with_context(|| format!("cannot start {}", program.display()))?;
         let stdin = child.stdin.take().context("engine has no stdin")?;
         let stdout = child.stdout.take().context("engine has no stdout")?;
@@ -267,7 +258,7 @@ mod tests {
 
     #[test]
     fn understands_the_captured_tunnel_configuration() {
-        let line = r#"{"t":"tun","id":2,"dev":"ovpnp0","config":{"mtu":1500,"layer":3,
+        let line = r#"{"t":"tun","id":2,"dev":"vpnsuite0","config":{"mtu":1500,"layer":3,
             "tunnel_addresses":[{"address":"10.8.0.2","prefix_length":24,"gateway":"10.8.0.1","metric":-1,"ipv6":false,"net30":false}],
             "reroute_gw":{"ipv4":true,"ipv6":false,"flags":3},
             "add_routes":[{"address":"172.16.0.0","prefix_length":12,"gateway":"","metric":-1,"ipv6":false,"net30":false}],

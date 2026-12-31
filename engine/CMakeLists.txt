@@ -29,5 +29,12 @@ target_compile_definitions(ovpn3-engine PRIVATE
     USE_TUN_BUILDER
     OVPN3_ENGINE_VERSION="${PROJECT_VERSION}")
 target_compile_features(ovpn3-engine PRIVATE cxx_std_17)
+# This process parses data from the network.
+include(CheckPIESupported)
+check_pie_supported()
+set_target_properties(ovpn3-engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_options(ovpn3-engine PRIVATE
+    -fstack-protector-strong -fstack-clash-protection -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -D_GLIBCXX_ASSERTIONS)
+target_link_options(ovpn3-engine PRIVATE -Wl,-z,relro,-z,now,-z,noexecstack)
 add_core_dependencies(ovpn3-engine)
 add_json_library(ovpn3-engine)

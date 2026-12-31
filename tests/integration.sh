@@ -32,7 +32,7 @@ engine="${ENGINE:-$root/engine/build/engine/ovpn3-engine}"
 lab="$root/tests/lab/lab.sh"
 lab_dir="${LAB_DIR:-/run/ovpn-lab}"
 work="$(mktemp -d)"
-export OVPN_PAUSE_SOCKET="$work/daemon.sock"
+export VPNSUITE_SOCKET="$work/daemon.sock"
 passed=0
 failed=0
 
@@ -46,12 +46,12 @@ auths() { grep -c . "$lab_dir/logs/auth.log" 2>/dev/null || true; }
 now_ms() { date +%s%3N; }
 
 start_daemon() {
-    rm -f "$OVPN_PAUSE_SOCKET" # a killed daemon leaves it behind
+    rm -f "$VPNSUITE_SOCKET" # a killed daemon leaves it behind
     # Not through client(): $! must be the daemon, not a subshell.
-    ip netns exec ovl-client "$bin/vpn-daemon" --socket "$OVPN_PAUSE_SOCKET" --state-dir "$work/state" \
+    ip netns exec ovl-client "$bin/vpn-daemon" --socket "$VPNSUITE_SOCKET" --state-dir "$work/state" \
         --engine "$engine" >>"$work/daemon.log" 2>&1 &
     daemon=$!
-    until_true 5 test -S "$OVPN_PAUSE_SOCKET"
+    until_true 5 test -S "$VPNSUITE_SOCKET"
 }
 
 until_true() { # SECONDS COMMAND...
@@ -98,8 +98,8 @@ cleanup() {
     wait "${daemon:-}" "${iperf:-}" 2>/dev/null
     "$lab" down >/dev/null 2>&1
     if ((failed)); then
-        cp "$work/daemon.log" "/tmp/ovpn-pause-$1.log"
-        echo "daemon log: /tmp/ovpn-pause-$1.log"
+        cp "$work/daemon.log" "/tmp/vpnsuite-$1.log"
+        echo "daemon log: /tmp/vpnsuite-$1.log"
     fi
     rm -rf "$work"
 }

@@ -1,5 +1,5 @@
 [package]
-name = "ovpn-core-net"
+name = "vpnsuite-core-net"
 description = "OS route, DNS and IPv6 snapshot and rollback helpers"
 version.workspace = true
 edition.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 publish = false
 
 [lib]
-name = "ovpn_core_net"
+name = "vpnsuite_core_net"
 
 [dependencies]
 anyhow.workspace = true
@@ -18,3 +18,10 @@ serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -15,8 +15,8 @@ signed in, so resuming takes milliseconds and never asks for your password. Paus
 ## Install on Ubuntu 24.04
 
 ```bash
-sudo apt install ./dist/ovpn-pause_0.1.0_amd64.deb
-sudo usermod -aG ovpn-pause "$USER"   # who may control the VPN; sign out and in again
+sudo apt install ./dist/vpnsuite_0.1.0_amd64.deb
+sudo usermod -aG vpnsuite "$USER"   # who may control the VPN; sign out and in again
 vpn-gui
 ```
 

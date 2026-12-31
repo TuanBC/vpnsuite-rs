@@ -13,11 +13,11 @@ pub type Stream = tokio::net::UnixStream;
 pub type Stream = tokio::net::windows::named_pipe::NamedPipeClient;
 
 /// Overrides the daemon address for clients.
-pub const SOCKET_ENV: &str = "OVPN_PAUSE_SOCKET";
+pub const SOCKET_ENV: &str = "VPNSUITE_SOCKET";
 #[cfg(unix)]
-pub const DEFAULT_ADDRESS: &str = "/run/ovpn-pause/daemon.sock";
+pub const DEFAULT_ADDRESS: &str = "/run/vpnsuite/daemon.sock";
 #[cfg(windows)]
-pub const DEFAULT_ADDRESS: &str = r"\\.\pipe\ovpn-pause";
+pub const DEFAULT_ADDRESS: &str = r"\\.\pipe\vpnsuite";
 
 pub fn address() -> String {
     std::env::var(SOCKET_ENV).unwrap_or_else(|_| DEFAULT_ADDRESS.to_owned())

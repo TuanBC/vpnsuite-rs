@@ -1,5 +1,8 @@
 # vpnsuite-rs
 
+The app is **VPN Suite**. Package, service, group and paths use `vpnsuite`; crates start with `vpnsuite-`; environment
+variables with `VPNSUITE_`. Only `ovpn3-engine` keeps an OpenVPN name, because it is specific to OpenVPN 3.
+
 Desktop VPN client with Pause/Resume. Rust workspace, Slint UI, C++ helper around OpenVPN 3 Core. The plan, its status and
 the reasons behind decisions are in `docs/PLAN.md`; update its status when a milestone changes.
 
@@ -13,7 +16,7 @@ cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && ca
 cargo check -p vpnctl -p vpn-gui --target x86_64-pc-windows-gnu   # the daemon is Linux-only so far
 tests/integration.sh                          # root; all groups in parallel, about 30 s
 tests/integration.sh network                  # one group: basics, pause, network, crash, ipv6
-packaging/linux/build-deb.sh                  # dist/ovpn-pause_*.deb
+packaging/linux/build-deb.sh                  # dist/vpnsuite_*.deb
 KERNEL_DIR=... tests/vm.sh tests/integration.sh ipv6                                         # IPv6 in a VM
 KERNEL_DIR=... PREPARE=tests/package-prepare.sh tests/vm.sh --systemd tests/package.sh       # installed package
 ```
@@ -22,6 +25,10 @@ Integration tests need the release binaries and the engine, plus `openvpn`, `ipr
 group runs in private namespaces and never touches the host's network. If the kernel lacks IPv6 or WireGuard, use
 `tests/vm.sh`; it boots a stock kernel in about 5 s (see its header). Engine build packages: `cmake ninja-build g++
 libasio-dev libssl-dev liblz4-dev libxxhash-dev libjsoncpp-dev`. Rust 1.95 or newer.
+
+Security checks: `scripts/security-scan.sh` (all source checks, as in CI) and `scripts/security-scan.sh binaries` after a
+release build. CI repeats them weekly. A finding is fixed; if it truly does not apply, the exception goes next to the code
+with its reason. A scanner that covered nothing must fail, never pass.
 
 ## Rules that must hold
 
@@ -33,7 +40,7 @@ libasio-dev libssl-dev liblz4-dev libxxhash-dev libjsoncpp-dev`. Rust 1.95 or ne
 - **Secrets stay out of logs, `Debug`, errors, IPC replies and exports.** Wrap them in `protocol::Secret`.
 - **Fail closed.** A lost connection keeps tunnel routes in place. Only Pause and Disconnect open direct access.
 - **Pause never ends the session** and never causes another sign-in.
-- **The daemon runs on one thread.** The engine's parent-death signal is tied to the thread that spawned it.
+- **The daemon runs on one thread.** The engine is killed when the thread that spawned it ends.
 - **Only delete our own routes**: metric 57, protocol 157.
 
 ## Conventions

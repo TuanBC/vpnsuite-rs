@@ -1,8 +1,8 @@
 //! Transfer rates from cumulative byte counters.
 
-use ovpn_protocol::Sample;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+use vpnsuite_protocol::Sample;
 
 pub const INTERVAL: Duration = Duration::from_millis(250);
 /// Five minutes.
