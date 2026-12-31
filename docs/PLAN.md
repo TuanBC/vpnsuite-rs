@@ -57,6 +57,19 @@ restores the network.
 Known gaps: the UI uses about 30 MB of memory, above the 9–17 MB goal. One-time codes, browser sign-in, proxies, tap and
 PKCS#12 are not supported.
 
+### Old OpenVPN profiles
+
+Tested on 2026-12-31 against OpenVPN 2.6 servers with old settings. AES-CBC with SHA-1 or SHA-256, `tls-auth`, TCP, `net30`
+and TLS 1.2 work. To do, right after the Windows merge, each with a permanent test:
+
+- **Compression** (`comp-lzo`, `compress`): today the app says "Connected", but no traffic passes. Accept compressed data from
+  the server (`compressionMode = "asym"`, tried and works), only when the profile or server uses it. Never compress what we
+  send: that can leak information about it.
+- **Blowfish (`BF-CBC`) and 3DES stay unsupported** (owner's decision, 2026-12-31). Warn at import if a profile names them, but
+  do not refuse it, because a newer server may still agree on AES. If it does not, say that the encryption is outdated;
+  today the message wrongly blames the password.
+- **`fragment`**, which OpenVPN 3 does not support, is refused at import with the reason, like `tap` and static keys already.
+
 ### Security checks
 
 `scripts/security-scan.sh` runs the same checks locally and in CI, on every push and weekly: Semgrep (public rules plus
