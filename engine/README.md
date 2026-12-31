@@ -24,7 +24,7 @@ A `<pkcs12>` block in the profile (the bundle in base64) is read by the helper; 
 `Config::key_passphrase`.
 
 One-time codes work: give the answer to `static-challenge` in `Config::response`, and handle `Event::Challenge` for what the
-server asks (`CRV1` and `CR_TEXT`).
+server asks (`CRV1` and `CR_TEXT`). With `concat`, append it to the password and set `Config::password_has_code`.
 
 ## Build the program
 

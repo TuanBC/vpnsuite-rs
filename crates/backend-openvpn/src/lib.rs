@@ -53,7 +53,8 @@ fn config(profile: &Profile, credentials: &Credentials) -> Config {
     let cookie = credentials.challenge_cookie.0.clone();
     // "static-challenge ... concat": the server expects one string. The answer to
     // a question of the server itself (with a cookie) is never added.
-    if cookie.is_empty() && profile.static_challenge().is_some_and(|c| c.concat) {
+    let password_has_code = cookie.is_empty() && profile.static_challenge().is_some_and(|c| c.concat);
+    if password_has_code {
         password += &std::mem::take(&mut response);
     }
     Config {
@@ -61,6 +62,7 @@ fn config(profile: &Profile, credentials: &Credentials) -> Config {
         username: credentials.username.clone(),
         password: password.into(),
         response: response.into(),
+        password_has_code,
         challenge_cookie: cookie.into(),
         key_passphrase: credentials.key_passphrase.0.clone().into(),
         client: Some(format!("vpnsuite {}", vpnsuite_protocol::VERSION)),
@@ -128,10 +130,10 @@ mod tests {
                 ..Default::default()
             };
             let c = config(&Profile::parse(&text).unwrap().0, &credentials);
-            (c.password.to_string(), c.response.to_string())
+            (c.password.to_string(), c.response.to_string(), c.password_has_code)
         };
-        assert_eq!(config("static-challenge Code 1\n", ""), ("pass".into(), "123456".into()));
-        assert_eq!(config("static-challenge Code 1 concat\n", ""), ("pass123456".into(), String::new()));
-        assert_eq!(config("static-challenge Code 1 concat\n", "CRV1:x"), ("pass".into(), "123456".into()));
+        assert_eq!(config("static-challenge Code 1\n", ""), ("pass".into(), "123456".into(), false));
+        assert_eq!(config("static-challenge Code 1 concat\n", ""), ("pass123456".into(), String::new(), true));
+        assert_eq!(config("static-challenge Code 1 concat\n", "CRV1:x"), ("pass".into(), "123456".into(), false));
     }
 }

@@ -68,6 +68,11 @@ pub struct Config {
     /// The answer to the profile's `static-challenge`, or, with
     /// `challenge_cookie`, to the server's question. It is used once.
     pub response: Zeroizing<String>,
+    /// The password includes a one-time code, as with `static-challenge ... concat`.
+    /// Once the server has given out a session token, the password is then never
+    /// sent again: if the token is no longer accepted, the session ends with "sign
+    /// in again" instead.
+    pub password_has_code: bool,
     /// From [`Event::Challenge`] of the session that ended with a question.
     pub challenge_cookie: Zeroizing<String>,
     /// For an encrypted private key.
@@ -271,6 +276,7 @@ impl Engine {
             "username": config.username,
             "password": *config.password,
             "response": *config.response,
+            "password_has_code": config.password_has_code,
             "cookie": *config.challenge_cookie,
             "key_passphrase": *config.key_passphrase,
             "allow_legacy_ciphers": config.allow_legacy_ciphers,

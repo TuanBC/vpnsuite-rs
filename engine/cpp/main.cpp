@@ -12,7 +12,8 @@
 //
 // Protocol: one JSON object per line.
 //   stdin   {"cmd":"start","config":..,"username":..,"password":..,"response":..,
-//            "cookie":..,"key_passphrase":..,"allow_legacy_ciphers":bool}
+//            "password_has_code":bool,"cookie":..,"key_passphrase":..,
+//            "allow_legacy_ciphers":bool}
 //           {"cmd":"respond","text":..}         answers a CR_TEXT event
 //           {"cmd":"ack","id":N,"ok":bool}
 //           {"cmd":"reconnect"}   {"cmd":"stop"}   end of file also stops
@@ -56,8 +57,23 @@ class EngineClient : public platform::Client
   public:
     using platform::Client::Client;
 
+    // Set before connect(). The password holds a one-time code.
+    bool password_has_code = false;
+
     void event(const api::Event &ev) override
     {
+        if (password_has_code && would_send_code_again(ev.name))
+        {
+            Json::Value m;
+            m["t"] = "event";
+            m["name"] = "SESSION_EXPIRED";
+            m["info"] = "";
+            m["error"] = true;
+            m["fatal"] = true;
+            emit(m);
+            stop(); // takes effect before the next sign-in
+            return;
+        }
         if (ev.name == "CONNECTED")
         {
             const api::ConnectionInfo info = connection_info();
@@ -113,6 +129,21 @@ class EngineClient : public platform::Client
         m["ip"] = remote;
         return acks_.request(m);
     }
+
+  private:
+    // When the server no longer accepts its session token, the core drops it and
+    // signs in again with the password, here with the used code in it.
+    bool would_send_code_again(const std::string &event)
+    {
+        api::SessionToken token;
+        const bool has_token = session_token(token);
+        if (has_token)
+            OPENSSL_cleanse(token.session_id.data(), token.session_id.size());
+        had_token_ = had_token_ || has_token;
+        return had_token_ && !has_token && event == "RECONNECTING";
+    }
+
+    bool had_token_ = false;
 };
 
 bool read_command(Json::Value &out)
@@ -178,6 +209,7 @@ int run(platform::Device &device)
 
     Acks acks;
     EngineClient client(acks, device);
+    client.password_has_code = start["password_has_code"].asBool();
 
     const api::EvalConfig eval = client.eval_config(config);
     if (eval.error)

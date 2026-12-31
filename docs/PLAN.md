@@ -60,7 +60,10 @@ supported.
 
 One-time codes (`static-challenge`, the dynamic challenge `CRV1`, and `CR_TEXT` questions during sign-in) are **built**. On
 2026-12-31 the daemon, `vpnctl` and the engine passed a session of each kind with an OpenVPN 2.6 server, run by hand on
-Linux, and the app's dialogs were checked against a stand-in for the daemon. **Open:** a group in `tests/integration.sh`.
+Linux, and the app's dialogs were checked against a stand-in for the daemon. With `static-challenge ... concat` the code is
+part of the password; the engine does not let OpenVPN 3 send it again when the server refuses its session token (checked by
+hand with the engine alone against an OpenVPN 2.6 server with `auth-gen-token`). **Open:** a group in
+`tests/integration.sh`.
 
 PKCS#12 bundles are **built**. The client puts the file into the profile as `<pkcs12>`, and the engine helper, which has no
 privileges, turns it into PEM in memory. Checked by hand on 2026-12-31 with bundles from OpenSSL 3 (AES, and RC2 with
