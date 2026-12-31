@@ -952,6 +952,7 @@ name = "vpnsuite-backend"
 version = "0.1.0"
 dependencies = [
  "vpnsuite-core-net",
+ "vpnsuite-protocol",
 ]
 
 [[package]]
