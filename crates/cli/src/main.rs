@@ -213,6 +213,10 @@ fn print_status(s: &Status) {
     show("Error", s.last_error.clone());
 }
 
+fn weak_security(p: &ProfileInfo) -> Option<String> {
+    (!p.weaknesses.is_empty()).then(|| format!("Weak security: this profile {}", p.weaknesses.join("; it ")))
+}
+
 fn print_logs(lines: &[LogLine]) {
     let mut out = std::io::stdout().lock();
     for l in lines {
@@ -402,11 +406,17 @@ async fn run(cli: Cli) -> Result<()> {
         Reply::Profiles(list) => {
             for p in list {
                 println!("{}  {:<30} {:<9}  {} {}", p.id, p.name, p.kind.label(), p.server, p.transport);
+                if let Some(text) = weak_security(p) {
+                    println!("{:18}{text}", "");
+                }
             }
         }
         Reply::Imported { profile, warnings } => {
             println!("Imported \"{}\" ({})", profile.name, profile.server);
             warnings.iter().for_each(|w| eprintln!("  {w}"));
+            if let Some(text) = weak_security(profile) {
+                eprintln!("  {text}");
+            }
         }
         Reply::Logs(lines) => print_logs(lines),
         _ => {}

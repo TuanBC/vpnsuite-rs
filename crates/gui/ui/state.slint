@@ -7,6 +7,8 @@ export struct ProfileRow {
     server: string,
     needs-credentials: bool,
     needs-passphrase: bool,
+    // Why the profile is less safe than usual; empty if it is not
+    weakness: string,
 }
 
 export struct DetailRow { label: string, value: string }
@@ -26,6 +28,7 @@ export global AppState {
     in property <string> profile-name;
     in property <string> profile-server;
     in property <string> profile-kind;
+    in property <string> profile-weakness;
     // WireGuard can fall silent while paused
     out property <bool> can-be-dormant: profile-kind == "WireGuard";
     in-out property <bool> dormant;

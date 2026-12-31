@@ -65,6 +65,7 @@ fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
                 transport: if remote.proto.starts_with("tcp") { "TCP" } else { "UDP" }.into(),
                 needs_credentials: profile.needs_credentials(),
                 needs_key_passphrase: profile.needs_key_passphrase(),
+                weaknesses: profile.weaknesses(),
             }
         }
         Profile::WireGuard(config) => ProfileInfo {
@@ -75,6 +76,7 @@ fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
             transport: "UDP".into(),
             needs_credentials: false,
             needs_key_passphrase: false,
+            weaknesses: Vec::new(),
         },
     }
 }
@@ -170,6 +172,7 @@ mod tests {
         assert_eq!(warnings, ["ignored: up"]);
         assert_eq!((b.name.as_str(), b.server.as_str(), b.transport.as_str()), ("b", "h:443", "TCP"));
         assert!(b.needs_credentials);
+        assert!(b.weaknesses[0].contains("server"), "{:?}", b.weaknesses);
         assert_eq!(store.list().iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["A", "b"]);
         assert!(store.import("A", "client\nremote h\n").is_err());
         for bad in ["../../etc/passwd", "", "0123456789abcdef", "0123456789abcde/"] {

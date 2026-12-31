@@ -241,6 +241,9 @@ pub struct ProfileInfo {
     pub transport: String,
     pub needs_credentials: bool,
     pub needs_key_passphrase: bool,
+    /// See [`profile::Profile::weaknesses`].
+    #[serde(default)]
+    pub weaknesses: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]

@@ -135,14 +135,10 @@ async fn session(
             message = client.recv() => match message? {
                 ServerMsg::Event { event } => deliver(ToUi::Event(event)),
                 ServerMsg::Reply { reply: Reply::Error(e), .. } => deliver(ToUi::Error(capitalize(&e))),
-                ServerMsg::Reply { reply: Reply::Imported { profile, warnings }, .. } if !warnings.is_empty() => {
-                    let ignored: Vec<_> = warnings.iter().filter_map(|w| w.strip_prefix("ignored: ")).collect();
-                    let mut notes: Vec<String> =
-                        warnings.iter().filter(|w| !w.starts_with("ignored: ")).map(|w| capitalize(w)).collect();
-                    if !ignored.is_empty() {
-                        notes.push(format!("These settings are not supported and were left out: {}", ignored.join(", ")));
+                ServerMsg::Reply { reply: Reply::Imported { profile, warnings }, .. } => {
+                    if let Some(message) = import_notes(&profile, &warnings) {
+                        deliver(ToUi::Error(message));
                     }
-                    deliver(ToUi::Error(format!("\"{}\" was imported. {}", profile.name, notes.join(". "))));
                 }
                 ServerMsg::Reply { .. } => {}
             },
@@ -232,6 +228,23 @@ fn export(text: String, deliver: impl Fn(ToUi) + Send + 'static) {
             });
         }
     });
+}
+
+pub fn weak_security(profile: &ProfileInfo) -> Option<String> {
+    let reasons = &profile.weaknesses;
+    (!reasons.is_empty()).then(|| format!("Weak security: this profile {}.", reasons.join("; it ")))
+}
+
+/// What to say after an import, if anything.
+fn import_notes(profile: &ProfileInfo, warnings: &[String]) -> Option<String> {
+    let ignored: Vec<_> = warnings.iter().filter_map(|w| w.strip_prefix("ignored: ")).collect();
+    let mut notes: Vec<String> =
+        warnings.iter().filter(|w| !w.starts_with("ignored: ")).map(|w| format!("{}.", capitalize(w))).collect();
+    if !ignored.is_empty() {
+        notes.push(format!("These settings are not supported and were left out: {}.", ignored.join(", ")));
+    }
+    notes.extend(weak_security(profile));
+    (!notes.is_empty()).then(|| format!("\"{}\" was imported. {}", profile.name, notes.join(" ")))
 }
 
 pub fn capitalize(text: &str) -> String {

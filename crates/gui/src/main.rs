@@ -65,6 +65,7 @@ fn row(p: &ProfileInfo) -> ProfileRow {
         server: format!("{} · {}", p.server, p.transport).into(),
         needs_credentials: p.needs_credentials,
         needs_passphrase: p.needs_key_passphrase,
+        weakness: link::weak_security(p).unwrap_or_default().into(),
     }
 }
 
@@ -172,6 +173,7 @@ impl Ui {
         state.set_profile_name(status.profile_name.as_deref().unwrap_or_default().into());
         state.set_profile_kind(profile.map(|p| p.kind.label()).unwrap_or_default().into());
         state.set_profile_server(profile.map(|p| row(p).server).unwrap_or_default());
+        state.set_profile_weakness(profile.map(|p| row(p).weakness).unwrap_or_default());
 
         if self.status.state != State::Connecting && status.state == State::Connecting {
             state.set_error(SharedString::new());

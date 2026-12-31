@@ -514,6 +514,45 @@ impl Profile {
         list.split(':').all(outdated).then_some(list)
     }
 
+    /// What makes a connection with this profile less safe than usual, each
+    /// completing the sentence "This profile ...". The profile is still used: the
+    /// server it was made for may need these settings.
+    pub fn weaknesses(&self) -> Vec<String> {
+        let ciphers = ["cipher", "data-ciphers", "data-ciphers-fallback", "ncp-ciphers"];
+        let no_cipher = ciphers
+            .iter()
+            .filter_map(|name| self.value(name))
+            .any(|list| list.split(':').any(|c| c.trim_start_matches('?').eq_ignore_ascii_case("none")));
+        let checks_server = [
+            "ns-cert-type",
+            "peer-fingerprint",
+            "remote-cert-eku",
+            "remote-cert-ku",
+            "remote-cert-tls",
+            "tls-remote",
+            "verify-x509-name",
+        ];
+        let checks_server = checks_server.iter().any(|name| self.has(name)) || self.has_inline("peer-fingerprint");
+        let found = [
+            (no_cipher, "allows sending traffic without encryption (cipher none)"),
+            (
+                self.value("auth").is_some_and(|a| a.eq_ignore_ascii_case("none")),
+                "turns off message authentication (auth none)",
+            ),
+            (matches!(self.value("tls-version-min"), Some("1.0" | "1.1")), "allows the outdated TLS 1.0 or 1.1"),
+            (
+                self.value("tls-cert-profile") == Some("insecure"),
+                "accepts certificates with broken signatures (tls-cert-profile insecure)",
+            ),
+            (
+                !checks_server,
+                "does not check that the certificate it gets is a server's, so anybody with another certificate of \
+                 this VPN could pose as the server",
+            ),
+        ];
+        found.into_iter().filter(|(applies, _)| *applies).map(|(_, text)| text.to_owned()).collect()
+    }
+
     pub fn render(&self) -> String {
         render_items(&self.items)
     }
@@ -782,6 +821,36 @@ mod tests {
             let (p, w) = parse(bad);
             assert_eq!(w, [want], "{bad}");
             assert!(!p.has("dns"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn weak_settings_are_named() {
+        let weak = |extra: &str| parse(extra).0.weaknesses();
+        let checked = "remote-cert-tls server\n";
+        assert!(weak(checked).is_empty());
+        assert_eq!(weak("").len(), 1);
+        assert!(weak("")[0].contains("pose as the server"));
+        for check in
+            ["verify-x509-name a name\n", "peer-fingerprint AB:CD\n", "ns-cert-type server\n", "tls-remote a\n"]
+        {
+            assert!(weak(check).is_empty(), "{check}");
+        }
+        assert!(weak("<peer-fingerprint>\nAB:CD\n</peer-fingerprint>\n").is_empty());
+        for (extra, want) in [
+            ("cipher none\n", "without encryption"),
+            ("data-ciphers AES-256-GCM:?NONE\n", "without encryption"),
+            ("data-ciphers-fallback none\n", "without encryption"),
+            ("auth NONE\n", "authentication"),
+            ("tls-version-min 1.0\n", "TLS 1.0"),
+            ("tls-version-min 1.1 or-highest\n", "TLS 1.0"),
+            ("tls-cert-profile insecure\n", "broken signatures"),
+        ] {
+            let found = weak(&format!("{checked}{extra}"));
+            assert!(matches!(&found[..], [one] if one.contains(want)), "{extra}: {found:?}");
+        }
+        for fine in ["tls-version-min 1.2\n", "tls-cert-profile preferred\n", "cipher AES-128-CBC\nauth SHA1\n"] {
+            assert!(weak(&format!("{checked}{fine}")).is_empty(), "{fine}");
         }
     }
 
