@@ -46,13 +46,16 @@ end in protection ends in Blocked.
 ### What routes cannot hold
 
 A network can hand out more specific routes, and a program can bind to a network card. A packet filter (nftables, Windows
-filters) stands next to the routes for that: the server is reachable only by the VPN's programs on the profile's ports,
-name lookups pass only through a full tunnel, and only private and link-local networks count as local. The filter is
-journaled like a route, installed only while traffic is protected, and removed by Pause and Disconnect. Linux needs
+filters) stands next to the routes for that: the server is reachable only by the VPN's programs on the profile's ports
+(with WireGuard on Windows by any program: a driver has no program to name), name lookups pass only through a full tunnel, and only private and link-local networks count as local. The filter is
+journaled like a route, installed only while traffic is protected, and removed by Pause and Disconnect, and by stopping
+the service. On Linux it leaves containers, virtual machines and other tunnels' private networks reachable. A package
+upgrade does not restart a service that is protecting traffic. Linux needs
 `nftables`; without a filter, connecting fails. See [SECURITY.md](../SECURITY.md) for the limits.
 
-While traffic is held, the system's lookups lead nowhere, so the daemon asks the name servers from before the VPN for the
-server's address. **Open:** OpenVPN 3 Core keeps the addresses of a session, so a server that moves while connected needs
+While traffic is held, the system's lookups lead nowhere, so the daemon reads the hosts file and asks the name servers
+from before the VPN for the server's address. **Open:** keeping traffic blocked across a restart of the service; today
+the service restores the network when it stops. **Open:** OpenVPN 3 Core keeps the addresses of a session, so a server that moves while connected needs
 a new connection.
 
 ## Part A: OpenVPN
