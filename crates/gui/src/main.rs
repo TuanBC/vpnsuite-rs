@@ -113,7 +113,12 @@ impl Ui {
                 self.held_back.clear();
                 self.rebuild_logs();
                 self.set_profiles(profiles);
+                self.window.set_service_version(status.version.as_str().into());
+                let mismatch = status.mismatch();
                 self.set_status(*status);
+                if let Some(message) = mismatch {
+                    self.state().set_error(message.into());
+                }
                 self.show_speed();
             }
             ToUi::Unavailable { title, message } => {

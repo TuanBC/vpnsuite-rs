@@ -183,6 +183,9 @@ pub enum State {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub protocol: u32,
+    /// The daemon's [`VERSION`]; empty from daemons that do not say.
+    #[serde(default)]
+    pub version: String,
     pub state: State,
     /// Human-readable progress such as "Authenticating".
     pub detail: String,
@@ -201,6 +204,26 @@ pub struct Status {
     #[serde(default)]
     pub challenge: Option<Challenge>,
     pub session: Option<SessionDetails>,
+}
+
+impl Status {
+    /// What to tell the user if the daemon that sent this speaks another
+    /// version of the protocol than this program, which is so after an update
+    /// until both have been restarted.
+    pub fn mismatch(&self) -> Option<String> {
+        if self.protocol == PROTOCOL_VERSION {
+            return None;
+        }
+        let restart = if self.protocol > PROTOCOL_VERSION {
+            "Close this program and start it again"
+        } else {
+            "Restart the VPN service, or the computer"
+        };
+        let service = if self.version.is_empty() { "unknown".to_owned() } else { printable(&self.version) };
+        Some(format!(
+            "The VPN service (version {service}) and this program (version {VERSION}) do not fit together. {restart}."
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -22,7 +22,7 @@ use vpnsuite_backend_wireguard::{Options as WireGuardOptions, WireGuard};
 use vpnsuite_core_net::{Backend, Helper, Intrusion, IpNet, NetManager, NetworkChange, TunnelConfig, is_local};
 use vpnsuite_protocol::{
     Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_PAUSE_SECS, PROTOCOL_VERSION,
-    ProfileInfo, Reply, SessionDetails, Severity, State, Status, printable,
+    ProfileInfo, Reply, SessionDetails, Severity, State, Status, VERSION, printable,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -246,7 +246,7 @@ impl<B: Backend> Controller<B> {
             logs: Logs::default(),
             log_flush: None,
             telemetry: Telemetry::default(),
-            published: Status { protocol: PROTOCOL_VERSION, ..Status::default() },
+            published: Status::default(), // so that the first one is sent
             next_tick: Instant::now(),
             shutting_down: false,
         }
@@ -833,6 +833,7 @@ impl<B: Backend> Controller<B> {
     fn status(&self) -> Status {
         let mut status = Status {
             protocol: PROTOCOL_VERSION,
+            version: VERSION.into(),
             last_error: self.last_error.as_deref().map(printable),
             auth_failed: self.auth_failed,
             // A question that ends the session is asked once it has ended.

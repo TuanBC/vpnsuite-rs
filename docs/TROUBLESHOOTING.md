@@ -52,6 +52,12 @@ Start-Service vpnsuite      # as administrator
 If it does not start, look in **Event Viewer → Windows Logs → Application** for the source **VPN Suite**. The service needs
 the services *Base Filtering Engine* and *DNS Client*.
 
+## "The VPN service and this program do not fit together"
+
+This happens after an update while the old program or the old service still runs. Close the app (also in the tray) and
+start it again; if the message stays, restart the computer, or on Linux `sudo systemctl restart vpnsuite`. Restarting the
+service ends the connection.
+
 ## "No access to the VPN service"
 
 `vpnctl` says `not allowed to control the VPN`.

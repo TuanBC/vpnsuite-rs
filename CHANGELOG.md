@@ -18,6 +18,8 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   that is protecting traffic. `vpn-daemon --recover` puts the network back if the service is gone.
 - Windows installer and portable version, experimental: tested by the CI on Windows, but not yet with a VPN server.
 - `vpnctl` is on the `PATH` on Windows.
+- The app and `vpnctl` say so when the service is of a version that does not fit, as after an update. About shows the
+  service's version.
 - Third-party licence notices in every package, and a bill of materials (SBOM) for the Linux and Windows files.
 - Uninstalling on Windows keeps the imported profiles unless you say otherwise; unattended, `/PURGE` deletes them.
 

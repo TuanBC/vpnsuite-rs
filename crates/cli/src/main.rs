@@ -369,6 +369,14 @@ async fn connect_and_wait(
     }
 }
 
+/// After an update, this program and the service can be of different versions.
+async fn version_mismatch(client: &mut Client) -> Result<Option<String>> {
+    match call(client, Command::Status).await? {
+        Reply::Status(status) => Ok(status.mismatch()),
+        _ => bail!("unexpected reply"),
+    }
+}
+
 async fn run(cli: Cli) -> Result<()> {
     let address = transport::address();
     let mut client = Client::connect(&address).await.map_err(|e| match e.kind() {
@@ -377,6 +385,10 @@ async fn run(cli: Cli) -> Result<()> {
         }
         _ => anyhow::anyhow!("cannot reach the VPN service at {address}: {e}"),
     })?;
+    // Only a warning: disconnecting must work all the same.
+    if let Some(message) = version_mismatch(&mut client).await? {
+        eprintln!("vpnctl: warning: {message}");
+    }
     let reply = match cli.action {
         Action::Status => call(&mut client, Command::Status).await?,
         Action::Profiles => call(&mut client, Command::ListProfiles).await?,
@@ -600,6 +612,38 @@ mod tests {
         assert!(matches!(next(status(State::Connecting, None)), Ok(None)));
         assert!(matches!(next(status(State::Connected, None)), Ok(Some(Progress::Up(_)))));
         assert!(next(status(State::Disconnected, None)).is_err());
+    }
+
+    /// A daemon from the future, which answers the question about its status.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_of_another_version_is_noticed() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        for (protocol, expected) in [(1, None), (2, Some("start it again")), (0, Some("Restart the VPN service"))] {
+            let dir = std::env::temp_dir().join(format!("vpnctl-test-{}-{protocol}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("socket");
+            let _ = std::fs::remove_file(&path);
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let daemon = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let request = tokio::io::BufReader::new(reader).lines().next_line().await.unwrap().unwrap();
+                let id = serde_json::from_str::<serde_json::Value>(&request).unwrap()["id"].as_u64().unwrap();
+                let status = Status { protocol, version: "9.9".into(), ..Status::default() };
+                let reply = ServerMsg::Reply { id, reply: Reply::Status(Box::new(status)) };
+                writer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await.unwrap();
+                writer // open until the client has read
+            });
+            let mut client = Client::connect(path.to_str().unwrap()).await.unwrap();
+            let found = version_mismatch(&mut client).await.unwrap();
+            match expected {
+                None => assert_eq!(found, None),
+                Some(words) => assert!(found.as_ref().is_some_and(|m| m.contains(words) && m.contains("9.9"))),
+            }
+            drop(daemon.await.unwrap());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
