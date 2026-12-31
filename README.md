@@ -27,11 +27,11 @@ Uninstalling keeps your imported VPN profiles unless you choose otherwise; unatt
 
 ## Install on Ubuntu 24.04
 
-Download the `.deb` and `SHA256SUMS` from the Releases page into one folder, or build the package (below), then:
+Download the `.deb` and `SHA256SUMS` from the Releases page into one folder, then:
 
 ```bash
-sha256sum --ignore-missing -c SHA256SUMS      # for downloads
-sudo apt install ./vpnsuite_*_amd64.deb
+sha256sum --ignore-missing -c SHA256SUMS
+sudo apt install ./vpnsuite_*_amd64.deb      # a package you built (below): ./dist/vpnsuite_*_amd64.deb
 sudo usermod -aG vpnsuite "$USER"   # who may control the VPN; sign out and in again
 vpn-gui
 ```
