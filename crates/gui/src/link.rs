@@ -81,6 +81,8 @@ pub enum ToUi {
         profile: ProfileInfo,
         known: Box<Credentials>,
         question: Option<Challenge>,
+        /// A sign-in is remembered, though it is not filled in.
+        saved: bool,
     },
     Leak(Result<LeakReport, String>),
     /// Whether the desktop shows tray icons.
@@ -224,7 +226,13 @@ struct Importing {
 
 /// The name for another try at importing a profile: `name`, `name 2`, ...
 fn numbered(name: &str, attempt: u32) -> String {
-    if attempt == 1 { name.into() } else { format!("{name} {attempt}") }
+    if attempt == 1 {
+        return name.into();
+    }
+    // The service keeps 100 characters, so the number must fit within them.
+    let number = format!(" {attempt}");
+    let base: String = name.chars().take(100 - number.len()).collect();
+    base + &number
 }
 
 #[derive(Default)]
@@ -374,19 +382,20 @@ async fn session(
                                 known => {
                                     let known = known.ok().flatten().unwrap_or_default();
                                     let known = Box::new(known);
-                                    deliver(ToUi::AskCredentials { profile, known, question: None });
+                                    deliver(ToUi::AskCredentials { profile, known, question: None, saved: false });
                                 }
                             }
                         });
                     }
                     ToLink::SignInAs(profile) => {
+                        let saved = keychain::load(&profile.id).await.ok().flatten().is_some();
                         let username = state.known(&profile.id).await.username.clone();
                         let known = Box::new(Credentials { username, ..Default::default() });
-                        deliver(ToUi::AskCredentials { profile, known, question: None });
+                        deliver(ToUi::AskCredentials { profile, known, question: None, saved });
                     }
                     ToLink::Ask { profile, question } => {
                         let known = Box::new(state.known(&profile.id).await);
-                        deliver(ToUi::AskCredentials { profile, known, question: Some(question) });
+                        deliver(ToUi::AskCredentials { profile, known, question: Some(question), saved: false });
                     }
                     ToLink::SignIn { profile, credentials, remember } => {
                         let command = Command::Connect { profile_id: profile.id.clone(), credentials: credentials.clone() };

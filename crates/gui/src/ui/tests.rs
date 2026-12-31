@@ -101,7 +101,7 @@ fn the_sign_in_dialog_forgets_secrets_and_escape_closes_it() {
     let a = profile("a", "work", true);
     snapshot(vec![a.clone()], Status::default());
     let known = Credentials { username: "me".into(), password: Secret("hunter2".into()), ..Default::default() };
-    let ask = || ToUi::AskCredentials { profile: a.clone(), known: Box::new(known.clone()), question: None };
+    let ask = || ToUi::AskCredentials { profile: a.clone(), known: Box::new(known.clone()), question: None, saved: false };
 
     update(ask());
     assert!(state.get_asking() && state.get_remember());
@@ -123,7 +123,7 @@ fn keys_do_not_reach_what_is_behind_a_dialog() {
     let state = window.global::<AppState>();
     let a = profile("a", "work", true);
     snapshot(vec![a.clone()], Status::default());
-    update(ToUi::AskCredentials { profile: a, known: Box::default(), question: None });
+    update(ToUi::AskCredentials { profile: a, known: Box::default(), question: None, saved: false });
     // Go round the dialog with Tab and press everything that takes the focus,
     // except that a press which closes the dialog ends the test of that round.
     for tabs in 0..12 {
@@ -266,6 +266,7 @@ fn leak_reports_do_not_call_an_open_connection_safe() {
     assert!(summary.contains("not protected") && !bad, "{summary}");
     assert!(lines.contains("IPv4 traffic goes outside the VPN, through eth0"), "{lines}");
     assert!(leak_text(&report, State::Disconnected).0.contains("not protected"));
+    assert!(leak_text(&report, State::Connecting).0.contains("not protected"));
     report.problems.push("something leaks".into());
     let (summary, lines, bad) = leak_text(&report, State::Connected);
     assert!(bad && summary == "1 problem found." && lines.starts_with("Problem: Something leaks"), "{lines}");
@@ -282,7 +283,7 @@ fn shortcuts_work_again_after_the_sign_in_dialog() {
     };
     control("2");
     assert_eq!(window.get_view(), 1);
-    update(ToUi::AskCredentials { profile: profile("a", "work", true), known: Box::default(), question: None });
+    update(ToUi::AskCredentials { profile: profile("a", "work", true), known: Box::default(), question: None, saved: false });
     press(&window, Key::Escape);
     assert!(!window.global::<AppState>().get_asking(), "Escape closes it");
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20)); // change handlers run

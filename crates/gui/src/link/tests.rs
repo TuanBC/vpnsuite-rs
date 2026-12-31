@@ -140,11 +140,12 @@ async fn sign_in_as_offers_only_the_name_and_forget_removes_it() {
     let _service = Service::accept(&listener, vec![a.clone()]).await;
 
     let _ = link.tx.send(ToLink::SignInAs(a.clone()));
-    let known = loop {
-        if let ToUi::AskCredentials { known, .. } = link.next().await {
-            break known;
+    let (known, saved_before) = loop {
+        if let ToUi::AskCredentials { known, saved, .. } = link.next().await {
+            break (known, saved);
         }
     };
+    assert!(saved_before, "the box must show that a sign-in is kept");
     assert_eq!((known.username.as_str(), known.password.0.as_str()), ("me", ""));
 
     let _ = link.tx.send(ToLink::Forget { id: a.id.clone(), announce: true });
@@ -198,6 +199,13 @@ fn what_to_do_about_the_service_depends_on_the_system() {
         assert!(portable.contains("Start VPN Suite.cmd") && !portable.contains("group"), "{portable}");
     }
     assert!(unavailable(true, false, false).1.contains("usermod"));
+}
+
+#[test]
+fn a_number_fits_within_the_longest_name() {
+    let long = "n".repeat(150);
+    assert!(numbered(&long, 2).ends_with(" 2") && numbered(&long, 2).chars().count() == 100);
+    assert_eq!(numbered("work", 1), "work");
 }
 
 #[test]

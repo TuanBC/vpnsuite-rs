@@ -301,6 +301,7 @@ impl Ui {
                 self.state().set_service_available(false);
                 self.state().set_service_title(title.into());
                 self.state().set_service_message(message.into());
+                self.state().set_leak_running(false); // its answer will not come
                 self.set_profiles(vec![]);
                 self.set_status(Status::default());
             }
@@ -323,12 +324,16 @@ impl Ui {
             ToUi::Event(Event::Profiles(profiles)) => self.set_profiles(profiles),
             ToUi::Message(kind, message) => self.message(kind, &message),
             ToUi::Notice(message) => self.state().set_notice(message.into()),
-            ToUi::AskCredentials { profile, known, question: Some(question) } => {
+            ToUi::AskCredentials { profile, known, question: Some(question), .. } => {
                 self.ask(&profile, *known, "", Asking::Again, Some(question));
             }
-            ToUi::AskCredentials { profile, known, question: None } => {
+            ToUi::AskCredentials { profile, known, question: None, saved } => {
                 let question = profile.static_challenge.clone();
                 self.ask(&profile, *known, "", Asking::SignIn, question);
+                // Connecting with the box clear removes what is remembered.
+                if saved {
+                    self.state().set_remember(true);
+                }
             }
             ToUi::Open(files) => {
                 self.raise();
@@ -863,8 +868,6 @@ fn advice(error: &str) -> Option<&'static str> {
         Some("Check your internet connection, and the server address of the profile.")
     } else if has(&["certificate"]) {
         Some("Check that the profile is current, or ask your administrator for a new one.")
-    } else if has(&["engine is missing"]) {
-        Some("Install VPN Suite again.")
     } else {
         None
     }
@@ -878,7 +881,11 @@ fn leak_text(report: &LeakReport, state: State) -> (String, String, bool) {
         Egress::Direct(device) => format!("outside the VPN, through {device}"),
         Egress::Unreachable => "nowhere (blocked or no route)".to_owned(),
     };
+    let open = [&report.ipv4, &report.ipv6].iter().any(|e| matches!(e, Egress::Direct(_)));
     let summary = match (report.problems.len(), state) {
+        (0, State::Connecting | State::Disconnecting) if open => {
+            "The VPN is not up: your traffic is not protected.".into()
+        }
         (0, State::Disconnected) => "The VPN is off: your traffic is not protected.".into(),
         (0, State::Paused) => "The VPN is paused: your traffic is not protected.".into(),
         (0, _) => "No leaks found.".into(),
