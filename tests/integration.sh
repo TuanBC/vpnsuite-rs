@@ -5,6 +5,9 @@
 #
 #   tests/integration.sh           every group, in parallel, each in its own lab
 #   tests/integration.sh GROUP     one of: basics pause network crash ipv6 wireguard
+#
+# OPENVPN_DRIVER=management tests OpenVPN 2.6 through its management interface
+# instead of ovpn3-engine.
 set -uo pipefail
 
 groups=(basics pause network crash ipv6 wireguard)
@@ -14,7 +17,9 @@ if (($# == 0)); then
         # Private mounts, processes and network: groups cannot see each other.
         unshare --mount --pid --net --fork --mount-proc bash -c '
             mkdir -p /etc/netns && mount -t tmpfs tmpfs /etc/netns && mount -t tmpfs tmpfs /run &&
-            mkdir /run/netns && ip link set lo up && exec "$0" "$1"' "$0" "$group" >"$out/$group" 2>&1 &
+            mkdir /run/netns && ip link set lo up &&
+            # As on ordinary systems. Some containers allow only root.
+            mount -t tmpfs tmpfs /dev/net && mknod -m 666 /dev/net/tun c 10 200 && exec "$0" "$1"' "$0" "$group" >"$out/$group" 2>&1 &
         pids+=($!)
     done
     result=0
@@ -29,6 +34,12 @@ fi
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 bin="${BIN_DIR:-$root/target/release}"
 engine="${ENGINE:-$root/engine/build/engine/ovpn3-engine}"
+driver="${OPENVPN_DRIVER:-core3}"
+case "$driver" in
+    core3) helper=ovpn3-engine established='Session is ACTIVE' ;;
+    management) helper=openvpn established='Initialization Sequence Completed' ;;
+    *) echo "unknown OPENVPN_DRIVER $driver"; exit 1 ;;
+esac
 lab="$root/tests/lab/lab.sh"
 lab_dir="${LAB_DIR:-/run/ovpn-lab}"
 work="$(mktemp -d)"
@@ -52,7 +63,7 @@ start_daemon() {
     rm -f "$VPNSUITE_SOCKET" # a killed daemon leaves it behind
     # Not through client(): $! must be the daemon, not a subshell.
     ip netns exec ovl-client "$bin/vpn-daemon" --socket "$VPNSUITE_SOCKET" --state-dir "$work/state" \
-        --engine "$engine" --wireguard-helper "$bin/wg-userspace" --wireguard-driver "${WG_DRIVER:-auto}" --engine-user nobody >>"$work/daemon.log" 2>&1 &
+        --openvpn-driver "$driver" --engine "$engine" --wireguard-helper "$bin/wg-userspace" --wireguard-driver "${WG_DRIVER:-auto}" --engine-user nobody >>"$work/daemon.log" 2>&1 &
     daemon=$!
     until_true 5 test -S "$VPNSUITE_SOCKET"
 }
@@ -66,6 +77,7 @@ until_true() { # SECONDS COMMAND...
     done
 }
 in_tunnel() { [[ "$(web)" == 10.8.0.* ]]; }
+new_route() { client ip route show 192.0.2.0/24 | grep -q vpnsuite0; }
 session_moved() { [[ "$(state)" == connected ]] && in_tunnel; }
 wg_web() { [[ "$(web)" == 10.8.4.2 ]]; }
 wg_moved() { [[ "$(state)" == connected ]] && wg_web; }
@@ -95,10 +107,12 @@ snapshot() {
 clean() { equal "$(snapshot)" "$original"; }
 unprivileged() { # PROGRAM
     local pid
-    pid="$(pgrep -x "$1" | head -1)" && awk '/^Uid:/ && $2 && $3 && $4 {u=1} /^CapEff:/ && $2 ~ /^0+$/ {e=1}
+    pid="$(pgrep -u nobody -x "$1" | head -1)" && awk '/^Uid:/ && $2 && $3 && $4 {u=1} /^CapEff:/ && $2 ~ /^0+$/ {e=1}
         /^CapPrm:/ && $2 ~ /^0+$/ {p=1} /^NoNewPrivs:/ && $2 {n=1} END {exit !(u && e && p && n)}' "/proc/$pid/status"
 }
-no_engine() { ! pgrep -x ovpn3-engine >/dev/null; }
+# The lab's servers are called openvpn, too, but run as root.
+engine_pid() { pgrep -u nobody -x "$helper"; }
+no_engine() { ! engine_pid >/dev/null; }
 
 connect() { echo "${2:-test}" | ctl connect "$1" -u "${3:-test}" --password-stdin >/dev/null; }
 
@@ -134,7 +148,7 @@ test_basics() {
     check "  DNS uses the tunnel" equal "$(lookup)" 10.8.0.1
     check "  no leaks" ctl leak-check
     check "  data cipher is reported" equal "$(ctl --json status | jq -r .session.data_cipher)" AES-256-GCM
-    check "  the engine runs without privileges" unprivileged ovpn3-engine
+    check "  the engine runs without privileges" unprivileged "$helper"
     check "a second connect is refused" bash -c "! echo x | ip netns exec ovl-client '$bin/vpnctl' connect split -u test --password-stdin 2>/dev/null"
     ctl disconnect >/dev/null
 
@@ -154,7 +168,7 @@ test_basics() {
 test_pause() {
     connect full
     before="$(auths)"
-    engine_pid="$(pgrep -x ovpn3-engine)"
+    before_pid="$(engine_pid)"
     check "pause" ctl pause
     check "  traffic goes direct" equal "$(web)" 10.80.1.2
     check "  DNS goes direct" equal "$(lookup)" 203.0.113.53
@@ -175,7 +189,7 @@ test_pause() {
     check "  on time ($took ms after the check began)" test "$took" -gt 1500 -a "$took" -lt 3600
     check "  traffic uses the tunnel" in_tunnel
     check "never asked the server to authenticate again" equal "$(auths)" "$before"
-    check "same engine process throughout" equal "$(pgrep -x ovpn3-engine)" "$engine_pid"
+    check "same engine process throughout" equal "$(engine_pid)" "$before_pid"
 
     ip netns exec ovl-inet iperf3 -s -B 203.0.113.80 -p 5201 >/dev/null 2>&1 &
     iperf=$!
@@ -188,7 +202,7 @@ test_pause() {
     check "download rate is about 5 MB/s (measured ${peak%.*} B/s)" jq -en "$peak > 4.5e6 and $peak < 6.5e6"
     count="$(wc -l <"$work/stats")"
     check "4 samples per second ($count in 5 s)" test "$count" -ge 17 -a "$count" -le 22
-    check "logs are kept" bash -c "ip netns exec ovl-client '$bin/vpnctl' logs | grep -q 'Session is ACTIVE'"
+    check "logs are kept" bash -c "ip netns exec ovl-client '$bin/vpnctl' logs | grep -q '$established'"
     check "logs contain no password" bash -c "! grep -iE 'password.*test|test.*password' $work/daemon.log"
 }
 
@@ -208,6 +222,17 @@ test_network() {
     "$lab" start-server full >/dev/null 2>&1
     check "  recovers when the server returns" until_true 30 is state connected
     check "  traffic uses the tunnel" until_true 3 in_tunnel
+
+    # The helper may close and reopen the tunnel interface for this.
+    "$lab" stop-server full >/dev/null 2>&1
+    (while :; do web; echo; sleep 0.05; done) >"$work/seen" 2>/dev/null &
+    watcher=$!
+    LAB_EXTRA_PUSH="route 192.0.2.0 255.255.255.0" "$lab" start-server full >/dev/null 2>&1
+    check "a server that comes back with other settings" until_true 30 new_route
+    check "  is used" until_true 5 in_tunnel
+    sleep 0.5
+    kill "$watcher" 2>/dev/null
+    check "  and nothing leaks meanwhile" bash -c "test -s $work/seen && ! grep -F 10.80. $work/seen"
     check "disconnect" ctl disconnect
     check "  restores routes and DNS exactly" clean
 
@@ -244,11 +269,11 @@ test_crash() {
     start_daemon
     check "SIGKILL while paused: restart restores everything" clean
     connect full
-    pkill -KILL -x ovpn3-engine
+    pkill -KILL -u nobody -x "$helper"
     check "engine crash is noticed" until_true 5 is state disconnected
     check "  and cleaned up" clean
     connect full
-    check "a second daemon refuses to start" bash -c "! ip netns exec ovl-client '$bin/vpn-daemon' --socket $work/b.sock --state-dir $work/state --engine '$engine' 2>/dev/null"
+    check "a second daemon refuses to start" bash -c "ip netns exec ovl-client '$bin/vpn-daemon' --socket $work/b.sock --state-dir $work/state --engine '$engine' --engine-user nobody 2>&1 | grep -q 'already running'"
     check "  and does not disturb the session" in_tunnel
     kill -TERM "$daemon"
     wait "$daemon" 2>/dev/null
@@ -396,7 +421,7 @@ test_wireguard() {
         done"
 }
 
-echo "== $group"
+echo "== $group ($driver)"
 "test_$group"
 echo "RESULT $group: $passed passed, $failed failed"
 ((failed == 0))

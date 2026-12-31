@@ -67,6 +67,9 @@ async fn serve<S: AsyncRead + AsyncWrite>(stream: S, hub: Hub) -> std::io::Resul
     }
 }
 
+#[cfg(unix)]
+pub type Listener = tokio::net::UnixListener;
+
 fn spawn<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, hub: &Hub, slots: &Arc<Semaphore>) {
     if let Ok(slot) = slots.clone().try_acquire_owned() {
         let hub = hub.clone();
@@ -78,7 +81,8 @@ fn spawn<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, hub: &Hub, slots
 }
 
 /// Bind the socket. Only root and members of `group` may connect.
-pub fn bind(path: &std::path::Path, group: &str) -> Result<tokio::net::UnixListener> {
+#[cfg(unix)]
+pub fn bind(path: &std::path::Path, group: &str) -> Result<Listener> {
     use anyhow::Context;
     use std::os::unix::fs::{PermissionsExt, chown};
     if let Some(dir) = path.parent() {
@@ -102,6 +106,7 @@ pub fn bind(path: &std::path::Path, group: &str) -> Result<tokio::net::UnixListe
     Ok(listener)
 }
 
+#[cfg(unix)]
 fn group_id(name: &str) -> Option<u32> {
     let text = std::fs::read_to_string("/etc/group").ok()?;
     text.lines().find_map(|l| {
@@ -110,7 +115,8 @@ fn group_id(name: &str) -> Option<u32> {
     })
 }
 
-pub async fn listen(listener: tokio::net::UnixListener, hub: Hub) -> Result<()> {
+#[cfg(unix)]
+pub async fn listen(listener: Listener, hub: Hub) -> Result<()> {
     let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
     loop {
         match listener.accept().await {

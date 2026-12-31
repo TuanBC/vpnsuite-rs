@@ -24,6 +24,12 @@ pub enum BackendEvent {
     CreateInterface {
         id: u64,
     },
+    /// Needs a tun device that lasts until the session ends, and that `owner` may
+    /// open without any privileges. Linux only. Waits for [`TunnelSession::ack`].
+    CreateTun {
+        id: u64,
+        owner: u32,
+    },
     /// The backend's own interface exists and must be up, without any routes, to
     /// reach the server. Waits for [`TunnelSession::ack`].
     BringUp {

@@ -8,6 +8,7 @@
 use base64::Engine as _;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 /// Directives that only affect the protocol, TLS or pushed network settings.
@@ -139,6 +140,31 @@ pub struct Remote {
     pub proto: String,
 }
 
+/// What a `remote` without its own port and protocol means.
+struct RemoteDefaults {
+    proto: String,
+    port: String,
+}
+
+impl RemoteDefaults {
+    fn remote(&self, tokens: &[String]) -> Option<Remote> {
+        Some(Remote {
+            host: tokens.get(1)?.clone(),
+            port: tokens.get(2).unwrap_or(&self.port).clone(),
+            proto: tokens.get(3).unwrap_or(&self.proto).clone(),
+        })
+    }
+
+    /// The defaults inside a `<connection>` block.
+    fn within(&self, entries: &[Vec<String>]) -> Self {
+        let get = |n: &str| entries.iter().find(|t| t[0] == n).and_then(|t| t.get(1));
+        Self {
+            proto: get("proto").unwrap_or(&self.proto).clone(),
+            port: get("rport").or(get("port")).unwrap_or(&self.port).clone(),
+        }
+    }
+}
+
 /// A profile reduced to directives that are safe for a privileged process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Profile {
@@ -147,7 +173,7 @@ pub struct Profile {
 
 /// Split a line the way OpenVPN does: whitespace separated, `"` and `'` quotes,
 /// backslash escapes outside single quotes, `#` or `;` starting a comment.
-fn tokenize(line: &str) -> Result<Vec<String>, ProfileError> {
+pub fn tokenize(line: &str) -> Result<Vec<String>, ProfileError> {
     let mut tokens = Vec::new();
     let mut current: Option<String> = None;
     let mut quote = None;
@@ -365,7 +391,8 @@ impl Profile {
         render_items(&self.items)
     }
 
-    fn directives(&self) -> impl Iterator<Item = &[String]> {
+    /// Top-level directives with their arguments, in order.
+    pub fn directives(&self) -> impl Iterator<Item = &[String]> {
         self.items.iter().filter_map(|i| match i {
             Item::Directive(t) => Some(t.as_slice()),
             _ => None,
@@ -386,29 +413,61 @@ impl Profile {
     }
 
     pub fn remotes(&self) -> Vec<Remote> {
-        let default_proto = self.value("proto").unwrap_or("udp").to_owned();
-        let default_port = self.value("rport").or(self.value("port")).unwrap_or("1194").to_owned();
-        let remote = |t: &[String], proto: &str, port: &str| {
-            Some(Remote {
-                host: t.get(1)?.clone(),
-                port: t.get(2).map_or(port, String::as_str).to_owned(),
-                proto: t.get(3).map_or(proto, String::as_str).to_owned(),
-            })
-        };
+        let defaults = self.remote_defaults();
         let mut out = Vec::new();
         for item in &self.items {
             match item {
-                Item::Directive(t) if t[0] == "remote" => out.extend(remote(t, &default_proto, &default_port)),
+                Item::Directive(t) if t[0] == "remote" => out.extend(defaults.remote(t)),
                 Item::Connection(entries) => {
-                    let get = |n: &str| entries.iter().find(|t| t[0] == n).and_then(|t| t.get(1)).map(String::as_str);
-                    let proto = get("proto").unwrap_or(&default_proto);
-                    let port = get("rport").or(get("port")).unwrap_or(&default_port);
-                    out.extend(entries.iter().filter(|t| t[0] == "remote").filter_map(|t| remote(t, proto, port)));
+                    let defaults = defaults.within(entries);
+                    out.extend(entries.iter().filter(|t| t[0] == "remote").filter_map(|t| defaults.remote(t)));
                 }
                 _ => {}
             }
         }
         out
+    }
+
+    fn remote_defaults(&self) -> RemoteDefaults {
+        RemoteDefaults {
+            proto: self.value("proto").unwrap_or("udp").to_owned(),
+            port: self.value("rport").or(self.value("port")).unwrap_or("1194").to_owned(),
+        }
+    }
+
+    /// A copy that names servers by address, for a helper that cannot look up
+    /// names itself, and leaves out the directives in `omit`. A server without
+    /// addresses disappears; one with several is listed once for each.
+    pub fn with_addresses(&self, omit: &[&str], addresses: impl Fn(&Remote) -> Vec<IpAddr>) -> Self {
+        let defaults = self.remote_defaults();
+        let expand = |tokens: &[String], defaults: &RemoteDefaults| -> Vec<Vec<String>> {
+            let found = defaults.remote(tokens).map(|r| addresses(&r)).unwrap_or_default();
+            let with = |ip: IpAddr| {
+                let mut tokens = tokens.to_vec();
+                tokens[1] = ip.to_string();
+                tokens
+            };
+            found.into_iter().map(with).collect()
+        };
+        let mut items = Vec::new();
+        for item in &self.items {
+            match item {
+                Item::Directive(t) if t[0] == "remote" => {
+                    items.extend(expand(t, &defaults).into_iter().map(Item::Directive));
+                }
+                Item::Directive(t) if omit.contains(&t[0].as_str()) => {}
+                Item::Connection(entries) => {
+                    let defaults = defaults.within(entries);
+                    let (remotes, rest): (Vec<_>, Vec<_>) = entries.iter().cloned().partition(|t| t[0] == "remote");
+                    for remote in remotes.iter().flat_map(|t| expand(t, &defaults)) {
+                        let kept = rest.iter().filter(|t| !omit.contains(&t[0].as_str())).cloned();
+                        items.push(Item::Connection(std::iter::once(remote).chain(kept).collect()));
+                    }
+                }
+                other => items.push(other.clone()),
+            }
+        }
+        Self { items }
     }
 
     pub fn needs_credentials(&self) -> bool {
@@ -477,6 +536,25 @@ mod tests {
         assert!(!p.render().contains("/tmp/x"));
         assert_eq!(w, ["ignored: up"]);
         assert_eq!(p.remotes()[1], Remote { host: "b".into(), port: "2".into(), proto: "tcp".into() });
+    }
+
+    #[test]
+    fn servers_are_replaced_by_their_addresses() {
+        let (p, _) = parse(
+            "route 10.0.0.0 255.0.0.0\n<connection>\nremote two 2 tcp\nconnect-timeout 5\nroute 1.1.1.1\n</connection>\n\
+             <connection>\nremote gone\n</connection>\n",
+        );
+        let resolved = p.with_addresses(&["route"], |r| match r.host.as_str() {
+            "vpn.example.com" => vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()],
+            "two" => vec!["192.0.2.2".parse().unwrap()],
+            _ => vec![],
+        });
+        assert_eq!(
+            resolved.render(),
+            "client\nproto udp\nremote 192.0.2.1 1194\nremote 2001:db8::1 1194\n<ca>\nCERT\n</ca>\n\
+             <connection>\nremote 192.0.2.2 2 tcp\nconnect-timeout 5\n</connection>\n"
+        );
+        assert_eq!(resolved.remotes()[2].proto, "tcp");
     }
 
     #[test]

@@ -78,9 +78,7 @@ fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
 
 impl Store {
     pub fn open(dir: PathBuf) -> Result<Self> {
-        std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-        #[cfg(unix)]
-        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        crate::platform::make_private(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
         Ok(Self { dir })
     }
 

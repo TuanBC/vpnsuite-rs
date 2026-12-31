@@ -5,6 +5,7 @@
 //! network changes can overlap.
 
 use crate::logs::{Logs, classify};
+use crate::platform::{self, System, boot_clock};
 use crate::store::{Profile, Store};
 use crate::telemetry::{self, Telemetry};
 use anyhow::{Context, Result, bail};
@@ -13,9 +14,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use vpnsuite_backend::{BackendEvent, EventSink, Progress, TunnelSession};
-use vpnsuite_backend_openvpn::{OpenVpn, Options as OpenVpnOptions};
+#[cfg(unix)]
+use vpnsuite_backend_openvpn::engine::{self, OpenVpn};
+use vpnsuite_backend_openvpn::management::{self, OpenVpn2};
 use vpnsuite_backend_wireguard::{Options as WireGuardOptions, WireGuard};
-use vpnsuite_core_net::{NetManager, NetworkChange, SystemBackend, TunnelConfig};
+use vpnsuite_core_net::{NetManager, NetworkChange, TunnelConfig};
 use vpnsuite_protocol::{
     Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_PAUSE_SECS, PROTOCOL_VERSION,
     ProfileInfo, Reply, SessionDetails, Severity, State, Status,
@@ -62,16 +65,39 @@ struct Session {
     next_network_check: Instant,
 }
 
+/// The program that speaks OpenVPN.
+pub enum OpenVpnDriver {
+    #[cfg(unix)]
+    Core3(engine::Options),
+    Management(management::Options),
+}
+
 /// Helpers the backends start.
 pub struct Programs {
-    pub openvpn: OpenVpnOptions,
+    pub openvpn: OpenVpnDriver,
     pub wireguard: WireGuardOptions,
 }
 
+impl Programs {
+    fn dev(&self, profile: &Profile) -> &str {
+        match (profile, &self.openvpn) {
+            #[cfg(unix)]
+            (Profile::OpenVpn(_), OpenVpnDriver::Core3(o)) => &o.dev,
+            (Profile::OpenVpn(_), OpenVpnDriver::Management(o)) => &o.dev,
+            (Profile::WireGuard(_), _) => &self.wireguard.dev,
+        }
+    }
+}
+
+/// Makes a network manager for the tunnel interface with this name.
+pub type OpenNet = Box<dyn Fn(&str) -> Result<NetManager<System>>>;
+
 pub struct Controller {
-    net: NetManager<SystemBackend>,
+    net: NetManager<System>,
+    open_net: OpenNet,
     store: Store,
     programs: Programs,
+    /// The tunnel interface that `net` works with.
     dev: String,
     tx: mpsc::UnboundedSender<Msg>,
     events: broadcast::Sender<Event>,
@@ -91,23 +117,18 @@ fn unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
-/// Time since boot, including time spent asleep, unaffected by clock changes.
-fn boot_clock() -> Duration {
-    let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
-    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
-}
-
 impl Controller {
     pub fn new(
-        net: NetManager<SystemBackend>,
+        open_net: OpenNet,
         store: Store,
         programs: Programs,
         dev: String,
         tx: mpsc::UnboundedSender<Msg>,
         events: broadcast::Sender<Event>,
-    ) -> Self {
-        Self {
-            net,
+    ) -> Result<Self> {
+        Ok(Self {
+            net: open_net(&dev)?,
+            open_net,
             store,
             programs,
             dev,
@@ -123,7 +144,7 @@ impl Controller {
             published: Status { protocol: PROTOCOL_VERSION, ..Status::default() },
             next_tick: Instant::now(),
             shutting_down: false,
-        }
+        })
     }
 
     pub fn log(&mut self, severity: Severity, text: &str) {
@@ -289,6 +310,12 @@ impl Controller {
             bail!("this profile needs a username and password");
         }
         self.net.recover().context("cannot clean up after the previous session")?;
+        let dev = self.programs.dev(&profile);
+        if dev != self.dev {
+            // The journal is empty now, so nothing is lost by starting over.
+            self.net = (self.open_net)(dev)?;
+            self.dev = dev.to_owned();
+        }
 
         self.last_error = None;
         self.auth_failed = false;
@@ -300,9 +327,13 @@ impl Controller {
         let tx = self.tx.clone();
         let events: EventSink = Arc::new(move |event| drop(tx.send(Msg::Backend { session: id, event })));
         let backend: Box<dyn TunnelSession> = match profile {
-            Profile::OpenVpn(profile) => {
-                Box::new(OpenVpn::start(&self.programs.openvpn, &profile, &credentials, events)?)
-            }
+            Profile::OpenVpn(profile) => match &self.programs.openvpn {
+                #[cfg(unix)]
+                OpenVpnDriver::Core3(options) => Box::new(OpenVpn::start(options, &profile, &credentials, events)?),
+                OpenVpnDriver::Management(options) => {
+                    Box::new(OpenVpn2::start(options.clone(), profile, credentials, events))
+                }
+            },
             Profile::WireGuard(config) => Box::new(WireGuard::start(config, self.programs.wireguard.clone(), events)?),
         };
         let now = Instant::now();
@@ -401,6 +432,10 @@ impl Controller {
                 if let Err(e) = result {
                     self.log(Severity::Info, &format!("No WireGuard in this kernel: {e:#}"));
                 }
+            }
+            BackendEvent::CreateTun { id, owner } => {
+                let result = platform::create_tun(&mut self.net, owner);
+                self.answer(id, result);
             }
             BackendEvent::BringUp { id, config } => {
                 let result = self.net.configure_interface(&config);

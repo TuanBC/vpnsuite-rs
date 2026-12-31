@@ -53,6 +53,8 @@ write_server_conf() {
         echo 'push "dhcp-option DNS 10.8.0.1"'
         echo "keepalive 2 8"
         echo "verify-client-cert require"
+        # One more pushed option, to test a server that changes its settings.
+        [[ -z ${LAB_EXTRA_PUSH:-} ]] || echo "push \"$LAB_EXTRA_PUSH\""
         ;;
       legacy)
         echo "data-ciphers AES-128-CBC"
