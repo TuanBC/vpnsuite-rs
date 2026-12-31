@@ -20,6 +20,12 @@ client:
 sudo VPN_PASSWORD=... target/debug/examples/connect build/ovpn3-engine office.ovpn alice
 ```
 
+A `<pkcs12>` block in the profile (the bundle in base64) is read by the helper; its passphrase goes in
+`Config::key_passphrase`.
+
+One-time codes work: give the answer to `static-challenge` in `Config::response`, and handle `Event::Challenge` for what the
+server asks (`CRV1` and `CR_TEXT`). With `concat`, append it to the password and set `Config::password_has_code`.
+
 ## Build the program
 
 It needs a checkout of OpenVPN 3 Core 3.11.9 and, on Ubuntu 24.04: `cmake ninja-build g++ libasio-dev libssl-dev liblz4-dev
@@ -34,7 +40,7 @@ Install it so that ordinary users cannot change it, because it starts as root.
 
 ## Not supported
 
-Bridged (tap) and static-key profiles, `fragment`, one-time codes, signing in with a browser, external certificate stores,
+Bridged (tap) and static-key profiles, `fragment`, signing in with a browser, external certificate stores,
 and data channel offload.
 
 ## Licence

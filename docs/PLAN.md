@@ -72,8 +72,23 @@ a new connection.
 | Windows: service, named pipe, OpenVPN 3 engine, WireGuardNT | **built**, never run on Windows. Under Wine the pipe works, and the engine runs a complete session with a real server through a stand-in for `wintun.dll` (`tests/windows-engine/run.sh`) |
 | Windows: installer, CI job | written, never built or run. `tests/windows-package.ps1` checks an installation |
 
-Known gaps: the UI uses about 30 MB of memory, above the 9–17 MB goal. One-time codes, browser sign-in, proxies, tap and
-PKCS#12 are not supported.
+Known gaps: the UI uses about 30 MB of memory, above the 9–17 MB goal. Browser sign-in, proxies and tap are not
+supported.
+
+One-time codes (`static-challenge`, the dynamic challenge `CRV1`, and `CR_TEXT` questions during sign-in) are **built**. On
+2026-12-31 the daemon, `vpnctl` and the engine passed a session of each kind with an OpenVPN 2.6 server, run by hand on
+Linux, and the app's dialogs were checked against a stand-in for the daemon. With `static-challenge ... concat` the code is
+part of the password; the engine does not let OpenVPN 3 send it again when the server refuses its session token (checked by
+hand with the engine alone against an OpenVPN 2.6 server with `auth-gen-token`). **Open:** a group in
+`tests/integration.sh`.
+
+PKCS#12 bundles are **built**. The client puts the file into the profile as `<pkcs12>`, and the engine helper, which has no
+privileges, turns it into PEM in memory. Checked by hand on 2026-12-31 with bundles from OpenSSL 3 (AES, and RC2 with
+`-legacy`) against an OpenVPN 2.6 server; the AES one also with the Windows build under Wine. The MinGW build used under Wine
+has OpenSSL without the legacy provider, so it cannot read RC2 bundles. The released engine is built with MSVC and vcpkg,
+whose static OpenSSL has that provider built in, going by its build files: RC2 bundles should work there, but that is not
+built or tested here. **Open:** a group in `tests/integration.sh`; a bundle with
+intermediate certificates.
 
 ### Old OpenVPN profiles
 
@@ -82,6 +97,10 @@ and TLS 1.2 work, and so does compression: we accept compressed data but never c
 reveal its content. Blowfish (`BF-CBC`), 3DES and the like stay unsupported (owner's decision, 2026-12-31): importing such a
 profile warns, connecting works if the server also offers AES, and otherwise the reason is given. `fragment`, bridged (tap)
 and static-key profiles are refused at import with the reason. The group `old` in `tests/integration.sh` covers this.
+
+OpenVPN 3 does not enforce `ns-cert-type`: it also accepts a certificate without the Netscape type. A profile whose only
+server check this is, is refused at import; beside `remote-cert-tls`, `verify-x509-name` or the like it is left out with a
+warning (unit tests). Old PKIs that need it have to name the server with `verify-x509-name`.
 
 ### Security checks
 

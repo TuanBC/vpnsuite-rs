@@ -6,6 +6,7 @@
 
 use crate::logs::{Logs, classify};
 use crate::platform::boot_clock;
+use crate::question::{ANSWER_TIME, Question};
 use crate::store::{Profile, Store};
 use crate::telemetry::{self, Telemetry};
 use anyhow::{Context, Result, bail};
@@ -123,6 +124,7 @@ pub struct Controller<B: Backend> {
     session: Option<Session>,
     /// The profile of a session that ended by itself. Its traffic is refused.
     blocked: Option<ProfileInfo>,
+    question: Option<Question>,
     /// Log lines from the session that are waiting to be processed.
     waiting_logs: Arc<AtomicUsize>,
     sessions_started: u64,
@@ -158,6 +160,7 @@ impl<B: Backend> Controller<B> {
             events,
             session: None,
             blocked: None,
+            question: None,
             waiting_logs: Arc::default(),
             sessions_started: 0,
             last_error: None,
@@ -335,6 +338,15 @@ impl<B: Backend> Controller<B> {
                 self.disconnect()?;
                 Reply::Ok
             }
+            Command::Respond { response } => {
+                let Some(s) = self.session.as_mut().filter(|s| s.stopping.is_none()) else { bail!("not connecting") };
+                if self.question.take_if(|q| q.is_live()).is_none() {
+                    bail!("the server is not asking anything");
+                }
+                s.backend.respond(&response);
+                s.started = Instant::now();
+                Reply::Ok
+            }
             Command::Pause { duration_secs, dormant } => {
                 self.pause(duration_secs, dormant)?;
                 Reply::Ok
@@ -356,13 +368,19 @@ impl<B: Backend> Controller<B> {
         let _ = self.events.send(Event::Profiles(self.store.list()));
     }
 
-    fn connect(&mut self, profile_id: &str, credentials: Credentials) -> Result<()> {
+    fn connect(&mut self, profile_id: &str, mut credentials: Credentials) -> Result<()> {
         if self.session.is_some() {
             bail!("a session is already active; disconnect first");
         }
         let (info, profile) = self.store.load(profile_id)?;
         if info.needs_credentials && credentials.username.is_empty() {
             bail!("this profile needs a username and password");
+        }
+        if info.static_challenge.is_some() && credentials.response.is_none() {
+            bail!("this profile needs a one-time code");
+        }
+        if let Some(question) = self.question.take() {
+            question.answer_with(profile_id, &mut credentials);
         }
         // Only Pause and Disconnect open direct access, so a new attempt from
         // Blocked keeps traffic held until its tunnel carries it.
@@ -461,6 +479,7 @@ impl<B: Backend> Controller<B> {
     }
 
     fn disconnect(&mut self) -> Result<()> {
+        self.question = None;
         if let Some(s) = &mut self.session {
             s.wanted = true;
             self.stop();
@@ -614,6 +633,7 @@ impl<B: Backend> Controller<B> {
                 }
                 let Some(s) = &mut self.session else { return };
                 s.up = true;
+                self.question = None;
                 s.connected.get_or_insert_with(Instant::now);
                 s.detail.clear();
                 s.details.endpoint = Some(printable(&endpoint));
@@ -626,6 +646,9 @@ impl<B: Backend> Controller<B> {
             }
             BackendEvent::Progress(step) => {
                 s.up = false;
+                if step == Progress::Retrying {
+                    self.question.take_if(|q| q.is_live());
+                }
                 s.detail = match step {
                     Progress::Resolving => "Looking up the server",
                     Progress::Contacting => "Contacting the server",
@@ -639,6 +662,13 @@ impl<B: Backend> Controller<B> {
             BackendEvent::Fatal(failure) => {
                 s.auth_failed |= failure.credentials;
                 self.fail(&failure.message);
+            }
+            BackendEvent::Challenge { question, cookie } => {
+                if cookie.is_none() {
+                    s.started = Instant::now() + ANSWER_TIME;
+                }
+                self.question = Some(Question::new(&s.profile.id, question, cookie));
+                self.log(Severity::Info, "The server asks for more to sign you in");
             }
             BackendEvent::Stats(stats) => self.telemetry.update(stats),
             BackendEvent::Exit(reason) => self.finished(reason),
@@ -656,6 +686,7 @@ impl<B: Backend> Controller<B> {
 
     fn finished(&mut self, reason: Option<String>) {
         let Some(s) = self.session.take() else { return };
+        self.question.take_if(|q| q.is_live() || s.wanted);
         self.last_error = s.error.or(if s.stopping.is_some() { None } else { reason });
         self.auth_failed = s.auth_failed;
         if let Some(e) = self.last_error.clone() {
@@ -707,6 +738,12 @@ impl<B: Backend> Controller<B> {
             protocol: PROTOCOL_VERSION,
             last_error: self.last_error.as_deref().map(printable),
             auth_failed: self.auth_failed,
+            // A question that ends the session is asked once it has ended.
+            challenge: self
+                .question
+                .as_ref()
+                .filter(|q| q.is_live() || self.session.is_none())
+                .map(|q| q.challenge.clone()),
             ..Status::default()
         };
         let Some(s) = &self.session else {

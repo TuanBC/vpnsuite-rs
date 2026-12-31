@@ -7,6 +7,8 @@ export struct ProfileRow {
     server: string,
     needs-credentials: bool,
     needs-passphrase: bool,
+    // Why the profile is less safe than usual; empty if it is not
+    weakness: string,
 }
 
 export struct DetailRow { label: string, value: string }
@@ -26,6 +28,7 @@ export global AppState {
     in property <string> profile-name;
     in property <string> profile-server;
     in property <string> profile-kind;
+    in property <string> profile-weakness;
     // WireGuard can fall silent while paused
     out property <bool> can-be-dormant: profile-kind == "WireGuard";
     in-out property <bool> dormant;
@@ -61,6 +64,16 @@ export global AppState {
     in-out property <string> passphrase;
     in-out property <bool> remember;
     in property <string> asking-error;
+    // A further question, such as for a one-time code, in the server's or
+    // profile's words
+    in property <bool> asking-code;
+    in property <string> code-question;
+    in property <bool> code-echo;
+    in-out property <string> code;
+    // The server waits for this answer alone
+    in property <bool> code-only;
+    // Not needed to answer a question that ended the session
+    in property <bool> ask-password: true;
 
     callback connect(ProfileRow);
     callback submit-credentials();

@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 vpnsuite-core-net.workspace = true
+vpnsuite-protocol.workspace = true
 
 [lints]
 workspace = true

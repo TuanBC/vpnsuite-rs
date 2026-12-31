@@ -6,6 +6,7 @@ mod logs;
 #[cfg_attr(unix, path = "linux.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
 mod platform;
+mod question;
 mod store;
 mod telemetry;
 

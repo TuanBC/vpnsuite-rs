@@ -65,6 +65,16 @@ pub struct Config {
     pub profile: Zeroizing<String>,
     pub username: String,
     pub password: Zeroizing<String>,
+    /// The answer to the profile's `static-challenge`, or, with
+    /// `challenge_cookie`, to the server's question. It is used once.
+    pub response: Zeroizing<String>,
+    /// The password includes a one-time code, as with `static-challenge ... concat`.
+    /// Once the server has given out a session token, the password is then never
+    /// sent again: if the token is no longer accepted, the session ends with "sign
+    /// in again" instead.
+    pub password_has_code: bool,
+    /// From [`Event::Challenge`] of the session that ended with a question.
+    pub challenge_cookie: Zeroizing<String>,
     /// For an encrypted private key.
     pub key_passphrase: Zeroizing<String>,
     /// How to introduce your program to the server: "name version". By default the
@@ -90,6 +100,16 @@ pub enum Event {
     Step(Step),
     /// The session ends soon, for this reason.
     Fatal(Failure),
+    /// The server wants an answer from the user, such as a one-time code.
+    Challenge {
+        /// The server's words.
+        text: String,
+        /// Whether the answer may be shown while it is typed.
+        echo: bool,
+        /// `None`: answer with [`Engine::respond`]. Otherwise this session ends
+        /// now; start a new one with the answer and this in [`Config`].
+        cookie: Option<Cookie>,
+    },
     /// About to contact this server. Waits for [`Engine::ack`]; `false` refuses.
     Protect {
         id: u64,
@@ -118,6 +138,23 @@ pub enum Event {
     },
     /// The last event. `Some` if the session ended by itself with an error.
     Exit(Option<String>),
+}
+
+/// What the server needs to match an answer to its question (`CRV1`). Treat it
+/// like a password.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Cookie(Zeroizing<String>);
+
+impl Cookie {
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Cookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cookie(..)")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,7 +264,7 @@ impl Engine {
         let session = Self { requests, process, pid };
         let mut profile = config.profile.clone();
         let has = |tag: &str| profile.lines().any(|l| l.trim_start().starts_with(tag));
-        if !has("<cert>") && !has("<key>") {
+        if !has("<cert>") && !has("<key>") && !has("<pkcs12>") {
             // Otherwise the core expects an external certificate store.
             profile.push_str("\nsetenv CLIENT_CERT 0\n");
         }
@@ -238,6 +275,9 @@ impl Engine {
             "config": *profile,
             "username": config.username,
             "password": *config.password,
+            "response": *config.response,
+            "password_has_code": config.password_has_code,
+            "cookie": *config.challenge_cookie,
             "key_passphrase": *config.key_passphrase,
             "allow_legacy_ciphers": config.allow_legacy_ciphers,
         }));
@@ -251,6 +291,11 @@ impl Engine {
     /// Answer an event that waits.
     pub fn ack(&self, id: u64, ok: bool) {
         self.send(&serde_json::json!({"cmd": "ack", "id": id, "ok": ok}));
+    }
+
+    /// Answer an [`Event::Challenge`] that came without a cookie.
+    pub fn respond(&self, answer: &str) {
+        self.send(&serde_json::json!({"cmd": "respond", "text": answer}));
     }
 
     /// The network changed: contact the server again.
@@ -442,6 +487,23 @@ fn log(text: String) -> Vec<Event> {
     events
 }
 
+/// A question that fails the session: `CRV1:FLAGS:STATE:USER:TEXT`. The whole of
+/// it goes back with the answer.
+fn dynamic_challenge(cookie: &str) -> Option<Event> {
+    let mut fields = cookie.splitn(5, ':');
+    let ("CRV1", flags) = (fields.next()?, fields.next()?) else { return None };
+    let text = fields.nth(2)?.to_owned();
+    let echo = flags.split(',').any(|f| f == "E");
+    Some(Event::Challenge { text, echo, cookie: Some(Cookie(Zeroizing::new(cookie.to_owned()))) })
+}
+
+/// A question during sign-in, while the server waits: `CR_TEXT:FLAGS:TEXT`.
+fn text_challenge(info: &str) -> Option<Event> {
+    let (flags, text) = info.strip_prefix("CR_TEXT:")?.split_once(':')?;
+    let echo = flags.split(',').any(|f| f == "E");
+    Some(Event::Challenge { text: text.to_owned(), echo, cookie: None })
+}
+
 fn progress(name: &str, info: &str, fatal: bool) -> Vec<Event> {
     let step = match name {
         "RESOLVE" => Some(Step::Resolving),
@@ -452,9 +514,17 @@ fn progress(name: &str, info: &str, fatal: bool) -> Vec<Event> {
         "RECONNECTING" => Some(Step::Retrying),
         _ => None,
     };
-    let text = if info.is_empty() { name.to_owned() } else { format!("{name}: {info}") };
+    // The info of a dynamic challenge is the cookie, which must not be logged.
+    let secret = name == "DYNAMIC_CHALLENGE";
+    let text = if info.is_empty() || secret { name.to_owned() } else { format!("{name}: {info}") };
     let mut events = vec![Event::Log(text)];
     events.extend(step.map(Event::Step));
+    if name == "INFO" {
+        events.extend(text_challenge(info));
+    }
+    let challenge = if secret { dynamic_challenge(info) } else { None };
+    let asked = challenge.is_some();
+    events.extend(challenge);
     if name == "INFO" && (info.starts_with("OPEN_URL") || info.starts_with("WEB_AUTH")) {
         let message = "This server requires signing in with a browser, which is not supported yet".into();
         events.push(Event::Fatal(Failure { message, credentials: false }));
@@ -470,14 +540,17 @@ fn progress(name: &str, info: &str, fatal: bool) -> Vec<Event> {
                 false,
             ),
             "AUTH_FAILED" => ("The server rejected the username or password".to_owned(), true),
+            "PKCS12_PASSPHRASE" => ("The passphrase of the PKCS#12 bundle is wrong".to_owned(), true),
             // Only happens with `auth-nocache`, set by the profile or the server.
             "NEED_CREDS" => (
                 "The connection was lost, and this VPN does not allow keeping the password. Sign in again.".to_owned(),
                 true,
             ),
-            "DYNAMIC_CHALLENGE" => {
-                ("This server asks for a one-time code, which is not supported yet".to_owned(), false)
-            }
+            "DYNAMIC_CHALLENGE" if asked => ("The server asks for more to sign you in".to_owned(), false),
+            "DYNAMIC_CHALLENGE" => ("The server's request for a one-time code cannot be read".to_owned(), false),
+            // The server no longer accepts the token it gave out, and asking
+            // again needs the user, for example for a new code.
+            "SESSION_EXPIRED" => ("The sign-in has expired. Sign in again.".to_owned(), true),
             _ if info.is_empty() => (readable, false),
             _ => (format!("{readable}: {info}"), false),
         };
@@ -554,6 +627,33 @@ mod tests {
     }
 
     #[test]
+    fn questions_of_the_server_are_passed_on() {
+        // "alice" in base64.
+        let cookie = "CRV1:R,E:state-id:YWxpY2U=:Code: from your app";
+        let events = progress("DYNAMIC_CHALLENGE", cookie, true);
+        let [Event::Log(log), Event::Challenge { text, echo: true, cookie: Some(c) }, Event::Fatal(f)] = &events[..]
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!((log.as_str(), text.as_str(), c.expose()), ("DYNAMIC_CHALLENGE", "Code: from your app", cookie));
+        assert!(!f.credentials && !format!("{events:?}").contains("state-id"));
+        for broken in ["CRV1:R:s", "SCRV1:a:b:c:d", ""] {
+            let events = progress("DYNAMIC_CHALLENGE", broken, true);
+            assert!(matches!(&events[..], [Event::Log(_), Event::Fatal(_)]), "{events:?}");
+        }
+        let events = progress("INFO", "CR_TEXT:R:Enter the code: now", false);
+        assert!(matches!(&events[..], [Event::Log(_), Event::Challenge { text, echo: false, cookie: None }]
+            if text == "Enter the code: now"));
+        for other in ["CR_TEXT:R", "WARNING: x"] {
+            assert_eq!(progress("INFO", other, false).len(), 1, "{other}");
+        }
+        // Only the server's messages may ask, not any event that carries text.
+        assert_eq!(progress("WARNING", "CR_TEXT:R:x", false).len(), 1);
+        let expired = progress("SESSION_EXPIRED", "", true);
+        assert!(expired.iter().any(|e| matches!(e, Event::Fatal(f) if f.credentials)));
+    }
+
+    #[test]
     fn unstructured_output_becomes_a_log_line() {
         assert!(matches!(&parse("terminate called")[..], [Event::Log(l)] if l == "terminate called"));
         assert!(parse("").is_empty());
@@ -568,6 +668,7 @@ mod tests {
             })
         };
         assert!(failure("AUTH_FAILED").unwrap().credentials);
+        assert!(failure("PKCS12_PASSPHRASE").unwrap().credentials);
         let cipher = progress("AUTH_FAILED", "Data channel cipher negotiation failed (no shared cipher)", true);
         assert!(
             cipher.iter().any(|e| matches!(e, Event::Fatal(f) if !f.credentials && f.message.contains("outdated")))
