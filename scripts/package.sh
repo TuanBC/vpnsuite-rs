@@ -5,7 +5,8 @@
 #   scripts/package.sh [nightly]
 #
 # Needs the engine sources (scripts/fetch-openvpn3-core.sh) and Trivy
-# (scripts/security-scan.sh trivy).
+# (scripts/security-scan.sh trivy). The programs record the crates they were built
+# from (cargo-auditable), so that scanners can tell what is inside a binary.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
@@ -15,20 +16,29 @@ out=dist/release
 rm -rf "$out"
 mkdir -p "$out"
 
+scripts/build-tools.sh
+export PATH="$PWD/target/tools:$PATH"
 cmake -S engine -B engine/build/engine -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build engine/build/engine
-cargo build --locked --release --workspace
-cargo build --locked --release -p ovpn-engine --example connect # tested like the rest
-OUT_DIR="$out" VERSION="$VPNSUITE_VERSION" packaging/linux/build-deb.sh
+cargo auditable build --locked --release --workspace
+cargo auditable build --locked --release -p ovpn-engine --example connect # tested like the rest
+TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}" OUT_DIR="$out" VERSION="$VPNSUITE_VERSION" packaging/linux/build-deb.sh
 rm -rf "$out"/stage-*
 
-# Trivy lists the Rust crates. OpenVPN 3 Core is built from source and unknown to it.
+# Trivy lists the Rust crates. OpenVPN 3 Core is built from source and unknown to it,
+# as are the header-only libraries in the engine. The libraries it loads are packages
+# of the system, which the .deb depends on.
 core="$(sed -n 's|^readonly CORE_TAG="release/\(.*\)"|\1|p' scripts/fetch-openvpn3-core.sh)"
+asio="$(dpkg-query -W -f='${Version}' libasio-dev)"
+xxhash="$(dpkg-query -W -f='${Version}' libxxhash-dev)"
 target/tools/trivy fs --quiet --format cyclonedx --skip-dirs target --skip-dirs dist --skip-dirs engine/third_party . |
-    jq --arg core "$core" --arg version "$VPNSUITE_VERSION" '
+    jq --arg core "$core" --arg version "$VPNSUITE_VERSION" --arg asio "$asio" --arg xxhash "$xxhash" '
+        def header($name; $version; $licence): {type: "library", name: $name, version: $version,
+            "bom-ref": $name, purl: "pkg:deb/ubuntu/\($name)@\($version)", licenses: [{license: {id: $licence}}]};
         .metadata.component.name = "vpnsuite" | .metadata.component.version = $version
         | .components += [{type: "library", name: "openvpn3-core", version: $core, "bom-ref": "openvpn3-core",
-            cpe: "cpe:2.3:a:openvpn:openvpn_3:\($core):*:*:*:*:*:*:*", licenses: [{license: {id: "MPL-2.0"}}]}]
+            cpe: "cpe:2.3:a:openvpn:openvpn_3:\($core):*:*:*:*:*:*:*", licenses: [{license: {id: "MPL-2.0"}}]},
+            header("libasio-dev"; $asio; "BSL-1.0"), header("libxxhash-dev"; $xxhash; "BSD-2-Clause")]
     ' >"$out/vpnsuite_${VPNSUITE_VERSION}.cdx.json"
 
 (cd "$out" && sha256sum -- * >SHA256SUMS)

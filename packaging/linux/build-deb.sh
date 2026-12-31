@@ -54,16 +54,32 @@ mkdir -p "$STAGE/DEBIAN" \
 install -m 0755 "$REL_DIR/vpn-daemon" "$STAGE/usr/libexec/$PKG/vpn-daemon"
 install -m 0755 "$REL_DIR/wg-userspace" "$STAGE/usr/libexec/$PKG/wg-userspace"
 install -m 0755 "$ENGINE_BIN" "$STAGE/usr/libexec/$PKG/ovpn3-engine"
+strip --strip-unneeded "$STAGE/usr/libexec/$PKG/ovpn3-engine" # cargo strips the others
 install -m 0755 "$REL_DIR/vpn-gui" "$STAGE/usr/bin/vpn-gui"
 install -m 0755 "$REL_DIR/vpnctl" "$STAGE/usr/bin/vpnctl"
 install -m 0644 "$SCRIPT_DIR/$PKG.service" "$STAGE/lib/systemd/system/$PKG.service"
 install -m 0644 "$SCRIPT_DIR/$PKG.desktop" "$STAGE/usr/share/applications/$PKG.desktop"
 install -m 0644 "$SCRIPT_DIR/$PKG.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/$PKG.svg"
 
-mkdir -p "$STAGE/usr/share/doc/$PKG"
-cat "$REPO_DIR/LICENSE-EXCEPTION.md" "$REPO_DIR/LICENSE" >"$STAGE/usr/share/doc/$PKG/copyright"
+mkdir -p "$STAGE/usr/share/doc/$PKG" "$STAGE/usr/share/lintian/overrides"
+# Debian systems have the text of the GPL; packages refer to it.
+{
+    printf 'VPN Suite is licensed under GPL-3.0-only, with the additional permission below.\n'
+    printf 'The text of the GPL is in /usr/share/common-licenses/GPL-3.\n\n'
+    cat "$REPO_DIR/LICENSE-EXCEPTION.md"
+} >"$STAGE/usr/share/doc/$PKG/copyright"
 chmod 0644 "$STAGE/usr/share/doc/$PKG/copyright"
+# Debian wants a changelog of its own form; ours comes with it.
+printf '%s (%s) stable; urgency=medium\n\n  * See CHANGELOG.md.gz.\n\n -- The vpnsuite authors <root@localhost>  %s\n' \
+    "$PKG" "$VERSION" "$(date -R)" | gzip -9n >"$STAGE/usr/share/doc/$PKG/changelog.gz"
+gzip -9nc "$REPO_DIR/CHANGELOG.md" >"$STAGE/usr/share/doc/$PKG/CHANGELOG.md.gz"
+chmod 0644 "$STAGE/usr/share/doc/$PKG/changelog.gz" "$STAGE/usr/share/doc/$PKG/CHANGELOG.md.gz"
+install -m 0644 "$SCRIPT_DIR/$PKG.lintian-overrides" "$STAGE/usr/share/lintian/overrides/$PKG"
 install -m 0644 "$REPO_DIR/engine/LICENSE" "$STAGE/usr/share/doc/$PKG/ovpn3-engine-LICENSE"
+# The licences of the libraries inside the programs.
+"$REPO_DIR/scripts/notices.sh" "$STAGE/usr/share/doc/$PKG/THIRD-PARTY-NOTICES" linux
+gzip -9n "$STAGE/usr/share/doc/$PKG/THIRD-PARTY-NOTICES"
+chmod 0644 "$STAGE/usr/share/doc/$PKG/THIRD-PARTY-NOTICES.gz"
 
 # Linked libraries, found by dpkg-shlibdeps. It insists on a debian/control file.
 SHLIBS=$(mktemp -d)

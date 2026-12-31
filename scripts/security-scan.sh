@@ -6,6 +6,9 @@
 # Source checks: inventory package semgrep trivy secrets dependencies workflows cpp shell core
 # After a build:  binaries   hardening of the release programs
 #                 clang      Clang's static analyzer on the engine
+#                 auditable  the programs record their crates, and none is vulnerable
+# After packaging: sbom      scan the bills of materials, including the C libraries
+#                            (SBOMS="FILE..." chooses others than those in dist)
 #
 # Only free and open-source tools.
 #
@@ -125,9 +128,13 @@ check_semgrep() {
     echo "semgrep: $(jq '.paths.scanned | length' "$report") files, no findings"
 }
 
-check_trivy() {
+download_trivy() {
     download trivy c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 \
         "$github/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz"
+}
+
+check_trivy() {
+    download_trivy
     local skip=(--skip-dirs target --skip-dirs dist --skip-dirs engine/build --skip-dirs engine/third_party)
     trivy fs --quiet --scanners vuln,misconfig,secret --list-all-pkgs --format json --output "$reports/trivy.json" \
         "${skip[@]}" .
@@ -207,6 +214,59 @@ check_binaries() {
             grep -q __stack_chk_fail <<<"$info" || fail "$file: no stack protector"
         fi
         echo "$file: hardened"
+    done
+}
+
+# The programs that ship: what scanners read from them, and whether it is safe.
+check_auditable() {
+    download_trivy
+    local dir name report="$reports/binaries.json"
+    dir="$(mktemp -d)"
+    for name in vpn-daemon vpn-gui vpnctl wg-userspace; do
+        cp "target/release/$name" "$dir/" || fail "target/release/$name is not built"
+    done
+    trivy rootfs --quiet --scanners vuln --list-all-pkgs --format json --output "$report" "$dir"
+    rm -rf "$dir"
+    for name in vpn-daemon vpn-gui vpnctl wg-userspace; do
+        jq -e --arg name "$name" 'any(.Results[]?; .Target == $name and (.Packages | length) > 10)' "$report" >/dev/null ||
+            fail "$name does not record its crates: build it as scripts/package.sh does"
+    done
+    trivy convert --quiet --format table --exit-code 1 "$report" || fail "trivy reported findings"
+    echo "$(jq '[.Results[].Packages[]? | "\(.Name) \(.Version)"] | unique | length' "$report") crates recorded in the programs"
+}
+
+# Bills of materials, which also name the C libraries that no other check sees:
+# OpenSSL and others linked into the Windows engine. Matched by CPE.
+check_sbom() {
+    download grype f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538 \
+        "$github/anchore/grype/releases/download/v0.122.1/grype_0.122.1_linux_amd64.tar.gz"
+    export GRYPE_CHECK_FOR_APP_UPDATE=false GRYPE_DB_CACHE_DIR="$tools/grype-db"
+    local files=() file report
+    if [[ -n "${SBOMS:-}" ]]; then
+        read -ra files <<<"$SBOMS"
+    else
+        for file in dist/release/*.cdx.json dist/release-windows/*.cdx.json; do
+            [[ -f "$file" ]] && files+=("$file")
+        done
+    fi
+    ((${#files[@]})) || fail "no SBOM to scan"
+
+    # A library with known holes, planted: if it is not found, nothing would be.
+    local canary="$reports/canary.cdx.json"
+    jq -n '{bomFormat: "CycloneDX", specVersion: "1.6", version: 1, components: [{type: "library", name: "openssl",
+        version: "3.0.0", "bom-ref": "openssl", cpe: "cpe:2.3:a:openssl:openssl:3.0.0:*:*:*:*:*:*:*"}]}' >"$canary"
+    grype "sbom:$canary" -q -o json | jq -e '.matches | length > 0' >/dev/null ||
+        fail "grype does not find the planted old OpenSSL"
+
+    for file in "${files[@]}"; do
+        jq -e '.components | length > 100' "$file" >/dev/null || fail "$file: not the SBOM of this program"
+        report="$reports/grype-$(basename "$file")"
+        grype "sbom:$file" -q -o json >"$report" || fail "grype could not scan $file"
+        jq -e '.matches | length == 0' "$report" >/dev/null || {
+            jq -r '.matches[] | "\(.artifact.name) \(.artifact.version): \(.vulnerability.id) \(.vulnerability.severity)"' "$report"
+            fail "$file has known vulnerabilities"
+        }
+        echo "$file: $(jq '.components | length' "$file") components, no known vulnerabilities"
     done
 }
 

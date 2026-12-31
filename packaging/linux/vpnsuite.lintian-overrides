@@ -1,0 +1,4 @@
+# The maintainer field is a placeholder until the owner names a public address.
+vpnsuite: bogus-mail-host Maintainer *
+vpnsuite: root-in-contact Maintainer *
+vpnsuite: bogus-mail-host-in-debian-changelog *

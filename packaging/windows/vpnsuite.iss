@@ -3,6 +3,7 @@
 ;   cargo build --release --target x86_64-pc-windows-msvc
 ;   cmake ... (or scripts/build-engine-windows.sh on Linux)
 ;   packaging/windows/fetch-parts.sh
+;   scripts/notices.sh dist/windows-parts/THIRD-PARTY-NOTICES.txt windows VCPKG_SHARE
 ;   iscc /DVersion=0.1.0 packaging\windows\vpnsuite.iss
 ;
 ; Optional, relative to the repository: /DBinDir=... for the programs, /DEngine=...
@@ -65,6 +66,7 @@ Source: "{#PartsDir}\wireguard-LICENSE.txt"; DestDir: "{app}"; Flags: ignorevers
 Source: "LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "LICENSE-EXCEPTION.md"; DestDir: "{app}"; DestName: "LICENSE-EXCEPTION.txt"; Flags: ignoreversion
 Source: "engine\LICENSE"; DestDir: "{app}"; DestName: "ovpn3-engine-LICENSE.txt"; Flags: ignoreversion
+Source: "{#PartsDir}\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\VPN Suite"; Filename: "{app}\vpn-gui.exe"
