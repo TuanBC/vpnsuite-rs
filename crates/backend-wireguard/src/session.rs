@@ -385,6 +385,7 @@ impl Session {
             .arg(&self.options.dev)
             .arg(self.options.account.uid.to_string())
             .arg(self.options.account.gid.to_string())
+            .args(crate::device::privileged_port(&self.config).map(|port| port.to_string()))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()

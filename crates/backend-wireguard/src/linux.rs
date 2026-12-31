@@ -30,6 +30,12 @@ pub struct Options {
     pub account: Account,
 }
 
+/// The listen port of the profile, if only root may open it. User space gets it
+/// from `wg-userspace` at its start; later it could not.
+pub fn privileged_port(config: &Config) -> Option<u16> {
+    config.listen_port.filter(|port| (1..1024).contains(port))
+}
+
 /// An address inside the tunnel that an empty packet may be sent to.
 fn nudge_target(dns: &[IpAddr], allowed: &[IpNet]) -> Option<Ipv4Addr> {
     let v4 = |ip: IpAddr| match ip {
@@ -80,8 +86,12 @@ impl Device {
                 }
             }
             // The helper made its first socket before it gave up being root; this
-            // makes it open another. Zero means any port.
-            Backend::Userspace => update = update.set_listen_port(config.listen_port.unwrap_or(0)),
+            // makes it open another. Zero means any port. A port below 1024 is
+            // open already, and marked.
+            Backend::Userspace if privileged_port(config).is_none() => {
+                update = update.set_listen_port(config.listen_port.unwrap_or(0));
+            }
+            Backend::Userspace => {}
         }
         Ok(update.apply(&self.interface, self.backend)?)
     }
@@ -191,6 +201,22 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_ports_of_root_are_opened_by_the_helper() {
+        let mut config = Config::parse(
+            "[Interface]\nPrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nAddress = 10.0.0.2\n\
+             [Peer]\nPublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\nEndpoint = 192.0.2.1:51820",
+        )
+        .unwrap()
+        .0;
+        for (port, expected) in [(None, None), (Some(0), None), (Some(53), Some(53)), (Some(1023), Some(1023))] {
+            config.listen_port = port;
+            assert_eq!(privileged_port(&config), expected, "{port:?}");
+        }
+        config.listen_port = Some(1024);
+        assert_eq!(privileged_port(&config), None);
+    }
 
     #[test]
     fn nudges_stay_inside_the_allowed_networks() {
