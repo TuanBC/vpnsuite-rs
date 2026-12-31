@@ -1,0 +1,22 @@
+name: Probe
+on: { push: { branches: [claude/windows-probe] } }
+permissions: { contents: read }
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          mkdir C:\probe | Out-Null
+          g++ -municode -O1 -static -o C:\probe\probe.exe probe.cpp -ladvapi32
+          Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile w.zip
+          if ((Get-FileHash w.zip).Hash -ne '07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51') { throw 'hash' }
+          Expand-Archive w.zip w; copy w\wintun\bin\amd64\wintun.dll C:\probe\
+          icacls C:\probe /grant '*S-1-5-19:(OI)(CI)M' | Out-Null
+          schtasks /create /tn probe /tr C:\probe\probe.exe /sc once /st 23:59 /ru SYSTEM /f
+          schtasks /run /tn probe
+          foreach ($i in 1..150) { Start-Sleep 1; if (Select-String -Quiet FINISHED C:\probe\log.txt -ErrorAction Ignore) { break } }
+          Get-Content C:\probe\log.txt
