@@ -461,11 +461,18 @@ test_blocked() {
     chmod +x "$work/stubs"/*
     ln -s "$bin/vpnctl" "$work/stubs/vpnctl"
     maintainer_script POSTINST | sed "s|/run/systemd/system|$work|" >"$work/postinst"
+    # A version from before the packet filter has none to show: only its status tells.
+    mkdir "$work/no-filter"
+    printf '#!/bin/sh\nexit 1\n' >"$work/no-filter/nft"
+    chmod +x "$work/no-filter/nft"
     check "an upgrade restarts an idle service" upgrade_restarts
+    check "  also one without a packet filter" upgrade_restarts "$work/no-filter:"
     connect full
     check "  not a connected one" not upgrade_restarts
+    check "    nor one that has only its status to show" not upgrade_restarts "$work/no-filter:"
     crash_engine
     check "  not a blocked one" not upgrade_restarts
+    check "    nor one that has only its status to show" not upgrade_restarts "$work/no-filter:"
     check "    which stays blocked" equal "$(web)" ""
     connect full
     ctl pause 10m >/dev/null
@@ -476,10 +483,11 @@ test_blocked() {
     ctl disconnect >/dev/null
 }
 
-# Whether the package's upgrade script restarts the service now.
+# Whether the package's upgrade script restarts the service now. $1 goes before
+# the stand-ins on the PATH.
 upgrade_restarts() {
     : >"$work/systemctl"
-    client env PATH="$work/stubs:$PATH" sh "$work/postinst" configure || return 2
+    client env PATH="${1:-}$work/stubs:$PATH" sh "$work/postinst" configure || return 2
     grep -qx 'restart vpnsuite.service' "$work/systemctl"
 }
 
@@ -537,6 +545,45 @@ neighbours_down() {
 }
 pod_lookup() { ip netns exec ovl-poda dig +short +time=1 +tries=1 whoami.test A "@$1" 2>/dev/null | tail -1; }
 
+# A bridge that holds a network card, with a virtual machine on it, as KVM and LXC
+# set one up to put it on the local network. Docker loads br_netfilter, which shows
+# the frames that the bridge only switches to the firewall's forward hook.
+bridge_up() {
+    ip netns add ovl-vm
+    ip netns add ovl-lan
+    client ip link add br0 type bridge
+    client ip link add vm0 type veth peer name eth0 netns ovl-vm
+    client ip link add lan0 type veth peer name eth0 netns ovl-lan
+    client ip link set vm0 master br0 up
+    client ip link set lan0 master br0 up
+    client ip addr add 192.168.77.1/24 dev br0
+    client ip link set br0 up
+    # A route through a router on it makes the bridge a way out of this computer.
+    client ip route add default via 192.168.77.254 dev br0 metric 900
+    ip -n ovl-lan link set lo up
+    ip -n ovl-lan link set eth0 up
+    ip -n ovl-lan addr add 192.168.77.254/24 dev eth0
+    ip -n ovl-lan addr add 198.51.100.200/32 dev lo
+    ip -n ovl-vm link set lo up
+    ip -n ovl-vm link set eth0 up
+    ip -n ovl-vm addr add 192.168.77.2/24 dev eth0
+    ip -n ovl-vm route add default via 192.168.77.254
+    client sysctl -qw net.bridge.bridge-nf-call-iptables=1
+    ip netns exec ovl-lan python3 -I "$root/tests/lab/helpers/dns.py" --bind 198.51.100.200 --pidfile "$work/lan.pid" >/dev/null &
+    resolvers=($!)
+    until_true 5 test -s "$work/lan.pid"
+}
+bridge_down() {
+    kill "${resolvers[@]}" 2>/dev/null
+    client ip link del vm0
+    client ip link del lan0
+    client ip link del br0
+    ip netns del ovl-vm
+    ip netns del ovl-lan
+}
+vm_lookup() { ip netns exec ovl-vm dig +short +time=1 +tries=1 whoami.test A @198.51.100.200 2>/dev/null | tail -1; }
+vm_ping() { ip netns exec ovl-vm ping -c1 -W1 198.51.100.200; }
+
 # What routes alone cannot hold, and the firewall must.
 test_filter() {
     neighbours_up
@@ -558,6 +605,22 @@ test_filter() {
     ctl disconnect >/dev/null
     check "  and disconnect leaves them as they were" clean
     neighbours_down
+
+    if [[ -e /proc/sys/net/bridge/bridge-nf-call-iptables ]] || modprobe br_netfilter 2>/dev/null; then
+        bridge_up
+        original="$(snapshot)"
+        check "without the VPN a bridged machine reaches the internet" vm_ping
+        connect full
+        check "a bridged machine does not go through this computer, so it still does" vm_ping
+        check "  and asks the resolvers there" equal "$(vm_lookup)" 198.51.100.200
+        crash_engine
+        check "  also while blocked" vm_ping
+        ctl disconnect >/dev/null
+        check "  and disconnect leaves it as it was" clean
+        bridge_down
+    else
+        skip "no br_netfilter: a bridged machine behind the firewall"
+    fi
 
     # A public network on the local link, as a hostile network may claim it.
     client ip addr add 192.0.2.2/24 dev eth0

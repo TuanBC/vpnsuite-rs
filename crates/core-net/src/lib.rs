@@ -181,6 +181,9 @@ pub struct Firewall {
     /// Linux: interfaces to containers and virtual machines on this computer.
     /// What goes there to a private address, lookups included, stays inside.
     pub inside: Vec<String>,
+    /// Linux: bridges. What one only passes from a port to another is left
+    /// alone, although `br_netfilter` shows it to the filter as forwarded.
+    pub bridges: Vec<String>,
 }
 
 /// What other software on this computer reaches without the tunnel, and did so
@@ -189,6 +192,8 @@ pub struct Firewall {
 pub struct Neighbors {
     /// See [`Firewall::inside`].
     pub inside: Vec<String>,
+    /// See [`Firewall::bridges`].
+    pub bridges: Vec<String>,
     /// Private networks that other tunnels lead to, as another VPN's.
     pub routed: Vec<(IpNet, String)>,
 }

@@ -47,8 +47,9 @@ Details that matter:
   computer, so they fail. In a split tunnel lookups are left alone: whether they work depends on whether the servers still
   configured can be reached. With systemd-resolved the VPN's settings belong to the tunnel interface and go away with it, so
   your usual DNS servers are asked again. The split-tunnel case is not tested.
-- **Upgrading the Linux package** does not restart a service that is protecting traffic (`blocked`, and `tests/package.sh`
-  in a virtual machine).
+- **Upgrading the Linux package** does not restart a service that is protecting traffic, also one of a version without
+  the packet filter, which is told by its status (`blocked` in `tests/integration.sh`, and `tests/package.sh` in a virtual
+  machine).
 
 ## What stays outside the tunnel on purpose
 
@@ -61,6 +62,8 @@ Details that matter:
 - On Linux, private addresses of **containers and virtual machines** on this computer, and private networks that **another
   tunnel** (a tun or WireGuard interface, such as another VPN) leads to. Name lookups to the latter are refused in a full
   tunnel. [SECURITY.md](../SECURITY.md#while-connected-or-blocked) says exactly which interfaces count.
+- On Linux, what a **bridge** only switches between its ports, such as the traffic of a virtual machine bridged onto the
+  local network.
 - Loopback, DHCP, IPv6 neighbor discovery, and on Linux local multicast.
 
 ## Differences between the platforms

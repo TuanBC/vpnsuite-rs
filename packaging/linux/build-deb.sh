@@ -121,14 +121,20 @@ if ! getent passwd vpnsuite-engine >/dev/null; then
     useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin vpnsuite-engine
 fi
 
+# The packet filter is there while traffic is protected. Versions before it show
+# that only in their status, which also names a pause that ends by itself.
+protecting() {
+    nft list table inet vpnsuite >/dev/null 2>&1 ||
+        vpnctl status 2>/dev/null | grep -qE '^(Connecting|Connected|Reconnecting|Blocked)( |$)|Resumes *in '
+}
+
 if [ "$1" = "configure" ]; then
     systemctl enable vpnsuite.service || true
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload || true
         # Also on upgrades. But the daemon opens the network when it stops, which
         # only Disconnect and Pause may do while the VPN protects it.
-        if systemctl is-active --quiet vpnsuite.service &&
-            { nft list table inet vpnsuite >/dev/null 2>&1 || vpnctl status 2>/dev/null | grep -q 'Resumes *in '; }; then
+        if systemctl is-active --quiet vpnsuite.service && protecting; then
             echo "vpnsuite: not restarted, because the VPN is protecting your traffic."
             echo "vpnsuite: to use the new version, disconnect and run: systemctl restart vpnsuite"
         else

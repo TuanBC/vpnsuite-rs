@@ -41,13 +41,16 @@ check "the old version runs ($old_version)" systemctl is-active vpnsuite
 cp /run/ovpn-lab/profiles/full.ovpn /tmp/kept.ovpn
 check "  with a profile" vpnctl import /tmp/kept.ovpn
 check "  and connected" bash -c 'echo test | vpnctl connect kept -u test --password-stdin'
+# A published version from before the packet filter has none to keep.
+filtered=0
+nft list table inet vpnsuite >/dev/null 2>&1 && filtered=1
 pid="$(systemctl show -p MainPID --value vpnsuite)"
 check "upgrade to $new_version" dpkg -i "$new"
 check "  the new version is installed" bash -c "[[ \$(dpkg-query -W -f='\${Version}' vpnsuite) == '$new_version' ]]"
 # It protects the traffic, so the upgrade leaves it running.
 check "  the service is not restarted while connected" bash -c "[[ \$(systemctl show -p MainPID --value vpnsuite) == $pid ]]"
 check "  and the tunnel stays" sees '10.8.0.*'
-check "  and the packet filter" nft list table inet vpnsuite
+((filtered)) && check "  and the packet filter" nft list table inet vpnsuite
 check "disconnect" vpnctl disconnect
 check "installing again while disconnected" dpkg -i "$new"
 check "  restarts the service" bash -c "[[ \$(systemctl show -p MainPID --value vpnsuite) != $pid ]]"
@@ -82,9 +85,14 @@ pid="$(systemctl show -p MainPID --value vpnsuite)"
 check "installing the package again while connected" dpkg -i "$new"
 check "  does not restart the service" bash -c "[[ \$(systemctl show -p MainPID --value vpnsuite) == $pid ]]"
 check "  and the tunnel stays" sees '10.8.0.*'
+check "  and the packet filter" nft list table inet vpnsuite
 resolvectl domain up0 '~.' # as another VPN would
 check "leak check reports a competing resolver" bash -c 'vpnctl leak-check 2>&1 | grep -q "DNS queries to 203.0.113.53 would leave through up0"'
 resolvectl domain up0 ''
+# As an upgrade from a version without the filter finds it: only the status tells.
+nft delete table inet vpnsuite
+check "installing again with only the status to go by" dpkg -i "$new"
+check "  does not restart the service" bash -c "[[ \$(systemctl show -p MainPID --value vpnsuite) == $pid ]]"
 vpnctl pause >/dev/null
 check "pause: direct access" sees 10.90.9.2
 check "  no packet filter" bash -c '! nft list table inet vpnsuite'

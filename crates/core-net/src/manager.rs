@@ -110,6 +110,7 @@ impl<B: Backend> NetManager<B> {
         let local = local.into_iter().filter(|(net, dev)| *dev != self.dev && is_local(net));
         let mut others = self.backend.neighbors(&self.dev).unwrap_or_default();
         others.inside.sort();
+        others.bridges.sort();
         let mut direct: Vec<(IpNet, String)> = excluded.chain(local).chain(others.routed).collect();
         direct.sort();
         direct.dedup();
@@ -124,8 +125,8 @@ impl<B: Backend> NetManager<B> {
         servers.sort();
         servers.dedup();
         let (lookups, helper) = (self.lookups.clone(), self.helper.clone());
-        let (tunnel, block_dns, inside) = (self.dev.clone(), full, others.inside);
-        Ok(Some(Firewall { tunnel, refused, direct, servers, lookups, block_dns, helper, inside }))
+        let (tunnel, block_dns, inside, bridges) = (self.dev.clone(), full, others.inside, others.bridges);
+        Ok(Some(Firewall { tunnel, refused, direct, servers, lookups, block_dns, helper, inside, bridges }))
     }
 
     /// Bring the packet filter in line with the routes.
@@ -1250,6 +1251,7 @@ mod tests {
         ];
         s.fake.0.lock().unwrap().neighbors = Neighbors {
             inside: vec!["cni0".into()],
+            bridges: vec!["cni0".into(), "br0".into()],
             routed: vec![("100.64.0.9/32".parse().unwrap(), "tailscale0".into())],
         };
         let mut m = s.manager();
@@ -1270,6 +1272,7 @@ mod tests {
         // What another tunnel leads to stays reachable through it.
         assert_eq!(direct, ["100.64.0.9/32 tailscale0", "192.0.2.0/24 eth0", "192.168.1.0/24 eth0"]);
         assert_eq!(filter.inside, ["cni0"]);
+        assert_eq!(filter.bridges, ["br0", "cni0"]);
         let server = |port, tcp| Server { ip: ip("5.5.5.5"), port, tcp };
         assert_eq!(filter.servers, [server(443, true), server(1194, false)]);
 

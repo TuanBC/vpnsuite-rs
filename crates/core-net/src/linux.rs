@@ -154,11 +154,21 @@ fn ruleset(firewall: &Firewall) -> Result<String> {
         sets += &format!("set {name} {{ type {kind}; flags interval; auto-merge; elements = {{ {nets} }} }}\n");
         rules.push(format!("{} daddr @{name} {REJECT}", family(v6)));
     }
+    // A virtual machine or container bridged onto the local network is a machine
+    // of its own there: its traffic does not go through this computer. Routing it
+    // back out of the same bridge looks the same, and sends nobody anywhere that
+    // the local network would not.
+    let switched: String = firewall
+        .bridges
+        .iter()
+        .filter(|dev| plain_name(dev))
+        .map(|dev| format!("iifname \"{dev}\" oifname \"{dev}\" accept\n"))
+        .collect();
     // Forwarded traffic, as from containers and virtual machines, is held too.
     Ok(format!(
         "table inet {TABLE}\ndelete table inet {TABLE}\ntable inet {TABLE} {{\n{sets}\
          chain output {{ type filter hook output priority filter; policy accept; jump leaks; }}\n\
-         chain forward {{ type filter hook forward priority filter; policy accept; jump leaks; }}\n\
+         chain forward {{ type filter hook forward priority filter; policy accept;\n{switched}jump leaks; }}\n\
          chain leaks {{\n{}\n}}\n}}\n",
         rules.join("\n")
     ))
@@ -255,6 +265,9 @@ fn neighbors(links: &str, routes: &[&str], tunnel: &str) -> Result<Neighbors> {
     let carries_nothing_out = |port: &Link| matches!(port.kind, "veth" | "dummy" | "tap" | "vxlan" | "geneve" | "ipip");
     let mut found = Neighbors::default();
     for link in links.iter().filter(|l| l.name != tunnel) {
+        if link.kind == "bridge" {
+            found.bridges.push(link.name.to_owned());
+        }
         let on_it = rows.iter().filter(|(_, row)| row.dev.as_deref() == Some(link.name));
         let inside = match link.kind {
             // A way out has a route to public addresses, or a gateway.
@@ -757,6 +770,7 @@ mod tests {
             block_dns: true,
             helper: Helper { uid: Some(990), program: None },
             inside: vec!["cni0".into(), "cali1".into(), "x\"y".into()],
+            bridges: vec!["br0".into(), "x\"y".into()],
         };
         let script = ruleset(&firewall).unwrap();
         let position = |part: &str| script.find(part).unwrap_or_else(|| panic!("no {part} in {script}"));
@@ -774,6 +788,10 @@ mod tests {
         let containers = position(&format!(r#"oifname {{ "cni0", "cali1" }} ip daddr {{ {PRIVATE_V4} }} accept"#));
         position(&format!(r#"oifname {{ "cni0", "cali1" }} ip6 daddr {{ {PRIVATE_V6} }} accept"#));
         assert!(containers < dns);
+        // Only what is forwarded from a bridge to itself, and before anything refuses it.
+        let switched = position(r#"iifname "br0" oifname "br0" accept"#);
+        assert!(position("chain forward") < switched && switched < position("chain leaks"));
+        assert_eq!(script.matches("iifname").count(), 1);
         assert!(!script.contains("bad"), "a strange interface name got into the script");
         let split = Firewall { block_dns: false, ..firewall.clone() };
         assert!(!ruleset(&split).unwrap().contains("53, 853"));
@@ -821,6 +839,7 @@ mod tests {
             {"type":"multicast","dst":"ff00::/8","dev":"veth9","table":"local"}]"#;
         let found = neighbors(&links, &[v4, v6], "vpnsuite0").unwrap();
         assert_eq!(found.inside, ["veth9", "cni0", "virbr0", "flannel.1"]);
+        assert_eq!(found.bridges, ["cni0", "virbr0", "br0", "br1"]);
         let routed: Vec<String> = found.routed.iter().map(|(n, d)| format!("{n} {d}")).collect();
         assert_eq!(
             routed,

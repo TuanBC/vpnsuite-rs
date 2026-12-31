@@ -30,8 +30,9 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   it that a server can use would give the server those rights. Use the installer if you can.
 - A connection that is lost holds traffic back instead of leaking it, also while connecting again.
 - A packet filter refuses what goes around the tunnel: routes that a network hands out, programs bound to a network card,
-  and, in a full tunnel, name lookups to the local network. Its rules for the server's address and for name lookups have
-  never run on Windows.
+  and, in a full tunnel, name lookups to the local network. On Linux, virtual machines and containers bridged onto the
+  local network are not filtered: their traffic does not go through this computer. Its rules for the server's address
+  and for name lookups have never run on Windows.
 - Profiles that ask for a server check that cannot be made, or for a certificate that cannot be used, are refused instead
   of connecting without it.
 - Windows programs are built with Control Flow Guard and marked compatible with CET shadow stacks.

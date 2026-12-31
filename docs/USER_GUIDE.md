@@ -38,9 +38,9 @@ The service `vpnsuite` starts with the computer. It does **not** connect by itse
 The service needs `nftables`, which the package depends on. Without a working packet filter it does not connect.
 
 Upgrading the package does not restart a service that is protecting your traffic (connected, reconnecting, blocked or in a
-timed pause): the new version starts after you disconnect and run `sudo systemctl restart vpnsuite`, or after a reboot.
-Otherwise the upgrade restarts the service, which also ends a session that is paused without a time or still connecting for
-the first time.
+timed pause), also when upgrading from a version that had no packet filter yet: the new version starts after you disconnect
+and run `sudo systemctl restart vpnsuite`, or after a reboot. An upgrade while the service is still connecting does not
+restart it either. Otherwise the upgrade restarts the service, which also ends a session that is paused without a time.
 
 ### Uninstall
 
@@ -149,6 +149,9 @@ tunnel this includes name lookups to your router or another server on your local
 stay reachable by address. On Linux, containers, virtual machines and the private networks of another VPN stay reachable,
 but the other VPN's own connection to its servers goes through this tunnel or is refused. That was tested with stand-ins,
 not with a container runtime, a virtual machine or another VPN product.
+
+A virtual machine or container that is **bridged** onto your local network is a machine of its own there. Its traffic does
+not go through this computer's VPN, and the VPN does not protect it.
 
 ### Check where traffic goes
 

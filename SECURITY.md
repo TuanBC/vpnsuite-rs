@@ -84,8 +84,11 @@ computer.
 - Traffic that containers and virtual machines send out through this computer is held by the same filter on Linux. That,
   and what stays on the computer, is tested with a stand-in for a container network (network namespaces), not with a
   container runtime or a virtual machine.
-- A bridge that holds a network card is a way out, also if containers share it; their lookups there are refused in a full
-  tunnel.
+- A bridge that holds a network card is a way out, also if containers share it; lookups that they send through this
+  computer to the network there are refused in a full tunnel.
+- What a Linux bridge only switches from one of its ports to another is not filtered: a virtual machine or container
+  bridged onto the local network is a machine of its own there, and the VPN does not protect it. The same holds for what
+  this computer routes back out of the bridge that it came in on.
 - With kernel WireGuard, packets are handled in the kernel.
 - On Windows, the CI's test on a real Windows covers the filters that follow the routes. The rules for the server's address
   and for name lookups, and the lookup past the tunnel, have unit tests only: they have never run on Windows. No VPN
