@@ -33,7 +33,8 @@ sudo usermod -aG vpnsuite "$USER"   # who may control the VPN; sign out and in a
 ```
 
 **Windows 10 (version 2004) or newer, experimental:** the CI tests the installer and the portable version on
-Windows, but not yet with a VPN server. The files are not signed, so Windows warns about an unknown publisher.
+Windows, but not yet with a VPN server. Prefer the installer: in the portable version, the part that talks to VPN
+servers keeps administrator rights. The files are not signed, so Windows warns about an unknown publisher.
 Compare the output of `Get-FileHash` for your download with its line in `SHA256SUMS-windows`.
 
 The `*.cdx.json` files list what is inside the programs.

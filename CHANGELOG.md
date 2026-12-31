@@ -18,6 +18,9 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 ### Security
 
 - Profiles are parsed and rebuilt from an allowlist, and commands in them are never run.
-- The OpenVPN engine and user-space WireGuard run without privileges.
+- The part that talks to OpenVPN servers, and user-space WireGuard, run without privileges on Linux. In the installed
+  Windows version it has almost no rights.
+- The Windows **portable** version is the exception: there the OpenVPN engine keeps administrator rights, so a flaw in
+  it that a server can use would give the server those rights. Use the installer if you can.
 - A connection that is lost holds traffic back instead of leaking it.
 - Windows programs are built with Control Flow Guard and marked compatible with CET shadow stacks.

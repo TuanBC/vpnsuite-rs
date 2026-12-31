@@ -41,6 +41,7 @@ commit changes
 check "notes of a release candidate come from Unreleased" bash -c 'scripts/release-notes.sh 9.9.9-rc.1 | grep -q "A hole is closed"'
 check "  marked as a security fix" bash -c 'scripts/release-notes.sh 9.9.9-rc.1 | grep -qx "### Security"'
 check "  with how to install" bash -c 'scripts/release-notes.sh 9.9.9-rc.1 | grep -q "sha256sum --ignore-missing"'
+check "  and what the portable version gives up" bash -c 'scripts/release-notes.sh 9.9.9-rc.1 | grep -q "keeps administrator rights"'
 check "  and not the older changes" bash -c '! scripts/release-notes.sh 9.9.9-rc.1 | grep -q "Old\."'
 check "a release without its own section has no notes" fails scripts/release-notes.sh 9.9.9
 check "preparing a release candidate" scripts/release.sh prepare 9.9.9-rc.1
