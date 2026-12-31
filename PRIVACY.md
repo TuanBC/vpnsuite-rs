@@ -55,7 +55,9 @@ settings, routes and DNS servers that a server pushed, details of your network i
 name, and, with `push-peer-info`, the hardware address. VPN Suite does not log passwords or keys.
 
 On Linux the same lines go to the system journal, which keeps them as long as your system is set to and lets
-administrators read them. **Export** in the app writes the log to a file you choose. Read a log before you share it.
+administrators read them. **Export** in the app writes the log to a file you choose, with IP and hardware addresses, host
+names, user and profile names, certificate names and home directories replaced by placeholders. No rule finds everything:
+read the file before you share it.
 
 The speed graph keeps the last five minutes of transfer rates in memory only.
 

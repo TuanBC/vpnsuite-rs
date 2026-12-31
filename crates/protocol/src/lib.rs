@@ -6,6 +6,7 @@
 
 pub mod crash;
 pub mod profile;
+pub mod redact;
 pub mod transport;
 
 use serde::{Deserialize, Serialize};

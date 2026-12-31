@@ -13,6 +13,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+use vpnsuite_protocol::redact::Redactor;
 use vpnsuite_protocol::{
     Challenge, Command, Credentials, Event, Ipv6Mode, LogLine, ProfileInfo, Sample, Secret, State, Status,
 };
@@ -370,12 +371,19 @@ impl Ui {
         self.log_rows.set_vec(self.logs.iter().filter(|l| self.shown(l)).map(log_row).collect::<Vec<_>>());
     }
 
+    /// The log as it leaves the program: without addresses and names.
     fn log_text(&self) -> String {
-        self.logs
+        let mut redactor = Redactor::for_this_computer();
+        for p in &self.profiles {
+            redactor.profile(&p.name, &p.server);
+        }
+        let text: String = self
+            .logs
             .iter()
             .chain(&self.held_back)
             .map(|l| format!("{} {:<7} {}\n", format::time_of_day(l.unix_ms), format!("{:?}", l.severity), l.message))
-            .collect()
+            .collect();
+        redactor.redact(&text)
     }
 }
 

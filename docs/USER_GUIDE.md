@@ -170,7 +170,9 @@ full tunnel a server on your local network is refused: add `dhcp-option DNS <add
 
 ### Logs
 
-The **Logs** view in the app, with **Export**, or `vpnctl logs` (`-f` to follow). On Linux also
+The **Logs** view in the app, with **Export**, or `vpnctl logs` (`-f` to follow). An exported file has addresses, host,
+user and profile names and home directories replaced by placeholders such as `<public-ip-1>`; the view, `vpnctl logs` and
+the system's own logs keep them. On Linux also
 `journalctl -u vpnsuite`, and on Windows the file `C:\ProgramData\VPN Suite\daemon.log` (administrators only; three files
 of at most 1 MiB), with the service's starts, stops and failures also in the Application event log. Logs can contain server names, addresses and your user name; see [PRIVACY.md](../PRIVACY.md#logs).
 
