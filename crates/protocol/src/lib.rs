@@ -5,6 +5,7 @@
 //! [`Command::Subscribe`].
 
 pub mod profile;
+pub mod time;
 pub mod transport;
 
 use serde::{Deserialize, Serialize};
@@ -98,6 +99,11 @@ pub enum Command {
     },
     RemoveProfile {
         profile_id: String,
+    },
+    /// Give a profile another name; everything else, its id included, stays.
+    RenameProfile {
+        profile_id: String,
+        name: String,
     },
     Connect {
         profile_id: String,

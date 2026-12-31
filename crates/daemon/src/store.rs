@@ -131,11 +131,8 @@ impl Store {
     }
 
     pub fn import(&mut self, name: &str, config: &str) -> Result<(ProfileInfo, Vec<String>)> {
-        let name: String = printable(name).chars().take(100).collect();
-        let name = name.trim();
-        if name.is_empty() {
-            bail!("the profile needs a name");
-        }
+        let name = clean_name(name)?;
+        let name = name.as_str();
         let (profile, warnings) = Profile::parse(config)?;
         if self.known.iter().any(|p| p.name == name) {
             bail!("a profile named \"{name}\" already exists");
@@ -153,11 +150,39 @@ impl Store {
         Ok((info, warnings))
     }
 
+    /// Change the name, and nothing else.
+    pub fn rename(&mut self, id: &str, name: &str) -> Result<()> {
+        let name = clean_name(name)?;
+        if self.known.iter().any(|p| p.name == name && p.id != id) {
+            bail!("a profile named \"{name}\" already exists");
+        }
+        let path = self.path(id)?;
+        let bytes = std::fs::read(&path).context("no such profile")?;
+        let mut stored: Stored = serde_json::from_slice(&bytes)?;
+        stored.name = name.clone();
+        write_atomic(&path, &serde_json::to_vec(&stored)?, 0o600)?;
+        if let Some(info) = self.known.iter_mut().find(|p| p.id == id) {
+            info.name = name;
+        }
+        self.sort();
+        Ok(())
+    }
+
     pub fn remove(&mut self, id: &str) -> Result<()> {
         std::fs::remove_file(self.path(id)?).context("no such profile")?;
         self.known.retain(|p| p.id != id);
         Ok(())
     }
+}
+
+/// The name as it is stored and shown.
+fn clean_name(name: &str) -> Result<String> {
+    let name: String = printable(name).chars().take(100).collect();
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("the profile needs a name");
+    }
+    Ok(name.to_owned())
 }
 
 /// `RandomState` is seeded by the operating system. Ids only need to be unique.
@@ -196,6 +221,14 @@ mod tests {
         for bad in ["../../etc/passwd", "", "0123456789abcdef", "0123456789abcde/"] {
             assert!(store.load(bad).is_err() && store.remove(bad).is_err(), "{bad}");
         }
+        let a = store.list()[0].id.clone();
+        assert!(store.rename(&a, "b").is_err(), "taken");
+        assert!(store.rename(&a, " \u{200b}").is_err(), "empty");
+        assert!(store.rename("0123456789abcdef", "x").is_err());
+        store.rename(&a, "A").unwrap(); // its own name
+        store.rename(&a, " zed\u{202e} ").unwrap();
+        assert_eq!(store.list().iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["b", "zed"]);
+        assert_eq!(store.load(&a).unwrap().0.name, "zed");
         store.remove(&b.id).unwrap();
         assert_eq!(store.list().len(), 1);
         assert_eq!(Store::open(dir.path().join("profiles")).unwrap().list(), store.list());
