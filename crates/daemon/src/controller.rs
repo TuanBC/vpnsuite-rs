@@ -17,7 +17,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use vpnsuite_backend::{BackendEvent, EventSink, Progress, TunnelSession};
 use vpnsuite_backend_openvpn::{OpenVpn, Options as OpenVpnOptions};
 use vpnsuite_backend_wireguard::{Options as WireGuardOptions, WireGuard};
-use vpnsuite_core_net::{Backend, Helper, NetManager, NetworkChange, TunnelConfig, is_local};
+use vpnsuite_core_net::{Backend, Helper, Intrusion, NetManager, NetworkChange, TunnelConfig, is_local};
 use vpnsuite_protocol::{
     Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_PAUSE_SECS, PROTOCOL_VERSION,
     ProfileInfo, Reply, SessionDetails, Severity, State, Status, printable,
@@ -69,6 +69,8 @@ struct Session {
     held: bool,
     /// Server addresses that the profile states itself.
     literals: Vec<IpAddr>,
+    /// Routes past the tunnel that have been reported.
+    intrusions: Vec<Intrusion>,
     next_network_check: Instant,
 }
 
@@ -287,6 +289,23 @@ impl<B: Backend> Controller<B> {
             }
             Err(e) => self.log(Severity::Warning, &format!("Network check failed: {e:#}")),
         }
+        self.check_intrusions();
+    }
+
+    /// Say once, in the log and the status, what tries to get past the tunnel.
+    fn check_intrusions(&mut self) {
+        let Ok(found) = self.net.intrusions() else { return };
+        let Some(s) = &mut self.session else { return };
+        if found == s.intrusions {
+            return;
+        }
+        let new: Vec<String> = found.iter().filter(|i| !s.intrusions.contains(i)).map(intrusion).collect();
+        s.details.warnings.retain(|w| w == NO_NAME_SERVER);
+        s.details.warnings.extend(found.iter().map(intrusion));
+        s.intrusions = found;
+        for message in new {
+            self.log(Severity::Warning, &message);
+        }
     }
 
     fn command(&mut self, command: Command) -> Result<Reply> {
@@ -405,6 +424,7 @@ impl<B: Backend> Controller<B> {
             wanted: false,
             held: held.is_some(),
             literals,
+            intrusions: Vec::new(),
             next_network_check: now,
         });
         Ok(())
@@ -537,6 +557,7 @@ impl<B: Backend> Controller<B> {
                 };
                 let warned = !s.details.warnings.is_empty();
                 describe(&mut s.details, &config);
+                s.intrusions.clear(); // to be reported for the new configuration
                 s.tunnel = Some(*config);
                 let warnings = if warned { Vec::new() } else { s.details.warnings.clone() };
                 for warning in warnings {
@@ -707,7 +728,7 @@ impl<B: Backend> Controller<B> {
         let dns: Vec<_> =
             servers.map(|(server, way)| DnsEgress { server: server.to_string(), egress: convert(way) }).collect();
 
-        let mut problems = Vec::new();
+        let mut problems: Vec<String> = self.net.intrusions()?.iter().map(intrusion).collect();
         let full = self.session.as_ref().and_then(|s| s.tunnel.as_ref()).is_some_and(|t| t.full_ipv4);
         if self.net.is_active() && full {
             if let Egress::Direct(dev) = &ipv4 {
@@ -738,6 +759,16 @@ impl<B: Backend> Controller<B> {
             }
         }
         Ok(LeakReport { ipv4, ipv6, dns, problems })
+    }
+}
+
+fn intrusion(found: &Intrusion) -> String {
+    let Intrusion { net, dev, claimed } = found;
+    let dev = printable(dev);
+    if *claimed {
+        format!("The network on {dev} claims the public addresses {net} as its own; they are not treated as local")
+    } else {
+        format!("A route to {net} through {dev} goes past the tunnel; the firewall refuses that traffic")
     }
 }
 

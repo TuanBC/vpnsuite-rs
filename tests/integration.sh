@@ -406,6 +406,9 @@ test_filter() {
     check "  a socket bound to the network card gets nowhere" equal "$(bound_web)" ""
     client ip route add 203.0.113.80/32 via 10.80.1.1 dev eth0
     check "  nor does a more specific route that another program adds" equal "$(web)" ""
+    check "  leak check finds that route" bash -c "! ip netns exec ovl-client '$bin/vpnctl' leak-check >$work/leak 2>&1"
+    check "    and says which" grep -q "203.0.113.80/32 through eth0 goes past the tunnel" "$work/leak"
+    check "  and so does the status" until_true 5 bash -c "ip netns exec ovl-client '$bin/vpnctl' status | grep -q 'goes past the tunnel'"
     client ip route del 203.0.113.80/32 via 10.80.1.1 dev eth0
 
     check "other programs cannot use the server's exception" not may_send 198.51.100.10 1194
@@ -416,6 +419,7 @@ test_filter() {
 
     check "a public network on the link is routed into the tunnel" bash -c "ip netns exec ovl-client ip route get 192.0.2.1 | grep -q vpnsuite0"
     check "  and cannot be reached past it" not client ping -c1 -W1 -I eth0 192.0.2.1
+    check "  and leak check says so" bash -c "ip netns exec ovl-client '$bin/vpnctl' leak-check 2>&1 | grep -q 'claims the public addresses 192.0.2.0/24'"
 
     client nft flush ruleset
     check "rules that another program flushes come back" until_true 15 filtered

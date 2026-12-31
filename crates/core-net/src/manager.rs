@@ -14,6 +14,19 @@ pub enum NetworkChange {
     Moved,
 }
 
+/// A route of someone else that goes past the tunnel into protected space.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Intrusion {
+    pub net: IpNet,
+    pub dev: String,
+    /// A public network that a link claims as its own, rather than a route
+    /// through a gateway.
+    pub claimed: bool,
+}
+
+/// As many as are reported.
+const MAX_INTRUSIONS: usize = 16;
+
 /// More than any real network pushes, and few enough to apply quickly.
 const MAX_ROUTES: usize = 1000;
 /// Servers that can be excepted from the tunnel at once: more than the peers a
@@ -540,6 +553,57 @@ impl<B: Backend> NetManager<B> {
         Ok(self.journal.entries.tunnel.iter().all(|t| {
             kernel.iter().any(|k| k.ours && k.dest == t.dest && k.unreachable == (t.target == Target::Unreachable))
         }))
+    }
+
+    /// Signs that a network or a program tries to get traffic past the tunnel:
+    /// routes that are more specific than ours (as in "TunnelVision"), and
+    /// public addresses claimed to be on the local link.
+    pub fn intrusions(&self) -> Result<Vec<Intrusion>> {
+        let Some(filter) = self.firewall()? else { return Ok(Vec::new()) };
+        let pins = &self.journal.entries.pins;
+        let mut found = Vec::new();
+        for v6 in [false, true] {
+            let routes = self.backend.routes(v6)?;
+            let foreign = routes.iter().filter(|r| !r.ours && !r.unreachable && r.dev != self.dev);
+            for route in foreign {
+                let net = route.dest.trunc();
+                let addr = net.addr();
+                let protected = filter.refused.iter().any(|n| n.contains(&net) && n.prefix_len() <= net.prefix_len());
+                let link_only = addr.is_multicast()
+                    || addr.is_loopback()
+                    || matches!(addr, IpAddr::V4(v4) if v4.is_broadcast())
+                    || route.gateway.is_none() && is_local(&net);
+                let expected =
+                    filter.direct.iter().any(|(d, _)| d.contains(&net)) || pins.iter().any(|p| p.dest == net);
+                if !protected || link_only || expected {
+                    continue;
+                }
+                // Addresses of our own in a network that is already reported.
+                let host = net.prefix_len() == net.max_prefix_len();
+                let in_subnet = |s: &KernelRoute| {
+                    s.dev == route.dev && s.gateway.is_none() && s.dest.prefix_len() < s.dest.max_prefix_len()
+                };
+                if host && route.gateway.is_none() && routes.iter().any(|s| in_subnet(s) && s.dest.contains(&net)) {
+                    continue;
+                }
+                let claimed = route.gateway.is_none() && !host;
+                let overruled = routes.iter().any(|o| {
+                    o.ours
+                        && !o.unreachable
+                        && o.dev == self.dev
+                        && (o.dest == net && o.metric < route.metric
+                            || o.dest.prefix_len() > net.prefix_len() && net.contains(&o.dest))
+                });
+                // A claimed network is worth knowing about even when it has no effect.
+                if claimed || !overruled {
+                    found.push(Intrusion { net, dev: route.dev.clone(), claimed });
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        found.truncate(MAX_INTRUSIONS);
+        Ok(found)
     }
 
     /// Every DNS server in use, with where its queries go; `None` for the tunnel.
@@ -1101,6 +1165,47 @@ mod tests {
         let split = TunnelConfig { full_ipv4: false, dns: DnsConfig::default(), ..full() };
         m.activate(&split).unwrap();
         assert!(!s.ours().iter().any(|r| r.starts_with("203.0.113") || r.starts_with("198.51")));
+    }
+
+    #[test]
+    fn routes_past_the_tunnel_are_noticed() {
+        let s = Setup::new();
+        let route = |dest: &str, dev: &str, gateway: Option<&str>, metric| KernelRoute {
+            dest: dest.parse().unwrap(),
+            dev: dev.into(),
+            gateway: gateway.map(ip),
+            metric,
+            unreachable: false,
+            ours: false,
+        };
+        s.fake.0.lock().unwrap().local = vec![("192.168.1.0/24".parse().unwrap(), "eth0".into())];
+        s.fake.0.lock().unwrap().routes.extend([
+            route("192.168.1.0/24", "eth0", None, 0),
+            route("192.168.1.7/32", "eth0", None, 0),
+            route("224.0.0.0/4", "eth0", None, 0),
+        ]);
+        let mut m = s.manager();
+        m.protect(ip("5.5.5.5")).unwrap();
+        assert!(m.intrusions().unwrap().is_empty(), "nothing is protected yet");
+        m.activate(&full()).unwrap();
+        assert_eq!(m.intrusions().unwrap(), [], "an ordinary network");
+
+        s.fake.0.lock().unwrap().routes.extend([
+            // As a hostile DHCP server would add them.
+            route("8.8.8.0/24", "eth0", Some("10.0.0.1"), 100),
+            route("10.20.0.0/16", "eth0", Some("10.0.0.1"), 100),
+            route("203.0.113.0/24", "eth0", None, 100),
+            route("203.0.113.7/32", "eth0", None, 0),
+            // Loses against our equal route, so harmless.
+            route("0.0.0.0/1", "eth0", Some("10.0.0.1"), 1000),
+        ]);
+        m.check_network().unwrap();
+        let found: Vec<_> = m.intrusions().unwrap().into_iter().map(|i| (i.net.to_string(), i.claimed)).collect();
+        let expect = [("8.8.8.0/24", false), ("10.20.0.0/16", false), ("203.0.113.0/24", true)];
+        assert_eq!(found, expect.map(|(n, c)| (n.to_owned(), c)));
+
+        m.deactivate().unwrap();
+        assert!(m.intrusions().unwrap().is_empty());
     }
 
     #[test]

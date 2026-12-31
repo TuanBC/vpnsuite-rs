@@ -600,3 +600,31 @@ fn a_server_name_that_leads_to_a_private_address_warns() {
     assert!(warned(&lab));
     assert_eq!(lab.fakes.get().acks, [(1, true), (2, true)]);
 }
+
+#[test]
+fn a_route_past_the_tunnel_is_reported_once() {
+    let mut lab = Lab::new();
+    lab.connected();
+    lab.net.world().routes.push(KernelRoute {
+        dest: "8.8.8.0/24".parse().unwrap(),
+        dev: "eth0".into(),
+        gateway: Some("192.168.1.66".parse().unwrap()),
+        metric: 100,
+        unreachable: false,
+        ours: false,
+    });
+    for _ in 0..3 {
+        lab.c.session.as_mut().unwrap().next_network_check = Instant::now();
+        lab.tick();
+    }
+    let message = "A route to 8.8.8.0/24 through eth0 goes past the tunnel; the firewall refuses that traffic";
+    assert_eq!(lab.c.status().session.unwrap().warnings, [message]);
+    assert_eq!(lab.c.logs.after(0).iter().filter(|l| l.message == message).count(), 1);
+    let report = lab.c.leak_check().unwrap();
+    assert!(report.problems.iter().any(|p| p == message), "{:?}", report.problems);
+
+    lab.net.world().routes.retain(|r| r.dest.to_string() != "8.8.8.0/24");
+    lab.c.session.as_mut().unwrap().next_network_check = Instant::now();
+    lab.tick();
+    assert!(lab.c.status().session.unwrap().warnings.is_empty());
+}
