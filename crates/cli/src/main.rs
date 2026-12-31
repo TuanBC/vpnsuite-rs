@@ -45,7 +45,8 @@ enum Action {
         #[arg(long, short)]
         username: Option<String>,
         /// Read from standard input, one per line and as needed: the password,
-        /// the one-time code, the key passphrase, and codes the server asks for
+        /// the one-time code, the key passphrase, and codes the server asks for.
+        /// Ending the input gives no answer
         #[arg(long)]
         password_stdin: bool,
         /// Return immediately
@@ -55,7 +56,11 @@ enum Action {
     Disconnect,
     /// Answer the server's question, such as for a one-time code, while it
     /// waits
-    Respond,
+    Respond {
+        /// Read the answer from a line of standard input
+        #[arg(long)]
+        password_stdin: bool,
+    },
     /// Bypass the VPN but keep the session, e.g. `pause 15m`
     Pause {
         /// Resume automatically after this long: 30s, 15m, 2h
@@ -112,10 +117,18 @@ async fn profiles(client: &mut Client) -> Result<Vec<ProfileInfo>> {
     }
 }
 
-fn read_secret() -> Result<Secret> {
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
-    Ok(Secret(line.trim_end_matches(['\r', '\n']).to_owned()))
+/// One line without its end, or `None` at the end of the input.
+fn read_line(input: &mut impl BufRead) -> Result<Option<Secret>> {
+    let mut line = Secret::default();
+    let read = input.read_line(&mut line.0)?;
+    line.0.truncate(line.0.trim_end_matches(['\r', '\n']).len());
+    Ok((read > 0).then_some(line))
+}
+
+/// A password or code for the server. The end of the input is not an empty one:
+/// sending that would count as a failed attempt there.
+fn read_secret(input: &mut impl BufRead, what: &str) -> Result<Secret> {
+    read_line(input)?.with_context(|| format!("{what} needed, but standard input has ended"))
 }
 
 /// Ask on the terminal. Without `echo`, what is typed is not shown.
@@ -126,12 +139,12 @@ fn prompt(label: &str, echo: bool) -> Result<Secret> {
     eprint!("{label}: ");
     std::io::stderr().flush()?;
     let hidden = (!echo).then(echo::Hidden::new);
-    let line = read_secret()?;
+    let line = read_secret(&mut std::io::stdin().lock(), label);
     if hidden.is_some() {
         drop(hidden);
         eprintln!();
     }
-    Ok(line)
+    line
 }
 
 fn prompt_secret(label: &str) -> Result<Secret> {
@@ -141,7 +154,12 @@ fn prompt_secret(label: &str) -> Result<Secret> {
 fn answer(challenge: &Challenge, from_stdin: bool) -> Result<Secret> {
     // The words of the server or profile, in quotes so they do not pass as ours.
     let label = format!("The VPN asks \"{}\"", printable(&challenge.text));
-    if from_stdin { read_secret() } else { prompt(&label, challenge.echo) }
+    if !from_stdin {
+        return prompt(&label, challenge.echo);
+    }
+    // Say what the next line is taken for.
+    eprintln!("{label}");
+    read_secret(&mut std::io::stdin().lock(), "an answer")
 }
 
 #[cfg(unix)]
@@ -380,14 +398,22 @@ async fn run(cli: Cli) -> Result<()> {
             let mut credentials = Credentials::default();
             if profile.needs_credentials {
                 credentials.username = username.context("this profile needs --username")?;
-                credentials.password = if password_stdin { read_secret()? } else { prompt_secret("Password")? };
+                credentials.password = if password_stdin {
+                    read_secret(&mut std::io::stdin().lock(), "a password")?
+                } else {
+                    prompt_secret("Password")?
+                };
                 if let Some(challenge) = &profile.static_challenge {
                     credentials.response = Some(answer(challenge, password_stdin)?);
                 }
             }
             if profile.needs_key_passphrase {
-                let ask = || prompt_secret("Private key passphrase");
-                credentials.key_passphrase = if password_stdin { read_secret()? } else { ask()? };
+                // Only used on this computer, and it may be empty.
+                credentials.key_passphrase = if password_stdin {
+                    read_line(&mut std::io::stdin().lock())?.unwrap_or_default()
+                } else {
+                    prompt_secret("Private key passphrase")?
+                };
             }
             if no_wait {
                 call(&mut client, Command::Connect { profile_id: profile.id.clone(), credentials }).await?
@@ -396,13 +422,13 @@ async fn run(cli: Cli) -> Result<()> {
                 Reply::Status(Box::new(status))
             }
         }
-        Action::Respond => {
+        Action::Respond { password_stdin } => {
             let Reply::Status(status) = call(&mut client, Command::Status).await? else { bail!("unexpected reply") };
             let over = matches!(status.state, State::Disconnected | State::Blocked);
             let Some(challenge) = status.challenge.as_ref().filter(|_| !over) else {
                 bail!("the VPN is not waiting for an answer");
             };
-            let response = answer(challenge, false)?;
+            let response = answer(challenge, password_stdin)?;
             call(&mut client, Command::Respond { response }).await?
         }
         Action::Disconnect => {
@@ -532,6 +558,26 @@ mod tests {
         for bad in ["", "m", "5d", "-3", "99999999999999999999h"] {
             assert!(parse_duration(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_end_of_the_input_is_not_an_empty_answer() {
+        let mut input = "code\r\n\nlast".as_bytes();
+        for line in ["code", "", "last"] {
+            assert_eq!(read_secret(&mut input, "an answer").unwrap().0, line);
+        }
+        let e = read_secret(&mut input, "an answer").unwrap_err().to_string();
+        assert!(e.contains("an answer needed"), "{e}");
+    }
+
+    #[test]
+    fn answers_can_be_piped_to_respond() {
+        let piped = |args: &[&str]| match Cli::try_parse_from(args).unwrap().action {
+            Action::Respond { password_stdin } => password_stdin,
+            _ => panic!("{args:?}"),
+        };
+        assert!(piped(&["vpnctl", "respond", "--password-stdin"]));
+        assert!(!piped(&["vpnctl", "respond"]));
     }
 
     #[test]
