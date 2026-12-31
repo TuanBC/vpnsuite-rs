@@ -46,7 +46,7 @@ work="$(mktemp -d)"
 export VPNSUITE_SOCKET="$work/daemon.sock"
 # The virtual machine may emulate its processor, so timing says little there.
 quick=1000
-[[ -n "${IN_VM:-}" ]] && quick=5000
+[[ -n "${IN_VM:-}" ]] && quick=5000 && chmod 666 /dev/net/tun
 passed=0
 failed=0
 

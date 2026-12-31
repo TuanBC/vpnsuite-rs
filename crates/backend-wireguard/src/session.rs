@@ -1,19 +1,23 @@
 use crate::conf::{Config, Endpoint};
-use anyhow::{Context, Result, anyhow, bail};
-use ipnet::IpNet;
-use socket2::{Domain, Socket, Type};
+use crate::device::{Device, Options};
+use anyhow::{Context, Result, anyhow};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
-use vpnsuite_backend::{Account, BackendEvent, EventSink, Progress, Stats, TunnelSession};
-use vpnsuite_core_net::ProcessRef;
-use wireguard_control::{Backend, Device, DeviceUpdate, InterfaceName, Key, PeerConfigBuilder};
+use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::{
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{Mutex, PoisonError},
+};
+use vpnsuite_backend::{BackendEvent, EventSink, Progress, Stats, TunnelSession};
+#[cfg(unix)]
+use {crate::device::Driver, vpnsuite_core_net::ProcessRef};
 
+const NO_DEVICE: &str = "there is no WireGuard interface";
 const POLL: Duration = Duration::from_millis(250);
 /// A peer that is alive answers data within 10 seconds, if only with an empty
 /// packet. Twice that means it is gone.
@@ -22,23 +26,6 @@ const UNANSWERED: Duration = Duration::from_secs(20);
 const RETRY: Duration = Duration::from_secs(10);
 /// Length of an empty packet, which needs no answer.
 const KEEPALIVE_BYTES: u64 = 32;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Driver {
-    /// The kernel module, or user space if there is none.
-    Auto,
-    Kernel,
-    Userspace,
-}
-
-#[derive(Debug, Clone)]
-pub struct Options {
-    pub driver: Driver,
-    /// The `wg-userspace` program.
-    pub helper: PathBuf,
-    pub dev: String,
-    pub account: Account,
-}
 
 enum Request {
     Ack(u64, bool),
@@ -56,12 +43,14 @@ pub struct WireGuard {
 struct Shared {
     events: EventSink,
     ended: AtomicBool,
+    #[cfg(unix)]
     helper: Mutex<Option<Child>>,
 }
 
 impl Shared {
     /// Report the end once, whoever notices it first.
     fn end(&self, reason: Option<String>) {
+        #[cfg(unix)]
         if let Some(mut helper) = self.helper.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let _ = helper.kill();
             let _ = helper.wait();
@@ -80,14 +69,17 @@ impl Shared {
 
 impl WireGuard {
     pub fn start(config: Config, options: Options, events: EventSink) -> Result<Self> {
-        let interface: InterfaceName = options.dev.parse().map_err(|_| anyhow!("invalid interface name"))?;
         let (requests, inbox) = channel();
-        let shared = Arc::new(Shared { events, ended: AtomicBool::new(false), helper: Mutex::new(None) });
+        let shared = Arc::new(Shared {
+            events,
+            ended: AtomicBool::new(false),
+            #[cfg(unix)]
+            helper: Mutex::new(None),
+        });
         let session = Session {
             config,
             options,
-            interface,
-            backend: Backend::Kernel,
+            device: None,
             inbox,
             shared: shared.clone(),
             next_id: 1,
@@ -127,23 +119,6 @@ impl Drop for WireGuard {
     }
 }
 
-/// An address inside the tunnel that an empty packet may be sent to.
-fn nudge_target(dns: &[IpAddr], allowed: &[IpNet]) -> Option<Ipv4Addr> {
-    let v4 = |ip: IpAddr| match ip {
-        IpAddr::V4(ip) => Some(ip),
-        IpAddr::V6(_) => None,
-    };
-    let server = dns.iter().find(|ip| allowed.iter().any(|net| net.contains(*ip))).copied();
-    server.and_then(v4).or_else(|| {
-        allowed.iter().find_map(|net| match net {
-            // "Everything": an address reserved for documentation reaches nobody.
-            IpNet::V4(net) if net.prefix_len() == 0 => Some(Ipv4Addr::new(192, 0, 2, 1)),
-            IpNet::V4(net) => net.hosts().next(),
-            IpNet::V6(_) => None,
-        })
-    })
-}
-
 struct Stopped;
 
 /// Why a session ends.
@@ -175,8 +150,7 @@ enum Link {
 struct Session {
     config: Config,
     options: Options,
-    interface: InterfaceName,
-    backend: Backend,
+    device: Option<Device>,
     inbox: Receiver<Request>,
     shared: Arc<Shared>,
     next_id: u64,
@@ -193,6 +167,8 @@ impl Session {
             Err(End::Failed(e)) => Some(format!("{e:#}")),
             Err(End::Stopped) | Ok(()) => None,
         };
+        // Before the daemon hears of the end and takes the tunnel down.
+        self.device = None;
         self.shared.end(reason);
     }
 
@@ -226,12 +202,9 @@ impl Session {
         }
 
         self.progress(Progress::SettingUp);
-        self.create_interface()?;
-        let mut update = DeviceUpdate::new().set_private_key(Key(self.config.private_key.0));
-        if let Some(port) = self.config.listen_port {
-            update = update.set_listen_port(port);
-        }
-        update.apply(&self.interface, self.backend).context("cannot configure WireGuard")?;
+        let device = self.create_device()?;
+        device.configure(&self.config).context("cannot configure WireGuard")?;
+        self.device = Some(device);
         self.recreate_peers()?;
         let tunnel = self.config.tunnel(&self.options.dev);
         let config = Box::new(tunnel.clone());
@@ -239,7 +212,9 @@ impl Session {
             return Err(End::Stopped); // the daemon knows the reason
         }
 
-        self.nudge();
+        if let Some(device) = &self.device {
+            device.start(&self.config, &self.addresses)?;
+        }
 
         self.progress(Progress::Securing);
         let mut link = Link::Waiting(Instant::now() + RETRY);
@@ -267,7 +242,7 @@ impl Session {
             link = match link {
                 Link::Dormant => Link::Dormant,
                 Link::Waiting(_) if stats.last_handshake_secs.is_some() => {
-                    self.set_keepalive()?;
+                    self.device.as_ref().context(NO_DEVICE)?.set_keepalive(&self.config)?;
                     if !announced {
                         announced = true;
                         let cipher = Some("ChaCha20-Poly1305".to_owned());
@@ -341,12 +316,13 @@ impl Session {
         Ok(())
     }
 
-    fn create_interface(&mut self) -> Result<(), End> {
+    /// The kernel's interface, or one from the helper program.
+    #[cfg(unix)]
+    fn create_device(&mut self) -> Result<Device, End> {
         if self.options.driver != Driver::Userspace {
             if self.ask(|id| BackendEvent::CreateInterface { id })? {
-                self.backend = Backend::Kernel;
                 self.log("Using WireGuard in the kernel");
-                return Ok(());
+                return Ok(Device::kernel(&self.options.dev)?);
             }
             if self.options.driver == Driver::Kernel {
                 return Err(anyhow!("This kernel does not support WireGuard").into());
@@ -369,93 +345,20 @@ impl Session {
         if let Some(process) = ProcessRef::of(pid) {
             self.shared.emit(BackendEvent::Process(process));
         }
-        self.backend = Backend::Userspace;
+        let device = Device::userspace(&self.options.dev)?;
         for _ in 0..100 {
-            if Device::get(&self.interface, self.backend).is_ok() {
-                return Ok(());
+            if device.read().is_ok() {
+                return Ok(device);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         Err(anyhow!("User-space WireGuard did not start").into())
     }
 
-    /// Forget all sessions and shake hands again.
-    ///
-    /// WireGuard would wait for traffic first. In the kernel, a short keepalive
-    /// starts it at once. boringtun cannot change a peer later, so there the
-    /// interval has to be the final one, and [`Self::nudge`] starts it.
-    fn recreate_peers(&mut self) -> Result<()> {
-        self.count_and_reset();
-        let peers: Vec<PeerConfigBuilder> = self
-            .config
-            .peers
-            .iter()
-            .map(|peer| {
-                let mut p = PeerConfigBuilder::new(&Key(peer.public_key)).replace_allowed_ips();
-                if let Some(key) = &peer.preshared_key {
-                    p = p.set_preshared_key(Key(key.0));
-                }
-                if let Some(address) = self.addresses.get(&peer.public_key) {
-                    p = p.set_endpoint(*address);
-                    let probe = (self.backend == Backend::Kernel).then_some(1);
-                    if let Some(secs) = probe.or(peer.keepalive) {
-                        p = p.set_persistent_keepalive_interval(secs);
-                    }
-                }
-                peer.allowed_ips.iter().fold(p, |p, net| p.add_allowed_ip(net.network(), net.prefix_len()))
-            })
-            .collect();
-        self.apply(DeviceUpdate::new().replace_peers().add_peers(&peers))?;
-        self.nudge();
-        Ok(())
-    }
-
-    /// Send an empty datagram into the tunnel, so that user-space WireGuard has a
-    /// reason to shake hands. No route is needed: the socket is bound to the
-    /// interface. Before the interface is up this has no effect.
-    fn nudge(&self) {
-        if self.backend != Backend::Userspace {
-            return;
-        }
-        for peer in self.config.peers.iter().filter(|p| self.addresses.contains_key(&p.public_key)) {
-            if let Some(target) = nudge_target(&self.config.dns, &peer.allowed_ips) {
-                let sent = Socket::new(Domain::IPV4, Type::DGRAM, None).and_then(|socket| {
-                    socket.bind_device(Some(self.options.dev.as_bytes()))?;
-                    // Port 9 is "discard".
-                    socket.send_to(&[], &SocketAddr::from((target, 9)).into())
-                });
-                drop(sent); // the handshake then starts with the first real traffic
-            }
-        }
-    }
-
-    /// Back to the interval from the profile once the handshake is done.
-    fn set_keepalive(&self) -> Result<()> {
-        if self.backend != Backend::Kernel {
-            return Ok(()); // already final, see `recreate_peers`
-        }
-        let peers: Vec<PeerConfigBuilder> = self
-            .config
-            .peers
-            .iter()
-            .map(|peer| {
-                let p = PeerConfigBuilder::new(&Key(peer.public_key));
-                match peer.keepalive {
-                    Some(secs) => p.set_persistent_keepalive_interval(secs),
-                    None => p.unset_persistent_keepalive(),
-                }
-            })
-            .collect();
-        self.apply(DeviceUpdate::new().add_peers(&peers))
-    }
-
-    fn remove_peers(&mut self) -> Result<()> {
-        self.count_and_reset();
-        self.apply(DeviceUpdate::new().replace_peers())
-    }
-
-    fn apply(&self, update: DeviceUpdate) -> Result<()> {
-        update.apply(&self.interface, self.backend).context("cannot configure the WireGuard peers")
+    /// The adapter exists for as long as the returned value.
+    #[cfg(windows)]
+    fn create_device(&mut self) -> Result<Device, End> {
+        Ok(Device::create(&self.options)?)
     }
 
     /// Recreated peers count from zero.
@@ -464,43 +367,25 @@ impl Session {
         self.current = (0, 0);
     }
 
+    /// Forget all sessions and shake hands again.
+    fn recreate_peers(&mut self) -> Result<()> {
+        self.count_and_reset();
+        let device = self.device.as_ref().context(NO_DEVICE)?;
+        device.recreate_peers(&self.config, &self.addresses)
+    }
+
+    fn remove_peers(&mut self) -> Result<()> {
+        self.count_and_reset();
+        self.device.as_ref().context(NO_DEVICE)?.remove_peers()
+    }
+
     fn poll(&mut self) -> Result<Stats> {
-        let device = Device::get(&self.interface, self.backend).context("the WireGuard interface is gone")?;
-        if device.public_key.is_none() && self.backend == Backend::Kernel {
-            bail!("the WireGuard interface was reset");
-        }
-        let sum = |f: fn(&wireguard_control::PeerStats) -> u64| device.peers.iter().map(|p| f(&p.stats)).sum::<u64>();
-        self.current = (sum(|s| s.rx_bytes), sum(|s| s.tx_bytes));
-        let handshake = device.peers.iter().filter_map(|p| p.stats.last_handshake_time).max();
+        let reading = self.device.as_ref().context(NO_DEVICE)?.read()?;
+        self.current = (reading.rx_bytes, reading.tx_bytes);
         Ok(Stats {
             rx_bytes: self.earlier.0 + self.current.0,
             tx_bytes: self.earlier.1 + self.current.1,
-            last_handshake_secs: handshake
-                .filter(|t| *t > SystemTime::UNIX_EPOCH || self.backend == Backend::Userspace)
-                .map(|t| match self.backend {
-                    // boringtun reports the age where a point in time belongs.
-                    Backend::Userspace => t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs(),
-                    Backend::Kernel => SystemTime::now().duration_since(t).unwrap_or_default().as_secs(),
-                }),
+            last_handshake_secs: reading.handshake_age,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nudges_stay_inside_the_allowed_networks() {
-        let target = |dns: &[&str], allowed: &[&str]| {
-            let dns: Vec<IpAddr> = dns.iter().map(|d| d.parse().unwrap()).collect();
-            let allowed: Vec<IpNet> = allowed.iter().map(|a| a.parse().unwrap()).collect();
-            nudge_target(&dns, &allowed).map(|t| t.to_string())
-        };
-        assert_eq!(target(&["10.0.0.1"], &["0.0.0.0/0"]).unwrap(), "10.0.0.1");
-        assert_eq!(target(&["1.1.1.1"], &["10.0.0.0/8"]).unwrap(), "10.0.0.1");
-        assert_eq!(target(&[], &["::/0", "0.0.0.0/0"]).unwrap(), "192.0.2.1");
-        assert_eq!(target(&[], &["10.9.9.9/32"]).unwrap(), "10.9.9.9");
-        assert_eq!(target(&["fd00::1"], &["fd00::/8"]), None);
     }
 }

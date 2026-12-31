@@ -28,18 +28,70 @@ async fn open(address: &str) -> io::Result<Stream> {
     Stream::connect(address).await
 }
 
+/// What a client may do with the pipe: read, write and look at its owner. This is
+/// "generic read and write" without the right to create instances of the pipe.
+#[cfg(windows)]
+pub const CLIENT_ACCESS: u32 = 0x0012_019b;
+
 #[cfg(windows)]
 async fn open(address: &str) -> io::Result<Stream> {
-    const ERROR_PIPE_BUSY: i32 = 231;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, SECURITY_IDENTIFICATION};
+    let mut options = std::fs::OpenOptions::new();
+    // The server may learn who we are, but not act in our name.
+    options.access_mode(CLIENT_ACCESS).custom_flags(FILE_FLAG_OVERLAPPED).security_qos_flags(SECURITY_IDENTIFICATION);
     for _ in 0..40 {
-        match tokio::net::windows::named_pipe::ClientOptions::new().open(address) {
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+        match options.open(address) {
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.cast_signed()) => {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await
             }
-            other => return other,
+            Err(e) => return Err(e),
+            Ok(pipe) => {
+                check_server(&pipe)?;
+                // SAFETY: an open pipe in overlapped mode, handed over completely.
+                return unsafe { Stream::from_raw_handle(pipe.into_raw_handle()) };
+            }
         }
     }
     Err(io::ErrorKind::TimedOut.into())
+}
+
+/// While the service is not running, any program could create the pipe and wait
+/// for passwords. It cannot make the pipe belong to the system or to
+/// administrators, though.
+#[cfg(windows)]
+fn check_server(pipe: &std::fs::File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows_sys::Win32::Security::{
+        IsWellKnownSid, OWNER_SECURITY_INFORMATION, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
+    let (mut owner, mut descriptor) = (null_mut(), null_mut());
+    // SAFETY: the pipe is open. The owner points into the descriptor, which is
+    // ours to free afterwards.
+    let trusted = unsafe {
+        let code = GetSecurityInfo(
+            pipe.as_raw_handle(),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        );
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code.cast_signed()));
+        }
+        let trusted = [WinLocalSystemSid, WinBuiltinAdministratorsSid].iter().any(|k| IsWellKnownSid(owner, *k) != 0);
+        LocalFree(descriptor);
+        trusted
+    };
+    if trusted { Ok(()) } else { Err(io::Error::other("another program poses as the VPN Suite service")) }
 }
 
 /// Read one newline-terminated message; `None` at end of stream.

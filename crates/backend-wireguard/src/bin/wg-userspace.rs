@@ -4,11 +4,21 @@
 //! socket. It starts as root only to open the tun device and that socket, and
 //! gives up all privileges before it has a key or a peer.
 
-use boringtun::device::{DeviceConfig, DeviceHandle};
-use nix::unistd::{Gid, Uid, setgroups, setresgid, setresuid};
-use rustix::process::{Signal, set_parent_process_death_signal};
-use rustix::thread::set_no_new_privs;
+#[cfg(unix)]
+use {
+    boringtun::device::{DeviceConfig, DeviceHandle},
+    nix::unistd::{Gid, Uid, setgroups, setresgid, setresuid},
+    rustix::process::{Signal, set_parent_process_death_signal},
+    rustix::thread::set_no_new_privs,
+};
 
+#[cfg(windows)]
+fn main() {
+    eprintln!("not used on Windows, which has WireGuardNT");
+    std::process::exit(1);
+}
+
+#[cfg(unix)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Written by the daemon; nobody gains anything by running this by hand.
     // nosemgrep: rust.lang.security.args.args

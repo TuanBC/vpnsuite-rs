@@ -59,11 +59,25 @@ const BAD_CERTIFICATE: &[&str] =
     &["VERIFY ERROR: ", "VERIFY X509NAME ERROR: ", "VERIFY KU ERROR", "VERIFY EKU ERROR", "VERIFY nsCertType ERROR: "];
 const PUSH_REPLY: &str = "PUSH: Received control message: 'PUSH_REPLY";
 
+/// The driver behind OpenVPN's network adapter. Both carry every cipher. The third
+/// one, ovpn-dco, does not know the older ones that VPN Gate uses.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Adapter {
+    /// Plain IP packets. Needs LocalSystem, and OpenVPN before 2.7.
+    Wintun,
+    /// Looks like an Ethernet card.
+    Tap,
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// OpenVPN 2.6 or newer.
     pub program: PathBuf,
+    /// The tunnel interface. On Windows, an adapter that already exists.
     pub dev: String,
+    #[cfg(windows)]
+    pub adapter: Adapter,
     #[cfg(unix)]
     pub account: Account,
     /// Where the management socket or its password file goes. Created if missing.
@@ -335,7 +349,8 @@ fn is_cipher_name(name: &str) -> bool {
 
 /// Everything that is not in the profile, and that it cannot override: later
 /// options win, and the profile is read at `--config`.
-fn arguments(dev: &str) -> Vec<String> {
+fn arguments(options: &Options) -> Vec<String> {
+    let dev = &options.dev;
     let mut args: Vec<String> = vec!["--suppress-timestamps".into(), "--verb".into(), "3".into()];
     // The first matching filter decides, so ours come before the profile's.
     for prefix in WITHHELD {
@@ -353,17 +368,23 @@ fn arguments(dev: &str) -> Vec<String> {
     add(&format!("--dev-type tun --dev {dev}"));
     #[cfg(windows)]
     {
-        // The only driver that takes every cipher and exists in 2.6 and 2.7.
+        let driver = match options.adapter {
+            Adapter::Wintun => "wintun",
+            Adapter::Tap => "tap-windows6",
+        };
         // "manual" keeps OpenVPN from setting addresses by way of the driver.
-        add(&format!("--dev-node {dev} --windows-driver tap-windows6 --ip-win32 manual"));
+        add(&format!("--dev-node {dev} --windows-driver {driver} --ip-win32 manual"));
     }
     args
 }
 
 fn spawn(options: &Options, listener: &Listener) -> Result<Child> {
     let program = &options.program;
+    if !program.is_file() {
+        anyhow::bail!("OpenVPN is not installed: there is no {}", program.display());
+    }
     let mut command = Command::new(program);
-    command.args(arguments(&options.dev)).args(listener.arguments());
+    command.args(arguments(options)).args(listener.arguments());
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).env_clear();
     #[cfg(unix)]
     {
@@ -1050,12 +1071,64 @@ mod tests {
     /// Later options win, so nothing a profile says may come after ours.
     #[test]
     fn our_restrictions_come_after_the_profile() {
-        let args = arguments("tun");
+        let args = arguments(&Options {
+            program: PathBuf::new(),
+            dev: "tun".into(),
+            #[cfg(windows)]
+            adapter: Adapter::Wintun,
+            #[cfg(unix)]
+            account: Account { uid: 1, gid: 1 },
+            runtime_dir: PathBuf::new(),
+        });
         let at = |name: &str| args.iter().rposition(|a| a == name).unwrap();
         for option in ["--script-security", "--ifconfig-noexec", "--route-noexec", "--dev", "--auth-retry", "--verb"] {
             assert!(at(option) > at("--config"), "{option}");
         }
         assert!(at("--pull-filter") < at("--config"));
         assert_eq!(args[at("--script-security") + 1], "0");
+    }
+
+    /// Starts a real OpenVPN 2.6 as the service does, with a server that is not
+    /// there. Goes as far as possible without a tunnel adapter.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn openvpn_starts_and_can_be_stopped() {
+        let Some(program) = std::env::var_os("VPNSUITE_TEST_OPENVPN").map(PathBuf::from) else {
+            eprintln!("skipped: VPNSUITE_TEST_OPENVPN does not name an openvpn.exe");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let options =
+            Options { program, dev: "x".into(), adapter: Adapter::Wintun, runtime_dir: dir.path().to_owned() };
+        // The certificate is only an example; it is the name that matters here.
+        let text = "client\nremote 127.0.0.1 9\nauth-user-pass\npeer-fingerprint \
+            00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff\n";
+        let (profile, _) = Profile::parse(text).unwrap();
+        let credentials =
+            Credentials { username: "me".into(), password: Secret("p\"\\ x".into()), ..Default::default() };
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let mut session = OpenVpn2::start(options, profile, credentials, Arc::new(move |e| drop(tx.send(e))));
+        let mut seen = Vec::new();
+        let run = async {
+            while let Some(event) = events.recv().await {
+                match event {
+                    BackendEvent::Protect { id, .. } => session.ack(id, true),
+                    BackendEvent::Log(text) => {
+                        println!("{text}");
+                        if text.contains("link remote: ") {
+                            session.stop();
+                        }
+                        seen.push(text);
+                    }
+                    BackendEvent::Exit(reason) => return reason,
+                    _ => {}
+                }
+            }
+            panic!("no exit")
+        };
+        assert_eq!(tokio::time::timeout(Duration::from_secs(30), run).await.unwrap(), None);
+        assert!(seen.iter().any(|t| t.contains("link remote: ")), "{seen:?}");
+        assert!(!seen.iter().any(|t| t.contains("p\"")));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

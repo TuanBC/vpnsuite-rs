@@ -221,13 +221,12 @@ mod tcp {
             table = vec![0u32; size as usize / 4 + 1024]; // it can grow between two calls
         }
         // The number of rows, then the rows, which consist of six u32 each.
-        const ROW: usize = size_of::<MIB_TCPROW_OWNER_PID>() / 4;
-        let rows = table[1..].chunks_exact(ROW).take(table[0] as usize);
+        const { assert!(size_of::<MIB_TCPROW_OWNER_PID>() == 6 * 4) };
+        let (rows, _) = table[1..].as_chunks::<6>();
         // Ports are stored in network byte order in the low half.
         let port_of = |v: u32| u16::from_be((v & 0xffff) as u16);
-        rows.into_iter().any(|r| {
-            let [_, _, local_port, _, remote_port, owner] = *r else { return false };
-            port_of(local_port) == peer.port() && port_of(remote_port) == port && owner == pid
+        rows.iter().take(table[0] as usize).any(|[_, _, local_port, _, remote_port, owner]| {
+            port_of(*local_port) == peer.port() && port_of(*remote_port) == port && *owner == pid
         })
     }
 
@@ -245,12 +244,13 @@ mod tcp {
         async fn openvpn_accepts_only_the_right_password() {
             for right in [true, false] {
                 let dir = tempfile::tempdir().unwrap();
+                // Read only after the hold, which this never leaves.
+                let ca = dir.path().join("ca");
+                std::fs::write(&ca, "").unwrap();
                 let mut listener = Listener::with_dir(dir.path()).unwrap();
                 let mut command = tokio::process::Command::new("openvpn");
                 command.args("--dev null --ifconfig-noexec --management-client --management-hold".split(' '));
-                command.args(
-                    "--client --remote 127.0.0.1 --auth-user-pass --ca /etc/ssl/certs/ca-certificates.crt".split(' '),
-                );
+                command.args("--client --remote 127.0.0.1 --auth-user-pass --ca".split(' ')).arg(&ca);
                 command.args("--management-query-passwords".split(' ')).args(listener.arguments());
                 command.kill_on_drop(true).stdout(std::process::Stdio::null());
                 let Ok(child) = command.spawn() else {
@@ -262,7 +262,7 @@ mod tcp {
                 }
                 let result = tokio::time::timeout(Duration::from_secs(10), listener.accept(child.id().unwrap())).await;
                 assert_eq!(result.unwrap().is_ok(), right);
-                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
             }
         }
     }
