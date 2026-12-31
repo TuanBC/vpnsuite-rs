@@ -1,0 +1,5 @@
+# Lowest line coverage allowed, in percent, per crate (scripts/coverage.sh).
+# Raise a floor when the coverage rises; lower one only with the reason here.
+protocol 92
+core-net 85
+daemon 66

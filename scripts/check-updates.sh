@@ -43,6 +43,9 @@ file=scripts/fetch-openvpn3-core.sh
 report "OpenVPN 3 Core" "$file" "$(pinned "$file" "^readonly CORE_TAG=\"release/$v\"")" \
     "$(newest_tag OpenVPN/openvpn3 "release/$v")"
 
+file=scripts/coverage.sh
+report cargo-llvm-cov "$file" "$(pinned "$file" "^VERSION=$v\$")" "$(newest_tag taiki-e/cargo-llvm-cov "v$v")"
+
 file=scripts/security-scan.sh
 report Trivy "$file" "$(pinned "$file" ".*trivy/releases/download/v$v/.*")" "$(newest_tag aquasecurity/trivy "v$v")"
 report gitleaks "$file" "$(pinned "$file" ".*gitleaks/releases/download/v$v/.*")" "$(newest_tag gitleaks/gitleaks "v$v")"
