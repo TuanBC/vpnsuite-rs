@@ -20,8 +20,20 @@ out=dist/release
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
-# The last one that fits wins, so the target directory goes after the sources.
-export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$PWD=/vpnsuite --remap-path-prefix=$target_dir=/target"
+# Not RUSTFLAGS: cargo hashes those into the symbol names, and they would differ with
+# the paths, so the programs would still differ. The last remap that fits wins, so
+# the target directory goes after the sources.
+mkdir -p "$target_dir"
+remap="$target_dir/remap-rustc"
+{
+    printf '#!/usr/bin/env bash\nexec %s "$@"' "${RUSTC_WRAPPER:+$(printf '%q' "$RUSTC_WRAPPER")}"
+    for pair in "$cargo_home=/cargo" "$PWD=/vpnsuite" "$target_dir=/target"; do
+        printf ' %q' "--remap-path-prefix=$pair"
+    done
+    printf '\n'
+} >"$remap"
+chmod +x "$remap"
+export RUSTC_WRAPPER="$remap"
 export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$PWD=/vpnsuite -ffile-prefix-map=$target_dir=/target"
 
 if command -v dpkg >/dev/null; then
@@ -65,8 +77,11 @@ target/tools/trivy fs --quiet --format cyclonedx --skip-dirs target --skip-dirs 
         --argjson epoch "$SOURCE_DATE_EPOCH" '
         def header($name; $version; $licence): {type: "library", name: $name, version: $version,
             "bom-ref": $name, purl: "\($purl)/\($name)@\($version)", licenses: [{license: {id: $licence}}]};
-        # Trivy gives the document and some entries random ids and the time of the run.
+        # Trivy gives the document and some entries random ids and the time of the run,
+        # and lists them in no fixed order.
         def uuid: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+        def ordered: .components |= sort_by([.type, .name, .version, .purl])
+            | if .dependencies then .dependencies |= (map(.dependsOn |= (. // [] | sort))) else . end;
         def stable: ([.. | strings | select(test(uuid))] | reduce .[] as $id ({}; .[$id] //= "id-\(length)")) as $ids
             | walk(if type == "string" then $ids[.] // . else . end);
         .metadata.component.name = "vpnsuite" | .metadata.component.version = $version
@@ -76,7 +91,8 @@ target/tools/trivy fs --quiet --format cyclonedx --skip-dirs target --skip-dirs 
             properties: [{name: "syft:cpe23", value: "cpe:2.3:a:openvpn:openvpn_3:\($core):*:*:*:*:*:*:*"}],
             licenses: [{license: {id: "MPL-2.0"}}]},
             header($asio_name; $asio; "BSL-1.0"), header($xxhash_name; $xxhash; "BSD-2-Clause")]
-        | del(.serialNumber) | .metadata.timestamp = ($epoch | todate) | stable
+        | del(.serialNumber) | .metadata.timestamp = ($epoch | todate) | ordered | stable
+        | if .dependencies then .dependencies |= (map(.dependsOn |= sort) | sort_by(.ref)) else . end
     ' >"$out/vpnsuite_${VPNSUITE_VERSION}$suffix.cdx.json"
 
 # GitHub renames an uploaded file with "~" in its name, and then the checksums

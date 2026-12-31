@@ -25,11 +25,12 @@ else
 fi
 [[ -x target/tools/trivy ]] || scripts/security-scan.sh trivy
 
+commit="$(git rev-parse HEAD)" # once: both builds are of the same commit
 copies=("$work/a" "$work/another-place")
 for copy in "${copies[@]}"; do
     rm -rf "$copy"
     git clone --quiet --no-checkout "$root" "$copy"
-    git -C "$copy" checkout --quiet "$(git rev-parse HEAD)"
+    git -C "$copy" checkout --quiet "$commit"
     mkdir -p "$copy/target" "$copy/engine/third_party"
     cp -a target/tools "$copy/target/"
     # Saves a download; the script checks that it is the pinned commit.
