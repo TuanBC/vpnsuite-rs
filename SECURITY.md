@@ -34,7 +34,8 @@ filters of this program's provider) repeats that for traffic that does not follo
   through the tunnel. DHCP and neighbor discovery stay open.
 - To find a server's address while the tunnel is down, the daemon asks the name servers that were in use before the VPN.
   The answer is not authenticated, as with any first connection; it only decides which address the VPN programs may
-  contact, and the VPN protocol authenticates the server.
+  contact, and the VPN protocol authenticates the server. After a move to another network those name servers may not
+  answer; disconnecting and connecting again helps.
 - `vpnctl leak-check` and `vpnctl status` report routes that lead past the tunnel and public ranges declared as local.
 
 Only Pause and Disconnect remove the protection, and a restart of the service after a crash. If the service is gone and
