@@ -1,6 +1,6 @@
 use crate::journal::{Journal, ProcessRef};
 use crate::path::direct_route;
-use crate::{Backend, DnsConfig, Egress, Route, Target, TunnelConfig};
+use crate::{Backend, DnsConfig, Egress, Firewall, Helper, Route, Server, Target, TunnelConfig, is_local};
 use anyhow::{Context, Result, anyhow, bail};
 use ipnet::IpNet;
 use std::net::IpAddr;
@@ -16,18 +16,120 @@ pub enum NetworkChange {
 
 /// More than any real network pushes, and few enough to apply quickly.
 const MAX_ROUTES: usize = 1000;
+/// Servers that can be excepted from the tunnel at once: more than the peers a
+/// profile may name, and few enough that a flood of addresses opens little.
+const MAX_PINS: usize = 128;
 
 pub struct NetManager<B: Backend> {
     backend: B,
     journal: Journal,
     dev: String,
     active: Option<TunnelConfig>,
+    helper: Helper,
+    /// Ports of the current session's servers, with whether they are TCP.
+    ports: Vec<(u16, bool)>,
+    /// The filter as last installed by this process.
+    installed: Option<Firewall>,
 }
 
 impl<B: Backend> NetManager<B> {
     /// Call [`Self::recover`] before anything else.
     pub fn new(backend: B, journal_path: PathBuf, dev: &str) -> Result<Self> {
-        Ok(Self { backend, journal: Journal::load(journal_path)?, dev: dev.to_owned(), active: None })
+        Ok(Self {
+            backend,
+            journal: Journal::load(journal_path)?,
+            dev: dev.to_owned(),
+            active: None,
+            helper: Helper::default(),
+            ports: Vec::new(),
+            installed: None,
+        })
+    }
+
+    /// Who will speak to the servers, and on which ports (`true` for TCP). Call
+    /// for each new session.
+    pub fn set_server_access(&mut self, helper: Helper, mut ports: Vec<(u16, bool)>) {
+        ports.sort_unstable();
+        ports.dedup();
+        self.helper = helper;
+        self.ports = ports;
+    }
+
+    /// What the packet filter should let out now; `None` while nothing is protected.
+    fn firewall(&self) -> Result<Option<Firewall>> {
+        let tunnel = &self.journal.entries.tunnel;
+        let mut refused: Vec<IpNet> =
+            tunnel.iter().filter(|r| r.target == Target::Unreachable).map(|r| r.dest).collect();
+        if refused.is_empty() {
+            return Ok(None);
+        }
+        let full = halves(false).iter().all(|half| refused.contains(half));
+        // IPv6 has no business outside a full tunnel, whether or not the system
+        // seemed to have it when the routes were made.
+        if full {
+            refused.extend(halves(true).into_iter().filter(|half| !tunnel.iter().any(|r| r.dest == *half)));
+        }
+        let excluded = tunnel.iter().filter_map(|r| match &r.target {
+            Target::Dev { dev, .. } if *dev != self.dev => Some((r.dest, dev.clone())),
+            _ => None,
+        });
+        let local = self.backend.local_networks()?;
+        let local = local.into_iter().filter(|(net, dev)| *dev != self.dev && is_local(net));
+        let mut direct: Vec<(IpNet, String)> = excluded.chain(local).collect();
+        direct.sort();
+        direct.dedup();
+        let mut servers: Vec<Server> = self
+            .journal
+            .entries
+            .pins
+            .iter()
+            .flat_map(|pin| self.ports.iter().map(|&(port, tcp)| Server { ip: pin.dest.addr(), port, tcp }))
+            .collect();
+        servers.sort();
+        servers.dedup();
+        let helper = self.helper.clone();
+        Ok(Some(Firewall { tunnel: self.dev.clone(), refused, direct, servers, block_dns: full, helper }))
+    }
+
+    /// Bring the packet filter in line with the routes.
+    fn sync_firewall(&mut self) -> Result<()> {
+        let Some(wanted) = self.firewall()? else { return self.remove_firewall() };
+        if self.installed.as_ref() == Some(&wanted) && self.backend.firewall_intact() {
+            return Ok(());
+        }
+        self.installed = None;
+        let before = self.journal.entries.firewall;
+        self.journal.entries.firewall = true;
+        self.journal.save()?;
+        if let Err(e) = self.backend.set_firewall(&wanted) {
+            // It is all or nothing: with none before, there is none now, and
+            // nothing to remove where removing may not work either.
+            self.journal.entries.firewall = before;
+            self.journal.save()?;
+            return Err(e.context("cannot set up the firewall"));
+        }
+        self.installed = Some(wanted);
+        Ok(())
+    }
+
+    fn remove_firewall(&mut self) -> Result<()> {
+        self.installed = None;
+        if self.journal.entries.firewall {
+            self.backend.remove_firewall().context("cannot remove the firewall rules")?;
+            self.journal.entries.firewall = false;
+            self.journal.save()?;
+        }
+        Ok(())
+    }
+
+    /// Repair what must hold while traffic is refused and there is no tunnel.
+    pub fn check_blocked(&mut self) -> Result<()> {
+        if !self.routes_present()? {
+            let refusing: Vec<Route> =
+                self.journal.entries.tunnel.iter().filter(|r| r.target == Target::Unreachable).cloned().collect();
+            self.backend.put_routes(&refusing)?;
+        }
+        self.sync_firewall()
     }
 
     /// Undo everything an earlier run left behind. Returns whether there was
@@ -78,9 +180,20 @@ impl<B: Backend> NetManager<B> {
         if ip.is_loopback() {
             return Ok(());
         }
+        if ip.is_unspecified() || ip.is_multicast() || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast()) {
+            bail!("{ip} cannot be a VPN server");
+        }
         let routes = self.backend.routes(ip.is_ipv6())?;
         let route = direct_route(&routes, &self.dev, ip).ok_or_else(|| anyhow!("no network route to {ip}"))?;
-        self.put_pin(route)
+        let pins = &self.journal.entries.pins;
+        if pins.len() >= MAX_PINS && !pins.iter().any(|p| p.dest == route.dest) {
+            let oldest = self.journal.entries.pins[0].clone();
+            self.backend.del_routes(std::slice::from_ref(&oldest))?;
+            self.journal.entries.pins.remove(0);
+            self.journal.save()?;
+        }
+        self.put_pin(route)?;
+        self.sync_firewall()
     }
 
     fn put_pin(&mut self, route: Route) -> Result<()> {
@@ -101,6 +214,9 @@ impl<B: Backend> NetManager<B> {
         let mut errors = Vec::new();
         let left = self.delete_all(drop, &mut errors);
         self.journal.entries.pins.extend(left);
+        if let Err(e) = self.sync_firewall() {
+            errors.push(e);
+        }
         self.finish(errors)
     }
 
@@ -160,6 +276,9 @@ impl<B: Backend> NetManager<B> {
         keep.extend(self.delete_all(gone, &mut errors));
         self.journal.entries.tunnel = keep;
         self.remove_interface(&mut errors);
+        if let Err(e) = self.sync_firewall() {
+            errors.push(e);
+        }
         self.finish(errors)
     }
 
@@ -208,6 +327,7 @@ impl<B: Backend> NetManager<B> {
         self.backend.del_routes(&stale)?;
         self.journal.entries.tunnel = wanted;
         self.journal.save()?;
+        self.sync_firewall()?;
         self.active = Some(config.clone());
         Ok(())
     }
@@ -225,10 +345,6 @@ impl<B: Backend> NetManager<B> {
             },
         };
         let ipv6 = self.backend.ipv6_available();
-        // Two halves beat the existing default route without replacing it.
-        let halves = |v6: bool| if v6 { ["::/1", "8000::/1"] } else { ["0.0.0.0/1", "128.0.0.0/1"] };
-        let halves = |v6| halves(v6).map(|n| n.parse::<IpNet>().expect("constant"));
-
         let mut plan: Vec<Route> = Vec::new();
         if config.full_ipv4 {
             plan.extend(halves(false).map(into_tunnel));
@@ -300,6 +416,9 @@ impl<B: Backend> NetManager<B> {
     pub fn deactivate(&mut self) -> Result<()> {
         self.active = None;
         let mut errors = Vec::new();
+        if let Err(e) = self.remove_firewall() {
+            errors.push(e);
+        }
         if let Err(e) = self.revert_dns() {
             errors.push(e);
         }
@@ -363,6 +482,8 @@ impl<B: Backend> NetManager<B> {
             let dns_lost = self.journal.entries.dns.as_ref().is_some_and(|b| !self.backend.dns_intact(b));
             if change == NetworkChange::Moved || dns_lost || !self.routes_present()? {
                 self.try_activate(&config)?;
+            } else {
+                self.sync_firewall()?;
             }
         }
         Ok(change)
@@ -397,6 +518,12 @@ impl<B: Backend> NetManager<B> {
     }
 }
 
+/// Two halves that together cover everything, and beat a default route.
+fn halves(v6: bool) -> [IpNet; 2] {
+    let halves = if v6 { ["::/1", "8000::/1"] } else { ["0.0.0.0/1", "128.0.0.0/1"] };
+    halves.map(|n| n.parse().expect("constant"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +540,10 @@ mod tests {
         interface: Option<String>,
         no_ipv6: bool,
         killed: Vec<u32>,
+        firewall: Option<Firewall>,
+        local: Vec<(IpNet, String)>,
+        /// Installing and removing the filter fail, as without nftables.
+        no_filter: bool,
     }
 
     #[derive(Clone)]
@@ -496,6 +627,24 @@ mod tests {
         fn kill(&mut self, p: &ProcessRef) -> Result<()> {
             self.0.lock().unwrap().killed.push(p.pid);
             Ok(())
+        }
+        fn local_networks(&self) -> Result<Vec<(IpNet, String)>> {
+            Ok(self.0.lock().unwrap().local.clone())
+        }
+        fn set_firewall(&mut self, firewall: &Firewall) -> Result<()> {
+            if self.0.lock().unwrap().no_filter {
+                bail!("no packet filter");
+            }
+            self.change(|w| w.firewall = Some(firewall.clone()))
+        }
+        fn firewall_intact(&self) -> bool {
+            self.0.lock().unwrap().firewall.is_some()
+        }
+        fn remove_firewall(&mut self) -> Result<()> {
+            if self.0.lock().unwrap().no_filter {
+                bail!("no packet filter");
+            }
+            self.change(|w| w.firewall = None)
         }
     }
 
@@ -611,7 +760,8 @@ mod tests {
                 m.create_wireguard()?;
                 m.try_activate(&full())?;
                 m.deactivate()?;
-                m.try_activate(&full())
+                m.try_activate(&full())?;
+                m.hold()
             })();
             drop(m); // no cleanup: the process is gone
             s.fake.0.lock().unwrap().changes_left = None;
@@ -676,6 +826,18 @@ mod tests {
             }
             fn kill(&mut self, p: &ProcessRef) -> Result<()> {
                 self.0.kill(p)
+            }
+            fn local_networks(&self) -> Result<Vec<(IpNet, String)>> {
+                self.0.local_networks()
+            }
+            fn set_firewall(&mut self, f: &Firewall) -> Result<()> {
+                self.0.set_firewall(f)
+            }
+            fn firewall_intact(&self) -> bool {
+                self.0.firewall_intact()
+            }
+            fn remove_firewall(&mut self) -> Result<()> {
+                self.0.remove_firewall()
             }
         }
         drop(m);
@@ -785,6 +947,95 @@ mod tests {
         );
         assert!(v6(&TunnelConfig { full_ipv4: false, ..full() }, false).is_empty());
         assert!(v6(&full(), true).is_empty());
+    }
+
+    #[test]
+    fn the_filter_stands_while_traffic_is_protected() {
+        let s = Setup::new();
+        s.fake.0.lock().unwrap().local = vec![
+            ("192.168.1.0/24".parse().unwrap(), "eth0".into()),
+            ("198.18.0.0/15".parse().unwrap(), "eth0".into()),
+            ("10.8.0.0/24".parse().unwrap(), "tun".into()),
+        ];
+        let mut m = s.manager();
+        m.set_server_access(Helper { uid: Some(990), program: None }, vec![(1194, false), (443, true)]);
+        m.protect(ip("5.5.5.5")).unwrap();
+        assert_eq!(s.world().firewall, None, "nothing is protected yet");
+
+        m.activate(&full()).unwrap();
+        let filter = s.world().firewall.unwrap();
+        let net = |n: &str| n.parse::<IpNet>().unwrap();
+        assert!(filter.block_dns && filter.tunnel == "tun" && filter.helper.uid == Some(990));
+        for refused in ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"] {
+            assert!(filter.refused.contains(&net(refused)), "{refused} in {filter:?}");
+        }
+        // Excluded by the server, and the private network on the link; not the
+        // public one, and not the tunnel's own.
+        let direct: Vec<String> = filter.direct.iter().map(|(n, d)| format!("{n} {d}")).collect();
+        assert_eq!(direct, ["192.0.2.0/24 eth0", "192.168.1.0/24 eth0"]);
+        let server = |port, tcp| Server { ip: ip("5.5.5.5"), port, tcp };
+        assert_eq!(filter.servers, [server(443, true), server(1194, false)]);
+
+        // Without the tunnel it stays, and the server's exception goes.
+        m.hold().unwrap();
+        m.keep_protected(&[]).unwrap();
+        let held = s.world().firewall.unwrap();
+        assert!(held.servers.is_empty() && held.block_dns);
+
+        // Something else flushes the rules.
+        s.fake.0.lock().unwrap().firewall = None;
+        m.check_blocked().unwrap();
+        assert_eq!(s.world().firewall, Some(held));
+
+        m.teardown().unwrap();
+        assert_eq!(s.world(), world_with_local(&s));
+        assert!(!m.needs_recovery());
+    }
+
+    fn world_with_local(s: &Setup) -> World {
+        World { local: s.world().local, ..world() }
+    }
+
+    #[test]
+    fn without_a_packet_filter_activation_fails_and_leaves_nothing_behind() {
+        let s = Setup::new();
+        s.fake.0.lock().unwrap().no_filter = true;
+        let mut m = s.manager();
+        m.protect(ip("5.5.5.5")).unwrap();
+        let error = m.activate(&full()).unwrap_err();
+        assert_eq!(format!("{error:#}"), "cannot set up the firewall: no packet filter");
+        m.teardown().unwrap();
+        assert!(!m.needs_recovery() && s.ours().is_empty());
+    }
+
+    #[test]
+    fn a_split_tunnel_leaves_names_to_the_system_and_a_pause_lifts_the_filter() {
+        let s = Setup::new();
+        let mut m = s.manager();
+        let split = TunnelConfig { full_ipv4: false, dns: DnsConfig::default(), excluded: vec![], ..full() };
+        m.activate(&split).unwrap();
+        let filter = s.world().firewall.unwrap();
+        assert!(!filter.block_dns);
+        assert!(filter.refused.iter().all(|n| n.prefix_len() > 1), "{filter:?}");
+        m.deactivate().unwrap();
+        assert_eq!(s.world().firewall, None);
+    }
+
+    #[test]
+    fn exceptions_for_servers_are_bounded_and_only_for_hosts() {
+        let s = Setup::new();
+        let mut m = s.manager();
+        for bad in ["0.0.0.0", "224.0.0.1", "255.255.255.255", "::", "ff02::1"] {
+            assert!(m.protect(ip(bad)).is_err(), "{bad}");
+        }
+        for i in 0..200 {
+            m.protect(IpAddr::from([198, 18, 0, i])).unwrap();
+        }
+        let pins = s.ours();
+        assert_eq!(pins.len(), MAX_PINS);
+        assert!(pins.contains(&"198.18.0.199/32 eth0".to_owned()) && !pins.contains(&"198.18.0.0/32 eth0".to_owned()));
+        m.teardown().unwrap();
+        assert!(s.ours().is_empty());
     }
 
     #[test]

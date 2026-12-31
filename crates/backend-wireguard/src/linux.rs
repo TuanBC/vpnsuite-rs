@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::SystemTime;
 use vpnsuite_backend::Account;
+use vpnsuite_core_net::FWMARK;
 use wireguard_control::{Backend, Device as Info, DeviceUpdate, InterfaceName, Key, PeerConfigBuilder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,8 +70,18 @@ impl Device {
 
     pub fn configure(&self, config: &Config) -> Result<()> {
         let mut update = DeviceUpdate::new().set_private_key(Key(config.private_key.0));
-        if let Some(port) = config.listen_port {
-            update = update.set_listen_port(port);
+        // The daemon's firewall lets only the VPN reach the server, and knows it
+        // by the kernel's mark, or by the account that owns the helper's socket.
+        match self.backend {
+            Backend::Kernel => {
+                update = update.set_fwmark(FWMARK);
+                if let Some(port) = config.listen_port {
+                    update = update.set_listen_port(port);
+                }
+            }
+            // The helper made its first socket before it gave up being root; this
+            // makes it open another. Zero means any port.
+            Backend::Userspace => update = update.set_listen_port(config.listen_port.unwrap_or(0)),
         }
         Ok(update.apply(&self.interface, self.backend)?)
     }

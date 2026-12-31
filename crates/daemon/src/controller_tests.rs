@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Mutex, MutexGuard};
 use vpnsuite_backend::{BackendEvent, Failure};
 use vpnsuite_core_net::{
-    DnsBackup, DnsConfig, DnsServer, Egress as Way, FileState, KernelRoute, ProcessRef, Route, Target,
+    DnsBackup, DnsConfig, DnsServer, Egress as Way, FileState, Firewall, IpNet, KernelRoute, ProcessRef, Route, Target,
 };
 
 /// What the fake network holds, and what it is told to fail at.
@@ -17,6 +17,7 @@ struct World {
     fail_configure: bool,
     fail_dns: bool,
     fail_revert: bool,
+    firewall: Option<Firewall>,
 }
 
 #[derive(Clone)]
@@ -126,6 +127,20 @@ impl Backend for Net {
     fn kill(&mut self, _: &ProcessRef) -> Result<()> {
         Ok(())
     }
+    fn local_networks(&self) -> Result<Vec<(IpNet, String)>> {
+        Ok(vec![("192.168.1.0/24".parse()?, "eth0".into())])
+    }
+    fn set_firewall(&mut self, firewall: &Firewall) -> Result<()> {
+        self.world().firewall = Some(firewall.clone());
+        Ok(())
+    }
+    fn firewall_intact(&self) -> bool {
+        self.world().firewall.is_some()
+    }
+    fn remove_firewall(&mut self) -> Result<()> {
+        self.world().firewall = None;
+        Ok(())
+    }
 }
 
 /// What a fake session was asked to do.
@@ -148,6 +163,10 @@ impl Fakes {
 }
 
 impl Tunnels for Fakes {
+    fn helper(&self, _: &Profile) -> Helper {
+        Helper { uid: Some(990), program: None }
+    }
+
     fn start(&self, _: Profile, _: &Credentials, _: EventSink) -> Result<Box<dyn TunnelSession>> {
         let mut s = self.get();
         if std::mem::take(&mut s.fail_start) {
@@ -179,7 +198,8 @@ struct Lab {
     _dir: tempfile::TempDir,
 }
 
-const PROFILE: &str = "client\nremote 5.5.5.5 1194 udp\n<ca>\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n</ca>\n";
+const PROFILE: &str =
+    "client\nremote 5.5.5.5 1194 udp\n<ca>\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n</ca>\n";
 
 fn real_world() -> World {
     let route = |dest: &str, gateway: Option<&str>| KernelRoute {
@@ -510,4 +530,42 @@ fn a_pause_that_fails_leaves_the_tunnel_in_place() {
     lab.net.world().fail_revert = true;
     assert!(lab.command(pause(None)).is_err());
     assert!(!lab.open() && lab.state() == State::Connected);
+}
+
+#[test]
+fn the_filter_is_there_exactly_while_traffic_is_held_or_tunneled() {
+    let mut lab = Lab::new();
+    let filtered = |lab: &Lab| lab.net.world().firewall.clone();
+    lab.connected();
+    let filter = filtered(&lab).expect("connected");
+    assert!(filter.servers.iter().any(|s| s.ip.to_string() == "5.5.5.5" && s.port == 1194 && !s.tcp));
+    assert!(filter.block_dns && filter.helper.uid == Some(990));
+    lab.command(pause(None)).unwrap();
+    assert_eq!(filtered(&lab), None);
+    lab.command(Command::Resume).unwrap();
+    assert!(filtered(&lab).is_some());
+    lab.exit(Some("gone"));
+    let filter = filtered(&lab).expect("blocked");
+    assert!(filter.servers.is_empty(), "the server stays reachable: {filter:?}");
+    lab.net.world().firewall = None;
+    lab.tick();
+    assert!(filtered(&lab).is_some(), "not repaired");
+    lab.command(Command::Disconnect).unwrap();
+    assert_eq!(filtered(&lab), None);
+
+    lab.connected();
+    lab.command(pause(Some(600))).unwrap();
+    lab.exit(None);
+    assert!(filtered(&lab).is_some(), "a timed pause ran out of session");
+}
+
+#[tokio::test]
+async fn shutting_down_while_blocked_opens_traffic() {
+    let mut lab = Lab::new();
+    lab.blocked();
+    let (tx, rx) = mpsc::unbounded_channel();
+    tx.send(Msg::Shutdown).unwrap();
+    lab.c.run(rx).await;
+    assert!(!lab.net.blocked("9.9.9.9") && lab.net.ours().is_empty());
+    assert_eq!(lab.net.world().firewall, None);
 }

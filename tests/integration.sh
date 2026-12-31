@@ -4,10 +4,10 @@
 #   cargo build --release && cmake --build engine/build/engine
 #
 #   tests/integration.sh           every group, in parallel, each in its own lab
-#   tests/integration.sh GROUP     one of: basics package pause network crash blocked attacks old ipv6 wireguard
+#   tests/integration.sh GROUP     one of: basics package pause network crash blocked filter attacks old ipv6 wireguard
 set -uo pipefail
 
-groups=(basics package pause network crash blocked attacks old ipv6 wireguard)
+groups=(basics package pause network crash blocked filter attacks old ipv6 wireguard)
 if (($# == 0)); then
     out="$(mktemp -d)"
     for group in "${groups[@]}"; do
@@ -102,6 +102,7 @@ snapshot() {
     client ip -6 route show 2>/dev/null | sort
     client cat /etc/resolv.conf
     client ip -br link show | awk '{print $1}'
+    client nft list ruleset
 }
 clean() { equal "$(snapshot)" "$original"; }
 unprivileged() { # PROGRAM
@@ -119,6 +120,17 @@ nothing_leaks() { # SECONDS
         sleep 0.05
     done
     equal "$seen" ""
+}
+
+filtered() { client nft list table inet vpnsuite >/dev/null 2>&1; }
+not() { ! "$@"; }
+# A web request from a program that binds its socket to an interface, which
+# takes it past every route that does not use that interface.
+bound_web() { client curl -s -m 2 --noproxy '*' --interface eth0 http://203.0.113.80/; }
+# Whether a program other than the VPN may send one datagram there.
+may_send() { # ADDRESS PORT
+    client python3 -I -c 'import socket, sys
+socket.socket(type=socket.SOCK_DGRAM).sendto(b"x", (sys.argv[1], int(sys.argv[2])))' "$1" "$2" 2>/dev/null
 }
 
 connect() { echo "${2:-test}" | ctl connect "$1" -u "${3:-test}" --password-stdin >/dev/null; }
@@ -378,6 +390,68 @@ test_blocked() {
     check "a session that ends during an open-ended pause" until_true 5 is state disconnected
     check "  leaves traffic direct, as asked" equal "$(web)" 10.80.1.2
     check "  and restores everything" clean
+}
+
+# What routes alone cannot hold, and the firewall must.
+test_filter() {
+    check "without the VPN a bound socket goes out directly" equal "$(bound_web)" 10.80.1.2
+
+    connect full
+    check "the firewall is in place" filtered
+    check "  the tunnel works through it" in_tunnel
+    check "  a socket bound to the network card gets nowhere" equal "$(bound_web)" ""
+    client ip route add 203.0.113.80/32 via 10.80.1.1 dev eth0
+    check "  nor does a more specific route that another program adds" equal "$(web)" ""
+    client ip route del 203.0.113.80/32 via 10.80.1.1 dev eth0
+
+    check "other programs cannot use the server's exception" not may_send 198.51.100.10 1194
+    check "  on any port" not may_send 198.51.100.10 9999
+    check "name lookups past the tunnel are refused" not may_send 10.80.1.1 53
+    check "  over TLS too" not may_send 10.80.1.1 853
+    check "  the local network itself stays usable" may_send 10.80.1.1 9999
+
+
+    client nft flush ruleset
+    check "rules that another program flushes come back" until_true 15 filtered
+
+    ctl pause >/dev/null
+    check "pause lifts the firewall" not filtered
+    check "  also for a bound socket" equal "$(bound_web)" 10.80.1.2
+    ctl resume >/dev/null
+    check "  and resume restores it" filtered
+
+    crash_engine
+    check "while blocked the firewall stays" filtered
+    check "  a bound socket gets nowhere" equal "$(bound_web)" ""
+    check "  nor does the server's address" not may_send 198.51.100.10 1194
+    check "  nor a name lookup" not may_send 10.80.1.1 53
+    check "  disconnect removes it" ctl disconnect
+    check "    exactly" clean
+
+    connect split
+    check "a split tunnel leaves names and the rest alone" may_send 10.80.1.1 53
+    check "  and other destinations" may_send 198.51.100.11 9999
+    check "  but holds its own networks against a bound socket" equal "$(bound_web)" ""
+    ctl disconnect >/dev/null
+
+    connect full
+    kill -KILL "$daemon"
+    wait "$daemon" 2>/dev/null
+    check "after the service is killed the firewall remains" filtered
+    check "  and nothing leaks" equal "$(bound_web)" ""
+    start_daemon
+    check "  until it starts again and restores everything" until_true 5 clean
+
+    # What the documentation says to do if it never starts again.
+    connect full
+    kill -KILL "$daemon"
+    wait "$daemon" 2>/dev/null
+    pkill -KILL -x ovpn3-engine
+    check "the rules can be removed by hand" client nft delete table inet vpnsuite
+    check "  and the routes" client sh -c "ip route flush proto 157 && ip -6 route flush proto 157"
+    check "  which opens the network" equal "$(web)" 10.80.1.2
+    start_daemon
+    check "  and the service restores the rest" until_true 5 clean
 }
 
 # A server that somebody hostile runs: evil NAME PORT CONFIG-LINE...

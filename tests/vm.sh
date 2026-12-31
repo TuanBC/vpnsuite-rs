@@ -45,7 +45,7 @@ add() {
     if [[ "$file" == *.zst ]]; then zstd -dqc "$file"; else cat "$file"; fi >"$work/fs/modules/$name.ko"
 }
 [[ -f "$modules/modules.dep" ]] || depmod -b "$kernel_dir" "$(basename "$modules")"
-for m in 9pnet_virtio 9p overlay veth tun wireguard; do add "$m"; done
+for m in 9pnet_virtio 9p overlay veth tun wireguard nf_tables nft_reject_inet; do add "$m"; done
 
 {
     # shellcheck disable=SC2016 # expands inside the machine

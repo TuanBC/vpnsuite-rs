@@ -81,7 +81,7 @@ Section: net
 Priority: optional
 Architecture: $ARCH
 Maintainer: The vpnsuite authors <root@localhost>
-Depends: $LINKED, iproute2, systemd, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0
+Depends: $LINKED, iproute2, nftables, systemd, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0
 Recommends: xdg-desktop-portal, gnome-keyring | kwalletmanager
 Description: desktop VPN client for OpenVPN and WireGuard with pause and resume
  Privileged daemon (vpn-daemon) run by systemd, the ovpn3-engine tunnel
@@ -122,6 +122,11 @@ if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
         systemctl stop vpnsuite.service || true
         systemctl disable vpnsuite.service || true
     fi
+    # A service that stopped cleanly left nothing. After a crash, this is what
+    # would otherwise keep the network blocked with nothing left to undo it.
+    nft delete table inet vpnsuite 2>/dev/null || true
+    ip route flush proto 157 2>/dev/null || true
+    ip -6 route flush proto 157 2>/dev/null || true
 fi
 
 exit 0

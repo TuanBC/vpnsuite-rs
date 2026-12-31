@@ -17,7 +17,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use vpnsuite_backend::{BackendEvent, EventSink, Progress, TunnelSession};
 use vpnsuite_backend_openvpn::{OpenVpn, Options as OpenVpnOptions};
 use vpnsuite_backend_wireguard::{Options as WireGuardOptions, WireGuard};
-use vpnsuite_core_net::{Backend, NetManager, NetworkChange, TunnelConfig};
+use vpnsuite_core_net::{Backend, Helper, NetManager, NetworkChange, TunnelConfig, is_local};
 use vpnsuite_protocol::{
     Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_PAUSE_SECS, PROTOCOL_VERSION,
     ProfileInfo, Reply, SessionDetails, Severity, State, Status, printable,
@@ -67,6 +67,8 @@ struct Session {
     /// Started while traffic was blocked, so however it ends, traffic stays
     /// blocked unless the user asks otherwise.
     held: bool,
+    /// Server addresses that the profile states itself.
+    literals: Vec<IpAddr>,
     next_network_check: Instant,
 }
 
@@ -79,9 +81,27 @@ pub struct Programs {
 /// Starts sessions. Tests replace it.
 pub trait Tunnels: Send {
     fn start(&self, profile: Profile, credentials: &Credentials, events: EventSink) -> Result<Box<dyn TunnelSession>>;
+    /// What tells the programs that speak to the servers apart from others.
+    fn helper(&self, profile: &Profile) -> Helper;
 }
 
 impl Tunnels for Programs {
+    #[cfg(unix)]
+    fn helper(&self, profile: &Profile) -> Helper {
+        let uid = match profile {
+            Profile::OpenVpn(_) => self.openvpn.uid,
+            Profile::WireGuard(_) => self.wireguard.account.uid,
+        };
+        Helper { uid: Some(uid), program: None }
+    }
+
+    #[cfg(windows)]
+    fn helper(&self, profile: &Profile) -> Helper {
+        // WireGuard's packets are sent by its driver, not by a program.
+        let program = matches!(profile, Profile::OpenVpn(_)).then(|| self.openvpn.program.clone());
+        Helper { uid: None, program }
+    }
+
     fn start(&self, profile: Profile, credentials: &Credentials, events: EventSink) -> Result<Box<dyn TunnelSession>> {
         Ok(match profile {
             Profile::OpenVpn(profile) => Box::new(OpenVpn::start(&self.openvpn, &profile, credentials, events)?),
@@ -217,7 +237,9 @@ impl<B: Backend> Controller<B> {
         }
         let Some(s) = &mut self.session else {
             self.next_tick = now + ROLLBACK_RETRY_INTERVAL;
-            if self.blocked.is_none() && self.net.needs_recovery() {
+            if self.blocked.is_some() {
+                self.check_blocked();
+            } else if self.net.needs_recovery() {
                 match self.net.recover() {
                     Ok(_) => self.log(Severity::Info, "Network settings restored"),
                     Err(e) => self.log(Severity::Error, &format!("Cannot restore network settings: {e:#}")),
@@ -249,6 +271,9 @@ impl<B: Backend> Controller<B> {
     }
 
     fn check_network(&mut self, now: Instant) {
+        if self.session.is_some() && self.holding() {
+            self.check_blocked();
+        }
         let Some(s) = &mut self.session else { return };
         if s.connected.is_none() || s.stopping.is_some() || s.next_network_check > now {
             return;
@@ -347,6 +372,10 @@ impl<B: Backend> Controller<B> {
             }
             let _ = tx.send(Msg::Backend { session: id, event });
         });
+        let servers = servers(&profile);
+        let ports = servers.iter().map(|(_, port, tcp)| (*port, *tcp)).collect();
+        self.net.set_server_access(self.tunnels.helper(&profile), ports);
+        let literals = servers.iter().filter_map(|(host, ..)| host.parse().ok()).collect();
         let backend = match self.tunnels.start(profile, &credentials, events) {
             Ok(backend) => backend,
             Err(e) => {
@@ -375,6 +404,7 @@ impl<B: Backend> Controller<B> {
             stopping: None,
             wanted: false,
             held: held.is_some(),
+            literals,
             next_network_check: now,
         });
         Ok(())
@@ -478,8 +508,15 @@ impl<B: Backend> Controller<B> {
             BackendEvent::Protect { id, ip } => {
                 let result = self.net.protect(ip);
                 s.backend.ack(id, result.is_ok());
+                // Whoever answers name lookups chooses where the VPN connects to.
+                let surprising = is_local(&ip.into()) && !s.literals.contains(&ip);
                 if let Err(e) = result {
                     self.log(Severity::Warning, &format!("{e:#}"));
+                } else if surprising {
+                    self.log(
+                        Severity::Warning,
+                        &format!("The server's name leads to the private address {ip}: check that this is expected"),
+                    );
                 }
             }
             BackendEvent::CreateInterface { id } => {
@@ -645,6 +682,14 @@ impl<B: Backend> Controller<B> {
             || self.session.as_ref().is_some_and(|s| s.held && s.pause.is_none() && !self.net.is_active())
     }
 
+    /// The refusing routes and the filter must outlast whatever else changes
+    /// the network settings.
+    fn check_blocked(&mut self) {
+        if let Err(e) = self.net.check_blocked() {
+            self.log(Severity::Error, &format!("Cannot keep traffic blocked: {e:#}"));
+        }
+    }
+
     fn leak_check(&self) -> Result<LeakReport> {
         let convert = |e: Option<vpnsuite_core_net::Egress>| match e {
             None => Egress::Tunnel,
@@ -684,6 +729,21 @@ impl<B: Backend> Controller<B> {
             }
         }
         Ok(LeakReport { ipv4, ipv6, dns, problems })
+    }
+}
+
+/// The servers of a profile as (host, port, TCP).
+fn servers(profile: &Profile) -> Vec<(String, u16, bool)> {
+    match profile {
+        Profile::OpenVpn(profile) => profile
+            .remotes()
+            .into_iter()
+            .filter_map(|r| Some((r.host, r.port.parse().ok()?, r.proto.starts_with("tcp"))))
+            .collect(),
+        Profile::WireGuard(config) => {
+            let endpoints = config.peers.iter().filter_map(|p| p.endpoint.as_ref());
+            endpoints.map(|e| (e.host.clone(), e.port, false)).collect()
+        }
     }
 }
 

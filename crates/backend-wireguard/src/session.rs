@@ -161,6 +161,14 @@ struct Session {
     current: (u64, u64),
 }
 
+/// Whether a process has given up every identity but `uid`.
+#[cfg(unix)]
+fn runs_as(pid: u32, uid: u32) -> bool {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let ids = status.lines().find_map(|l| l.strip_prefix("Uid:"));
+    ids.is_some_and(|ids| ids.split_whitespace().all(|id| id.parse() == Ok(uid)))
+}
+
 impl Session {
     fn run(mut self) {
         let reason = match self.session() {
@@ -346,8 +354,10 @@ impl Session {
             self.shared.emit(BackendEvent::Process(process));
         }
         let device = Device::userspace(&self.options.dev)?;
+        let uid = self.options.account.uid;
         for _ in 0..100 {
-            if device.read().is_ok() {
+            // Configured only once it runs as that account: see `Device::configure`.
+            if device.read().is_ok() && runs_as(pid, uid) {
                 return Ok(device);
             }
             std::thread::sleep(Duration::from_millis(50));
