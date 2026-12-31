@@ -31,7 +31,9 @@ jobs:
     steps:
       - id: compare
         run: |
-          last="$(gh release list --limit 100 --json tagName -q '[.[].tagName | select(startswith("nightly-"))] | sort | last // ""')"
+          # By when it was published, and not a draft that a failed run left behind.
+          last="$(gh release list --limit 100 --json tagName,isDraft,publishedAt \
+            -q '[.[] | select((.isDraft | not) and (.tagName | startswith("nightly-")))] | sort_by(.publishedAt) | last.tagName // ""')"
           commit=""
           [[ -z "$last" ]] || commit="$(gh api "repos/$GH_REPO/commits/$last" -q .sha)"
           if [[ "$commit" == "$GITHUB_SHA" ]]; then
@@ -41,6 +43,14 @@ jobs:
             echo "build=true" >>"$GITHUB_OUTPUT"
           fi
 
+  # The same gate as for a release.
+  security:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/security.yml
+
   package:
     needs: check
     if: needs.check.outputs.build == 'true'
@@ -49,10 +59,11 @@ jobs:
     uses: ./.github/workflows/package.yml
     with:
       nightly: true
+      gate: true
 
   # The only job that may write. It runs no code from the repository.
   publish:
-    needs: package
+    needs: [security, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -69,16 +80,47 @@ jobs:
         with:
           name: windows
           path: release
+      # A draft has no tag yet, so a failed run would leave it for good.
+      - name: Delete drafts of failed runs
+        run: |
+          gh release list --limit 100 --json tagName,isDraft \
+            -q '.[] | select(.isDraft and (.tagName | startswith("nightly-"))) | .tagName' |
+            while read -r tag; do gh release delete "$tag" --yes; done
       - name: Publish
         run: |
           (cd release && sha256sum -c SHA256SUMS SHA256SUMS-windows)
           tag="nightly-$(date -u +%Y%m%d)-${GITHUB_SHA:0:7}"
           gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
             --title "Nightly $(date -u +%Y-%m-%d)" \
-            --notes "Automatic build of ${GITHUB_SHA:0:7}. The files passed the automatic tests on Linux and Windows, but nobody has tried them yet." release/*
+            --notes "Automatic build of ${GITHUB_SHA:0:7}. The files passed the automatic tests on Linux and Windows, but nobody has tried them yet. The Windows version is experimental." release/*
           gh release edit "$tag" --draft=false
       - name: Delete old nightlies
         run: |
-          gh release list --limit 100 --json tagName \
-            -q "[.[].tagName | select(startswith(\"nightly-\"))] | sort | reverse | .[$KEEP:][]" |
+          gh release list --limit 100 --json tagName,isDraft,publishedAt \
+            -q "[.[] | select((.isDraft | not) and (.tagName | startswith(\"nightly-\")))] |
+              sort_by(.publishedAt) | reverse | .[$KEEP:][].tagName" |
             while read -r tag; do gh release delete "$tag" --cleanup-tag --yes; done
+
+  # A failed night is easy to miss: it becomes an issue.
+  alert:
+    needs: [check, security, package, publish]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open an issue, or add to the open one
+        run: |
+          title="The nightly build fails"
+          number="$(gh issue list --state open --limit 100 --json number,title \
+            -q "[.[] | select(.title == \"$title\") | .number] | first // \"\"")"
+          if [[ -n "$number" ]]; then
+            gh issue comment "$number" --body "It failed again: $RUN"
+          else
+            gh issue create --title "$title" --body "See $RUN. Close this when a nightly works again."
+          fi
