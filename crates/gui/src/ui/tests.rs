@@ -1,8 +1,8 @@
 use super::*;
 use crate::settings::Settings;
 use i_slint_backend_testing::ElementHandle;
-use std::time::Duration;
 use slint::platform::{Key, WindowEvent};
+use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// A window on the testing backend, wired as in the program.
@@ -101,7 +101,8 @@ fn the_sign_in_dialog_forgets_secrets_and_escape_closes_it() {
     let a = profile("a", "work", true);
     snapshot(vec![a.clone()], Status::default());
     let known = Credentials { username: "me".into(), password: Secret("hunter2".into()), ..Default::default() };
-    let ask = || ToUi::AskCredentials { profile: a.clone(), known: Box::new(known.clone()), question: None, saved: false };
+    let ask =
+        || ToUi::AskCredentials { profile: a.clone(), known: Box::new(known.clone()), question: None, saved: false };
 
     update(ask());
     assert!(state.get_asking() && state.get_remember());
@@ -283,7 +284,12 @@ fn shortcuts_work_again_after_the_sign_in_dialog() {
     };
     control("2");
     assert_eq!(window.get_view(), 1);
-    update(ToUi::AskCredentials { profile: profile("a", "work", true), known: Box::default(), question: None, saved: false });
+    update(ToUi::AskCredentials {
+        profile: profile("a", "work", true),
+        known: Box::default(),
+        question: None,
+        saved: false,
+    });
     press(&window, Key::Escape);
     assert!(!window.global::<AppState>().get_asking(), "Escape closes it");
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20)); // change handlers run

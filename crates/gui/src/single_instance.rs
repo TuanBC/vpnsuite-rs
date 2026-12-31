@@ -42,13 +42,35 @@ pub fn acquire(files: &[PathBuf], deliver: impl Fn(Vec<PathBuf>) + Send + 'stati
 fn acquire_at(path: &std::path::Path, files: &[PathBuf], deliver: impl Fn(Vec<PathBuf>) + Send + 'static) -> bool {
     use std::io::{Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
-    if let Ok(mut running) = UnixStream::connect(path) {
+    let hand_over = || {
+        let Ok(mut running) = UnixStream::connect(path) else { return false };
         let _ = running.write_all(&encode(files));
+        true
+    };
+    if hand_over() {
         return false;
     }
+    // Several started at once, as for several files opened together: only the
+    // holder of the lock may replace the socket.
+    let lock = std::fs::File::options().create(true).truncate(false).write(true).open(path.with_extension("lock"));
+    let lock = match lock.map(|file| (file.try_lock(), file)) {
+        Ok((Ok(()), file)) => Some(file),
+        Ok((Err(std::fs::TryLockError::WouldBlock), _)) => {
+            // The holder may not be listening yet.
+            for _ in 0..40 {
+                if hand_over() {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            return true; // it does not answer: better a second window than none
+        }
+        _ => None, // no locks here
+    };
     let _ = std::fs::remove_file(path); // left by a crash
     if let Ok(listener) = UnixListener::bind(path) {
         std::thread::spawn(move || {
+            let _held = lock; // for as long as the program runs
             for stream in listener.incoming().flatten() {
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                 let mut bytes = Vec::new();
@@ -65,33 +87,38 @@ pub fn acquire(files: &[PathBuf], deliver: impl Fn(Vec<PathBuf>) + Send + 'stati
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
-    const ERROR_PIPE_BUSY: i32 = 231;
+    const ERROR_NO_DATA: i32 = 232;
     let name = format!(r"\\.\pipe\vpnsuite-gui-{}", std::env::var("USERNAME").unwrap_or_default());
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
-    let handed_over = runtime.block_on(async {
+    // `Err` says whether to run; `Ok` is the pipe of the first copy.
+    let first = runtime.block_on(async {
         for _ in 0..40 {
-            match ClientOptions::new().open(&name) {
-                Ok(mut running) => {
-                    let _ = running.write_all(&encode(files)).await;
-                    let _ = running.flush().await;
-                    return true;
-                }
-                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(_) => return false,
+            if let Ok(mut running) = ClientOptions::new().open(&name) {
+                let _ = running.write_all(&encode(files)).await;
+                let _ = running.flush().await;
+                return Err(false);
             }
+            // Made here, not in the thread, so that of several started at once
+            // only one succeeds and the others find it.
+            if let Ok(server) = ServerOptions::new().first_pipe_instance(true).create(&name) {
+                return Ok(server);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        true
+        Err(false) // there is one, too busy to answer
     });
-    if handed_over {
-        return false;
-    }
+    let mut server = match first {
+        Ok(server) => server,
+        Err(run) => return run,
+    };
     std::thread::spawn(move || {
         runtime.block_on(async {
-            let Ok(mut server) = ServerOptions::new().first_pipe_instance(true).create(&name) else { return };
             loop {
-                let connected = server.connect().await.is_ok();
+                // A client that has written and left again still left its files.
+                let connected = match server.connect().await {
+                    Ok(()) => true,
+                    Err(e) => e.raw_os_error() == Some(ERROR_NO_DATA),
+                };
                 // The next instance first, so that there is always one.
                 let Ok(next) = ServerOptions::new().create(&name) else { return };
                 let pipe = std::mem::replace(&mut server, next);
@@ -126,6 +153,41 @@ mod tests {
         assert_eq!(files[1], std::env::current_dir().unwrap().join("relative.conf"));
         assert!(!acquire_at(&path, &[], |_| {}));
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn of_several_started_at_once_one_stays() {
+        for round in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("s");
+            drop(std::os::unix::net::UnixListener::bind(&path).unwrap()); // left by a crash
+            let (tx, rx) = channel();
+            let together = std::sync::Barrier::new(8);
+            let stayed = std::thread::scope(|scope| {
+                let starts: Vec<_> = (0..8)
+                    .map(|i| {
+                        let (tx, path, together) = (tx.clone(), &path, &together);
+                        scope.spawn(move || {
+                            together.wait();
+                            let file = PathBuf::from(format!("/{i}"));
+                            let sent = tx.clone();
+                            let first = acquire_at(path, std::slice::from_ref(&file), move |files| {
+                                drop(sent.send(files));
+                            });
+                            if first {
+                                tx.send(vec![file]).unwrap();
+                            }
+                            usize::from(first)
+                        })
+                    })
+                    .collect();
+                starts.into_iter().map(|s| s.join().unwrap()).sum::<usize>()
+            });
+            assert_eq!(stayed, 1, "round {round}");
+            let mut files: Vec<_> = (0..8).flat_map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap()).collect();
+            files.sort();
+            assert_eq!(files.len(), 8);
+        }
     }
 
     #[test]

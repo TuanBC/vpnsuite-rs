@@ -40,7 +40,9 @@ fn main() -> anyhow::Result<()> {
             _ => files.push(PathBuf::from(arg)),
         }
     }
-    if !single_instance::acquire(&files, |files| deliver(ToUi::Open(files))) {
+    // Other copies may hand over files before there is a window to take them.
+    let (handover, handed_over) = std::sync::mpsc::channel();
+    if !single_instance::acquire(&files, move |files| drop(handover.send(files))) {
         return Ok(());
     }
 
@@ -66,6 +68,7 @@ fn main() -> anyhow::Result<()> {
     let settings_path = settings::file();
     let settings = settings_path.as_deref().map(settings::Settings::load).unwrap_or_default();
     UI.set(Some(Ui::new(window, link, settings, settings_path)));
+    std::thread::spawn(move || handed_over.into_iter().for_each(|files| deliver(ToUi::Open(files))));
 
     let clock = slint::Timer::default();
     clock.start(slint::TimerMode::Repeated, Duration::from_millis(500), || {
