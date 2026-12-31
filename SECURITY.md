@@ -23,3 +23,6 @@ not trusted with root.
 Known limits: a network can hand out routes that are more specific than the VPN's (known as TunnelVision) and so pull chosen
 addresses out of the tunnel; `vpnctl leak-check` does not look for that yet. While paused, traffic is not protected, which is the purpose of pausing. With kernel WireGuard, packets are
 handled in the kernel.
+
+What each state lets through, per platform: [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md). What the program stores and
+sends: [PRIVACY.md](PRIVACY.md).
