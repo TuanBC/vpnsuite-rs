@@ -52,7 +52,12 @@ impl LogFile {
             }
             let (path, old) = (self.path.clone(), self.old(1));
             drop(self);
-            std::fs::rename(&path, old)?;
+            // Another program may hold a file open so that it cannot be renamed.
+            // Then the file starts anew: losing old lines beats losing all later
+            // ones, and it must not grow.
+            if std::fs::rename(&path, old).is_err() {
+                std::fs::File::create(&path)?;
+            }
             self = Self::open(&path)?;
         }
         self.file.write_all(line.as_bytes())?;
@@ -170,6 +175,18 @@ mod tests {
             assert!(std::fs::metadata(dir.path().join(name)).unwrap().len() <= FILE_BYTES);
         }
         assert!(std::fs::read_to_string(&path).unwrap().lines().last().unwrap().contains(" 3999 x"));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_set_aside_starts_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.log");
+        std::fs::create_dir_all(dir.path().join("daemon.log.1/in-the-way")).unwrap();
+        let mut logs = Logs::default();
+        logs.persist_to(&path).unwrap();
+        (0..2500).for_each(|i| logs.push(0, Severity::Info, &format!("{i} {}", "x".repeat(1000))));
+        assert!(std::fs::metadata(&path).unwrap().len() <= FILE_BYTES);
+        assert!(std::fs::read_to_string(&path).unwrap().lines().last().unwrap().contains(" 2499 x"));
     }
 
     #[test]
