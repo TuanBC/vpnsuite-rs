@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tries scripts/release.sh prepare and scripts/release-notes.sh on a copy of the
-# repository. Needs git and cargo with the crates already downloaded.
+# repository, and the weekly report of .github/workflows/watch.yml with a stand-in
+# for gh. Needs git and cargo with the crates already downloaded.
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 work="$(mktemp -d)"
@@ -53,6 +54,50 @@ check "  in one commit on its branch" bash -c '[[ $(git branch --show-current) =
 version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$root/Cargo.toml")"
 check "the real CHANGELOG.md can be released" bash -c \
     "cd '$root' && { scripts/release-notes.sh Unreleased || scripts/release-notes.sh '$version'; }"
+
+# The last step of watch.yml, as it is there.
+mkdir "$work/watch" "$work/bin"
+awk '/- name: Open an issue, or update the open one/ { step = 1; next }
+     step && /^        run: \|$/ { run = 1; next }
+     run { print substr($0, 11) }' "$root/.github/workflows/watch.yml" >"$work/report.sh"
+cat >"$work/bin/gh" <<'GH'
+#!/usr/bin/env bash
+# Records what would change, and keeps the text of the one issue.
+case "$1 $2" in
+    "issue list") echo "${ISSUE:-}" ;;
+    "issue view") cat body.md ;;
+    *)
+        echo "$2" >>calls
+        [[ "$2" != create && "$2" != edit ]] || cp findings.md body.md
+        ;;
+esac
+GH
+chmod +x "$work/bin/gh"
+report() { # OPEN-ISSUE RESULT-OF-THE-CHECKS LIST-OF-UPDATES: prints what it did to issues
+    (
+        cd "$work/watch" || return
+        rm -f findings.md
+        : >calls
+        printf '%s' "$3" >updates.md
+        PATH="$work/bin:$PATH" ISSUE="$1" RUN=https://example.invalid/run/$RANDOM UPDATES=success \
+            PUBLISHED="$2" SANITIZE=success FUZZ=success bash -e "$work/report.sh" >&2 || return
+        tr '\n' ' ' <calls
+    )
+}
+did() { # EXPECTED REPORT-ARGUMENTS...
+    local expected="$1" got
+    shift
+    got="$(report "$@")" || return 1
+    echo "did: $got"
+    [[ "$got" == "$expected" ]]
+}
+check "weekly report: nothing to say, no issue" did "" "" success ""
+check "  news opens an issue" did "create " "" success "- a is behind"
+check "  the same news again stays quiet" did "edit " 7 success "- a is behind"
+check "  other news is told in a comment" did "edit comment " 7 success "- b is behind"
+check "  a failed check, too" did "edit comment " 7 failure "- b is behind"
+check "  also when it failed before" did "edit comment " 7 failure "- b is behind"
+check "  and when all is well, the issue closes" did "close " 7 success ""
 
 echo "RESULT release-scripts: $failed failed"
 ((failed == 0))

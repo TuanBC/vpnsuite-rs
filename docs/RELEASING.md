@@ -66,6 +66,9 @@ Windows, into `dist/release-windows`: programs cross-compiled on Linux crashed t
 - vulnerabilities in OpenVPN 3 Core, and in what the newest release and nightly contain, by their SBOMs;
 - findings of the slower tests: the end-to-end tests with a sanitized engine, and longer fuzzing.
 
+It adds a comment when a check fails or the list changes, because GitHub tells nobody about an edited text, and closes
+the issue when there is nothing left.
+
 Dependabot (`.github/dependabot.yml`) proposes updates of crates, actions, Rust, the vcpkg baseline and the scanners from
 PyPI. A failed scheduled nightly opens an issue of its own. GitHub stops scheduled workflows of a public repository after
 60 days without activity; turn them on again under **Actions**.

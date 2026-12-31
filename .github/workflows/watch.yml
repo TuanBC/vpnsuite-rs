@@ -148,6 +148,8 @@ jobs:
         if: needs.updates.result == 'success'
         with:
           name: updates
+      # tests/release-scripts.sh runs this script: it must stay the last step.
+      # GitHub tells nobody about an edited issue, but does about a comment.
       - name: Open an issue, or update the open one
         run: |
           {
@@ -158,13 +160,23 @@ jobs:
             [[ "$FUZZ" == success ]] || echo "Fuzzing found something, or failed: see the run."
             cat updates.md 2>/dev/null || true
           } >findings.md
-          [[ -s findings.md ]] || exit 0
-          printf '\nFrom %s\n' "$RUN" >>findings.md
           title="Updates and findings"
           number="$(gh issue list --state open --limit 100 --json number,title \
             -q "[.[] | select(.title == \"$title\") | .number] | first // \"\"")"
-          if [[ -n "$number" ]]; then
-            gh issue edit "$number" --body-file findings.md
-          else
+          if [[ ! -s findings.md ]]; then
+            # An issue that still lists old findings would mislead.
+            [[ -z "$number" ]] || gh issue close "$number" --comment "Nothing left to report: $RUN"
+            exit 0
+          fi
+          found="$(cat findings.md)"
+          printf '\nFrom %s\n' "$RUN" >>findings.md
+          if [[ -z "$number" ]]; then
             gh issue create --title "$title" --body-file findings.md
+            exit 0
+          fi
+          before="$(gh issue view "$number" --json body -q .body | tr -d '\r' | sed '/^From http/,$d')"
+          gh issue edit "$number" --body-file findings.md
+          # A failed check is news every time; a list of newer versions only when it changes.
+          if [[ "$UPDATES $PUBLISHED $SANITIZE $FUZZ" != "success success success success" || "$found" != "$before" ]]; then
+            gh issue comment "$number" --body-file findings.md
           fi
