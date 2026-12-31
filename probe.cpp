@@ -80,6 +80,8 @@ static void use(H a)
 {
     H s = start(a, 0x400000); say("start a session", s != nullptr); if (!s) return;
     say("RevertToSelf", RevertToSelf()); whoami("after");
+    HANDLE t; fprintf(out, "  %s\n", OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) ? "BAD: still lent" : "nothing lent any more");
+    BYTE sid[68]; DWORD n = sizeof sid; BOOL admin = TRUE; CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sid, &n); CheckTokenMembership(nullptr, sid, &admin); fprintf(out, "  administrator: %d\n", admin);
     DWORD size; BYTE *p = receive(s, &size); DWORD e = GetLastError(); fprintf(out, "  receive: %s %lu\n", p ? "a packet" : "none, error", p ? size : e);
     p = allocate(s, 60); say("allocate a packet", p != nullptr); if (p) { memset(p, 0, 60); p[0] = 0x45; sendP(s, p); }
     HANDLE dup; say("duplicate the event", DuplicateHandle(GetCurrentProcess(), event(s), GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS));
@@ -95,17 +97,31 @@ static int child(const std::wstring &mode)
     if (a) use(a);
     return 0;
 }
+static SECURITY_ATTRIBUTES sd(const std::wstring &sddl)
+{
+    SECURITY_ATTRIBUTES a = {sizeof a, nullptr, FALSE};
+    say("descriptor", ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), 1, &a.lpSecurityDescriptor, nullptr));
+    return a;
+}
 static void spawn(const wchar_t *mode, bool low)
 {
     fprintf(out, "== %ls, %s\n", mode, low ? "as Local Service with lent rights" : "as the system"); fflush(out);
     HANDLE t = nullptr, own, copy; STARTUPINFOW si = {}; si.cb = sizeof si; wchar_t desk[1] = L""; si.lpDesktop = desk; PROCESS_INFORMATION pi;
     std::wstring line = L"\"" + self() + L"\" child " + mode;
     if (low) say("LogonUser", LogonUserW(L"LocalService", L"NT AUTHORITY", nullptr, LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, &t));
+    SECURITY_ATTRIBUTES lend = {}, closed = {};
+    if (low)
+    {
+        std::vector<BYTE> b(4096); DWORD n; wchar_t *x; say("logon SID", GetTokenInformation(t, TokenLogonSid, b.data(), 4096, &n));
+        ConvertSidToStringSidW(reinterpret_cast<TOKEN_GROUPS *>(b.data())->Groups[0].Sid, &x); fprintf(out, "    logon %ls\n", x);
+        lend = sd(std::wstring(L"O:SYD:P(A;;GA;;;SY)(A;;0xc;;;") + x + L")");
+        closed = sd(std::wstring(L"O:SYD:P(A;;GA;;;SY)(A;;GA;;;") + x + L")");
+    }
     fclose(out);
-    BOOL ok = low ? CreateProcessAsUserW(t, nullptr, &line[0], nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)
+    BOOL ok = low ? CreateProcessAsUserW(t, nullptr, &line[0], &closed, &closed, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)
                   : CreateProcessW(nullptr, &line[0], nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
     DWORD e = GetLastError(); BOOL lent = TRUE;
-    if (ok && low) { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &own); DuplicateTokenEx(own, TOKEN_IMPERSONATE | TOKEN_QUERY, nullptr, SecurityImpersonation, TokenImpersonation, &copy); lent = SetThreadToken(&pi.hThread, copy); }
+    if (ok && low) { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &own); DuplicateTokenEx(own, TOKEN_IMPERSONATE | TOKEN_QUERY, &lend, SecurityImpersonation, TokenImpersonation, &copy); lent = SetThreadToken(&pi.hThread, copy); CloseHandle(copy); CloseHandle(own); }
     if (ok) { ResumeThread(pi.hThread); if (WaitForSingleObject(pi.hProcess, 60000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 9); }
     DWORD code = 0; if (ok) GetExitCodeProcess(pi.hProcess, &code);
     out = fopen("C:\\probe\\log.txt", "a"); if (!ok || !lent) fprintf(out, "  FAIL  start: %lu, lent %d\n", e, lent); fprintf(out, "  exit code %lx\n", code); fflush(out);
@@ -115,8 +131,9 @@ int wmain(int argc, wchar_t **argv)
     out = fopen("C:\\probe\\log.txt", "a"); if (!out) return 3;
     if (argc == 3) return child(argv[2]);
     whoami("parent");
-    spawn(L"mutex", false);
     spawn(L"mutex", true);
+    spawn(L"create", true);
+    spawn(L"create", true);
     fprintf(out, "FINISHED\n"); fclose(out);
     return 0;
 }
