@@ -9,7 +9,12 @@
 #
 # Only free and open-source tools.
 #
-# Scanners are downloaded to target/tools and checked against the hashes below.
+# On a pull request (PR_BASE=commit it starts from), the default leaves out "core"
+# unless the pin changed: it depends on what upstream and the CVE database say that
+# day, not on the change. The push to main, the weekly run and releases check it.
+#
+# Scanners are downloaded to target/tools and checked against the hashes below, those
+# from PyPI against scripts/requirements/security.txt.
 # Every check fails if its scanner covered nothing: silence is not a result.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -170,7 +175,11 @@ check_shell() {
 check_core() {
     local pinned latest known=0 id
     pinned="$(sed -n 's|^readonly CORE_TAG="release/\(.*\)"|\1|p' scripts/fetch-openvpn3-core.sh)"
-    latest="$(git ls-remote --tags --refs "$github/OpenVPN/openvpn3.git" 'release/*' | sed 's|.*/||' | sort -V | tail -1)"
+    for _ in 1 2 3 4 5; do # the network fails now and then; curl below retries by itself
+        latest="$(git ls-remote --tags --refs "$github/OpenVPN/openvpn3.git" 'release/*' | sed 's|.*/||' | sort -V | tail -1)" &&
+            break
+        sleep 6
+    done
     [[ -n "$pinned" && -n "$latest" ]] || fail "cannot read the versions of OpenVPN 3 Core"
     curl -sSf --proto '=https' --retry 5 --retry-delay 6 -m 60 -o "$reports/core-cves.json" \
         'https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString=cpe:2.3:a:openvpn:openvpn_3'
@@ -214,7 +223,16 @@ check_clang() {
     }
 }
 
-(($#)) || set -- inventory package semgrep trivy secrets dependencies workflows cpp shell core
+if (($# == 0)); then
+    set -- inventory package semgrep trivy secrets dependencies workflows cpp shell
+    # If git cannot compare, "core" runs.
+    if [[ -n "${PR_BASE:-}" ]] &&
+        git diff --quiet "$PR_BASE" HEAD -- scripts/fetch-openvpn3-core.sh engine/reviewed-cves.txt scripts/security-scan.sh; then
+        echo "not on this pull request: core"
+    else
+        set -- "$@" core
+    fi
+fi
 for check in "$@"; do
     declare -F "check_$check" >/dev/null || fail "unknown check: $check"
     echo "== $check"
