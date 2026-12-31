@@ -173,9 +173,7 @@ process without privileges. `openvpn-connect` uses Core's own route handling on 
 `openvpn-rust-bindings` is for programs with their own network stack and does not announce a server's address before it
 connects. So ours is worth sharing.
 
-- **It offers both OpenVPN 2.6 and OpenVPN 3 behind one interface**, and the caller chooses. OpenVPN 3 comes with the
-  package; OpenVPN 2.6 is the `openvpn` program that the user has installed. Both report the same events, both run without
-  changing routes or DNS, and both must pass the same end-to-end tests.
+- It offers OpenVPN 3 only, like VPN Suite itself (owner's decision, 2026-12-31).
 - It stays in this repository, as one crate with the library (`src`), the C++ helper (`cpp`) and a small example client. It
   moves to its own repository when others depend on it or contribute to it; that is then a move of one folder.
 - **It must not depend on any other crate of this workspace.** `backend-openvpn` is a thin adapter on top of it.
