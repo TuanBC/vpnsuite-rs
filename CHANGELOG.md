@@ -18,6 +18,10 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   that is protecting traffic. `vpn-daemon --recover` puts the network back if the service is gone.
 - Windows installer and portable version, experimental: tested by the CI on Windows, but not yet with a VPN server.
 - `vpnctl` is on the `PATH` on Windows.
+- `vpnctl reconnect` takes up a connection that ended, keeping traffic blocked until it is up. `vpnctl connect` asks for a
+  missing user name on a terminal, `--json` also gives errors as JSON, and `vpnctl stats` says when nothing is connected.
+  Shell completions and manual pages (Linux package), and an example systemd unit for unattended connections
+  (`docs/HEADLESS.md`).
 - Third-party licence notices in every package, and a bill of materials (SBOM) for the Linux and Windows files.
 - Uninstalling on Windows keeps the imported profiles unless you say otherwise; unattended, `/PURGE` deletes them.
 

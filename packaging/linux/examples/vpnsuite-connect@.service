@@ -1,0 +1,32 @@
+# Connect a profile without anybody at the computer. An example: nothing installs
+# or enables it. See docs/HEADLESS.md.
+#
+#   systemctl enable --now vpnsuite-connect@office
+#
+# /etc/vpnsuite-secrets/office      the lines that --password-stdin reads, root only
+# /etc/vpnsuite-secrets/office.env  VPN_USERNAME=alice, if the profile has a login
+[Unit]
+Description=VPN Suite: connect the profile %I
+Requires=vpnsuite.service
+After=vpnsuite.service network-online.target
+Wants=network-online.target
+PartOf=vpnsuite.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=120
+# No rights of its own: only the group that may control the VPN.
+DynamicUser=yes
+SupplementaryGroups=vpnsuite
+EnvironmentFile=-/etc/vpnsuite-secrets/%i.env
+# Root reads the file and hands this service a copy. It can also be encrypted, with
+# systemd-creds and LoadCredentialEncrypted=.
+LoadCredential=secrets:/etc/vpnsuite-secrets/%i
+ExecStart=/bin/sh -c 'exec /usr/bin/vpnctl connect "$$1" $${VPN_USERNAME:+--username "$$VPN_USERNAME"} --password-stdin <"$$CREDENTIALS_DIRECTORY/secrets"' sh %I
+# No ExecStop on purpose: disconnecting opens direct access, so it is left to you.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX

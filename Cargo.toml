@@ -29,6 +29,8 @@ vpnsuite-backend-wireguard = { path = "crates/backend-wireguard" }
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+clap_mangen = "0.3"
 ipnet = { version = "2", features = ["serde"] }
 keyring = { version = "3", default-features = false }
 libc = "0.2"

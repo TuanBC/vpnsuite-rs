@@ -66,6 +66,18 @@ install -m 0644 "$SCRIPT_DIR/$PKG.desktop" "$STAGE/usr/share/applications/$PKG.d
 install -m 0644 "$SCRIPT_DIR/$PKG.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/$PKG.svg"
 
 mkdir -p "$STAGE/usr/share/doc/$PKG" "$STAGE/usr/share/lintian/overrides"
+# Manual pages and shell completions, from the program itself.
+mkdir -p "$STAGE/usr/share/man/man1" "$STAGE/usr/share/bash-completion/completions" \
+    "$STAGE/usr/share/zsh/vendor-completions" "$STAGE/usr/share/fish/vendor_completions.d"
+"$REL_DIR/vpnctl" man-pages "$STAGE/usr/share/man/man1"
+gzip -9n "$STAGE"/usr/share/man/man1/*.1
+"$REL_DIR/vpnctl" completions bash >"$STAGE/usr/share/bash-completion/completions/vpnctl"
+"$REL_DIR/vpnctl" completions zsh >"$STAGE/usr/share/zsh/vendor-completions/_vpnctl"
+"$REL_DIR/vpnctl" completions fish >"$STAGE/usr/share/fish/vendor_completions.d/vpnctl.fish"
+chmod 0644 "$STAGE"/usr/share/man/man1/* "$STAGE/usr/share/bash-completion/completions/vpnctl" \
+    "$STAGE/usr/share/zsh/vendor-completions/_vpnctl" "$STAGE/usr/share/fish/vendor_completions.d/vpnctl.fish"
+# Not installed as a unit: connecting by itself is for the administrator to turn on.
+install -D -m 0644 "$SCRIPT_DIR/examples/$PKG-connect@.service" "$STAGE/usr/share/doc/$PKG/examples/$PKG-connect@.service"
 # Debian systems have the text of the GPL; packages refer to it.
 {
     printf 'VPN Suite is licensed under GPL-3.0-only, with the additional permission below.\n'
