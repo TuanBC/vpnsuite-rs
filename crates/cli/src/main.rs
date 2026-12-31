@@ -1,5 +1,7 @@
 //! Headless control of the VPN daemon.
 
+mod diagnose;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::io::{BufRead, IsTerminal, Write};
@@ -82,6 +84,16 @@ enum Action {
     LogDetail {
         /// How long: 30s, 15m, 2h (at most 24h), or "off"
         duration: String,
+    },
+    /// Save what somebody who helps with a problem needs into one file on this
+    /// computer: versions, status, routes, DNS and logs. Sends nothing
+    Diagnose {
+        /// Where to, or "-" for the terminal. Default: a new file here
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+        /// Keep addresses, host, user and profile names in it
+        #[arg(long)]
+        no_redact: bool,
     },
     /// Show live transfer rates
     Stats,
@@ -274,19 +286,17 @@ fn weak_security(p: &ProfileInfo) -> Option<String> {
     (!p.weaknesses.is_empty()).then(|| format!("Weak security: this profile {}", p.weaknesses.join("; it ")))
 }
 
+/// With the time of day in UTC.
+fn format_log(l: &LogLine) -> String {
+    let time = l.unix_ms / 1000 % 86400;
+    let severity = format!("{:?}", l.severity);
+    format!("{:02}:{:02}:{:02} {severity:<7} {}", time / 3600, time / 60 % 60, time % 60, l.message)
+}
+
 fn print_logs(lines: &[LogLine]) {
     let mut out = std::io::stdout().lock();
     for l in lines {
-        let time = l.unix_ms / 1000 % 86400;
-        let _ = writeln!(
-            out,
-            "{:02}:{:02}:{:02} {:<7} {}",
-            time / 3600,
-            time / 60 % 60,
-            time % 60,
-            format!("{:?}", l.severity),
-            l.message
-        );
+        let _ = writeln!(out, "{}", format_log(l));
     }
 }
 
@@ -385,6 +395,10 @@ async fn version_mismatch(client: &mut Client) -> Result<Option<String>> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    // Before anything that needs the service: it may be what is wrong.
+    if let Action::Diagnose { output, no_redact } = cli.action {
+        return diagnose::run(output, !no_redact).await;
+    }
     let address = transport::address();
     let mut client = Client::connect(&address).await.map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied => {
@@ -516,6 +530,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Action::LeakCheck => call(&mut client, Command::LeakCheck).await?,
+        Action::Diagnose { .. } => unreachable!("handled above"),
     };
 
     if cli.json {

@@ -513,6 +513,7 @@ fn wire(window: &AppWindow) {
         });
     });
     state.on_log_level_changed(|| act(Ui::rebuild_logs));
+    state.on_save_diagnostics(|| act(|ui| ui.request(ToLink::SaveDiagnostics)));
     state.on_export_logs(|| act(|ui| ui.request(ToLink::ExportLogs(ui.log_text()))));
     state.on_window_changed(|| act(|ui| ui.show_speed()));
     state.on_sample_at(|position, _| {

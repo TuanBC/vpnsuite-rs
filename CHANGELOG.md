@@ -23,6 +23,8 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - On Windows the service writes its log to a file of bounded size that only administrators can read, and notes its
   starts and stops in the event log.
 - A crash of the service, the app or `vpnctl` is recorded in a local file and mentioned at the next start.
+- `vpnctl diagnose`, and **Diagnostics** in the app, save a report about the system, the service and the connection into
+  one anonymised file, also when the service does not run. Nothing is sent.
 - **Export** replaces addresses, host, user and profile names and home directories with placeholders.
 - `vpnctl log-detail` records details for a limited time.
 - Third-party licence notices in every package, and a bill of materials (SBOM) for the Linux and Windows files.

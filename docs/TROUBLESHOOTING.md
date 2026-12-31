@@ -199,7 +199,12 @@ programs carry no debugging symbols, so the trace shows little more than address
 
 ## Reporting a problem
 
-Include the version (`vpnctl --version`), your operating system, how you installed it, OpenVPN or WireGuard, and the output
-of `vpnctl status`, `vpnctl leak-check` and `vpnctl logs`. **Remove server names, addresses, user names, hardware addresses
-and domain names first, and never attach a profile or a key.** Security problems are reported privately, see
+Run `vpnctl diagnose`, or press **Diagnostics** in the app's Logs view. It saves one text file on your computer and sends
+nothing: versions, how the program was installed, the service's state, the VPN's status and leak check, the profile list
+(no keys), routes, DNS settings, logs and crash records. It also works when the service does not start. With `sudo`
+(Windows: as administrator) it can include more, such as the packet filter and the service's own files.
+
+Addresses, host, user and profile names and home directories are replaced by placeholders (`--no-redact` keeps them).
+**Read the file before you attach it:** no rule finds everything. Say what you did, what you expected and what happened,
+and whether it is OpenVPN or WireGuard. Never attach a profile or a key. Security problems are reported privately, see
 [SECURITY.md](../SECURITY.md).
