@@ -19,8 +19,6 @@ reports="$PWD/target/security"
 mkdir -p "$tools" "$reports"
 export PATH="$tools:$tools/venv/bin:$PATH"
 
-SEMGREP=1.190.0
-ZIZMOR=1.34.0
 github=https://github.com
 
 fail() {
@@ -39,9 +37,14 @@ download() { # NAME SHA256 URL
     rm -f "$archive"
 }
 
-python_tool() { # NAME VERSION
-    [[ -x "$tools/venv/bin/pip" ]] || python3 -m venv "$tools/venv"
-    pip show "$1" 2>/dev/null | grep -qx "Version: $2" || pip install -q --disable-pip-version-check "$1==$2"
+# Every package, also those the scanners depend on, is checked against its hash.
+python_tools() {
+    local wanted
+    wanted="$(sha256sum scripts/requirements/security.txt)"
+    [[ -x "$tools/venv/bin/pip" && "$(cat "$tools/venv.sha256" 2>/dev/null)" == "$wanted" ]] && return
+    python3 -m venv --clear "$tools/venv"
+    pip install -q --disable-pip-version-check --require-hashes -r scripts/requirements/security.txt
+    echo "$wanted" >"$tools/venv.sha256"
 }
 
 forbid() { # DESCRIPTION GIT-GREP-ARGUMENTS...
@@ -95,7 +98,7 @@ check_package() {
 }
 
 check_semgrep() {
-    python_tool semgrep "$SEMGREP"
+    python_tools
     local report="$reports/semgrep.json" args=() rules
     for rules in p/default p/rust p/c p/python p/github-actions p/secrets p/security-audit p/command-injection \
         .semgrep/rules.yml; do
@@ -142,7 +145,7 @@ check_dependencies() {
 }
 
 check_workflows() {
-    python_tool zizmor "$ZIZMOR"
+    python_tools
     zizmor --offline --quiet .github
 }
 
