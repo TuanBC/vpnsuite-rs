@@ -130,7 +130,17 @@ the password, the code, the key passphrase, and then codes the server asks for. 
 program is asking for it, `vpnctl status` shows the question and `vpnctl respond` answers it. **Cancel** in the app's
 dialog ends an attempt that has not connected yet; if you were **Blocked**, you stay Blocked. While reconnecting, it only
 closes the dialog, and **Answer the VPN's question** opens it again. Codes were tried by hand on Linux with an OpenVPN 2.6
-server only. Signing in with a browser is not supported.
+server only.
+
+### Signing in with a browser
+
+Some servers have you sign in on a web page (SAML, OpenID Connect and the like). The app then shows the page's host and
+address and a button, **Open the sign-in page**; `vpnctl connect` prints the address, and `vpnctl status` shows it. Nothing
+is opened by itself. The address comes from the VPN server: check the host before you type a password. Only plain `http` and
+`https` addresses are accepted. The attempt waits for up to five minutes, or as long as the server asks, at most ten.
+
+The page is reached over your normal network. So this does not work while traffic is **Blocked**: disconnect first, then
+connect again. This was tested with a stand-in for the web page, not with a real identity provider.
 
 - **Paused:** your traffic is **not** protected. You stay signed in, so resuming needs no password. A timed pause resumes by
   itself; the longest is 24 hours. If the VPN ends during a timed pause, or cannot resume, you are **Blocked**. If it ends
@@ -175,6 +185,6 @@ The **Logs** view in the app, with **Export**, or `vpnctl logs` (`-f` to follow)
 
 ## Not supported
 
-Browser sign-in, proxies, bridged (tap) and static-key profiles, `fragment`, certificates from the Windows certificate
+Proxies, bridged (tap) and static-key profiles, `fragment`, certificates from the Windows certificate
 store or a smart card, `verify-hash`, `x509-username-field`, and Blowfish or 3DES encryption. There is no automatic
 connection at start-up and no per-application split tunneling.

@@ -832,3 +832,52 @@ fn a_route_that_cannot_be_added_does_not_keep_the_filter_away() {
     lab.tick();
     assert!(lab.net.world().firewall.is_some(), "not repaired");
 }
+
+fn sign_in_page(lab: &mut Lab, url: &str) {
+    lab.event(BackendEvent::OpenUrl { url: vpnsuite_protocol::Secret(url.into()) });
+}
+
+#[test]
+fn a_sign_in_page_is_offered_until_the_connection_is_up() {
+    let mut lab = Lab::new();
+    lab.connect().unwrap();
+    sign_in_page(&mut lab, "https://sso.example/login?state=abc");
+    assert_eq!(lab.c.status().sign_in_url.as_deref(), Some("https://sso.example/login?state=abc"));
+    assert!(lab.c.logs.after(0).iter().all(|l| !l.message.contains("state=abc")));
+    // Longer than a connection may otherwise take.
+    lab.c.session.as_mut().unwrap().started = lab.c.session.as_ref().unwrap().started - CONNECT_TIMEOUT * 2;
+    lab.tick();
+    assert_eq!(lab.fakes.get().stopped, 0);
+    lab.come_up();
+    assert_eq!(lab.c.status().sign_in_url, None);
+}
+
+#[test]
+fn a_server_cannot_extend_a_sign_in_for_ever() {
+    let mut lab = Lab::new();
+    lab.connect().unwrap();
+    lab.event(BackendEvent::AuthPending { timeout_secs: Some(u64::MAX) });
+    let started = lab.c.session.as_ref().unwrap().started;
+    assert!(started <= Instant::now() + MAX_PENDING_TIME);
+}
+
+#[test]
+fn a_sign_in_page_that_is_not_a_web_address_ends_the_attempt() {
+    let mut lab = Lab::new();
+    lab.connect().unwrap();
+    sign_in_page(&mut lab, "file:///etc/passwd");
+    assert_eq!(lab.c.status().sign_in_url, None);
+    assert_eq!(lab.fakes.get().stopped, 1);
+}
+
+#[test]
+fn a_browser_sign_in_does_not_open_held_traffic() {
+    let mut lab = Lab::new();
+    lab.blocked();
+    lab.connect().unwrap();
+    sign_in_page(&mut lab, "https://sso.example/");
+    assert_eq!(lab.fakes.get().stopped, 1);
+    lab.exit(None);
+    assert!(!lab.open() && lab.state() == State::Blocked);
+    assert!(lab.c.status().last_error.unwrap().contains("Disconnect"));
+}

@@ -115,7 +115,10 @@ The journal contains the addresses of VPN servers and your DNS settings. Remove 
   in with "Remember" ticked.
 - **"This VPN uses outdated encryption"**: the server offers only ciphers such as Blowfish or 3DES. Its administrator must
   update it.
-- **"This server requires signing in with a browser"**: not supported yet.
+- **"... which cannot work while traffic is blocked"**: the server wants a sign-in in the browser, and the browser
+  cannot reach its page while the VPN holds traffic. Disconnect, then connect again.
+- **"... a page whose address is not a plain web address"**: the server sent something other than an `http` or `https`
+  address. Ask its administrator.
 - **"The server asks for more to sign you in"**: answer the question, for example with a one-time code. The app and
   `vpnctl connect` ask; otherwise connect again.
 - **"The sign-in has expired. Sign in again."**: the server no longer accepts its session token. Connect again, with a new

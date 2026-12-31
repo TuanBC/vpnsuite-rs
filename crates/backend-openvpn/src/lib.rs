@@ -87,6 +87,8 @@ fn translate(event: Event) -> Option<BackendEvent> {
             question: Challenge { text, echo },
             cookie: cookie.map(|c| Secret(c.expose().to_owned())),
         },
+        Event::OpenUrl { url } => BackendEvent::OpenUrl { url: Secret(url) },
+        Event::AuthPending { timeout_secs } => BackendEvent::AuthPending { timeout_secs },
         Event::Protect { id, ip } => BackendEvent::Protect { id, ip },
         Event::Tunnel { id, settings: s } => {
             let dns = DnsConfig { servers: s.dns_servers, search: s.search_domains, split_domains: s.split_domains };

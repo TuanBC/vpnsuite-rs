@@ -4,16 +4,16 @@
 #   cargo build --release && cmake --build engine/build/engine
 #
 #   tests/integration.sh             every group, in parallel, each in its own lab
-#   tests/integration.sh GROUP...    some of: basics package pause network crash blocked filter attacks old ipv6 wireguard
+#   tests/integration.sh GROUP...    some of: basics package pause network crash blocked filter attacks old ipv6 wireguard signin
 #
 # VPNSUITE_STRICT=1 (the CI): a skipped check, or a group that checked nothing, fails.
 set -uo pipefail
 
-groups=(basics package pause network crash blocked filter attacks old ipv6 wireguard)
+groups=(basics package pause network crash blocked filter attacks old ipv6 wireguard signin)
 if [[ -z "${VPNSUITE_IN_LAB:-}" ]]; then
     (($#)) && groups=("$@")
     for group in "${groups[@]}"; do
-        [[ "$group" =~ ^(basics|package|pause|network|crash|blocked|filter|attacks|old|ipv6|wireguard)$ ]] ||
+        [[ "$group" =~ ^(basics|package|pause|network|crash|blocked|filter|attacks|old|ipv6|wireguard|signin)$ ]] ||
             { echo "unknown group: $group" >&2; exit 2; }
     done
     out="$(mktemp -d)"
@@ -1080,6 +1080,47 @@ test_wireguard() {
             ! { cat $work/daemon.log; for c in status profiles logs; do ip netns exec ovl-client '$bin/vpnctl' --json \$c; done; } |
                 grep -qF \"\$key\" || exit 1
         done"
+}
+
+# A server that sends the address of a sign-in page and waits until it is told
+# that the user has signed in there.
+test_signin() {
+    local evils=() page="https://sso.test/login?state=SECRETSTATE" took start pid
+    cat >"$work/verify.sh" <<VERIFY
+#!/bin/sh
+printf '%s\n' 300 webauth "WEB_AUTH::$page" >"\$auth_pending_file"
+(while [ ! -e "$work/approve" ]; do sleep 0.2; done; echo 1 >"\$auth_control_file") >/dev/null 2>&1 &
+exit 2
+VERIFY
+    chmod +x "$work/verify.sh"
+    evil sso 1310 'push "redirect-gateway def1"' "auth-user-pass-verify $work/verify.sh via-file" "hand-window 300"
+    rm -f "$work/approve"
+    start=$(now_ms)
+    ip netns exec ovl-client "$bin/vpnctl" connect sso -u x --password-stdin >"$work/sso.out" 2>&1 <<<x &
+    pid=$!
+    check "browser sign-in: the address reaches the client" until_true 10 grep -qF "$page" "$work/sso.out"
+    check "  and the status" equal "$(ctl --json status | jq -r .sign_in_url)" "$page"
+    check "  nothing is protected yet" equal "$(web)" 10.80.1.2
+    # Longer than a connection may otherwise take.
+    sleep 65
+    check "  it waits for the user" equal "$(state)" connecting
+    touch "$work/approve"
+    check "  and connects after the sign-in" until_true 20 is state connected
+    check "  through the tunnel" bash -c "[[ \$(ip netns exec ovl-client curl -s -m 2 http://203.0.113.80/) == 10.66.* ]]"
+    check "  the page is no longer offered" equal "$(ctl --json status | jq -r .sign_in_url)" null
+    check "  the client ends well" wait "$pid"
+    check "  the address is not in any log" bash -c "
+        ! { cat '$work/daemon.log'; ip netns exec ovl-client '$bin/vpnctl' logs; } | grep -q SECRETSTATE"
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+
+    page="file:///etc/passwd"
+    sed -i "s|WEB_AUTH::[^\"]*|WEB_AUTH::$page|" "$work/verify.sh"
+    check "an address that is not a web page is refused" bash -c "
+        ! echo x | ip netns exec ovl-client '$bin/vpnctl' connect sso -u x --password-stdin 2>'$work/err'"
+    check "  with the reason" grep -q "not a plain web address" "$work/err"
+    check "  and nothing changed" clean
+    kill "${evils[@]}" 2>/dev/null
 }
 
 echo "== $group"

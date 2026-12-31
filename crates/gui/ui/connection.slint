@@ -138,6 +138,23 @@ component SessionCard inherits Card {
             clicked => { AppState.answer-question(); }
         }
 
+        if AppState.sign-in-url != "": VerticalLayout {
+            spacing: 8px;
+            Text {
+                text: "The VPN asks you to sign in with your browser at " + AppState.sign-in-host
+                    + ". The page is the VPN's, not ours: check the address before you enter a password.";
+                color: Theme.text;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            ActionButton {
+                text: "Open the sign-in page";
+                primary: true;
+                clicked => { AppState.open-sign-in(); }
+            }
+            Text { text: AppState.sign-in-url; color: Theme.text-soft; font-size: 11px; overflow: elide; }
+        }
+
         if AppState.phase == Phase.blocked: Text {
             text: "The VPN connection ended without you asking for it. Your traffic is blocked, so that nothing gets out unprotected.";
             color: Theme.text;

@@ -2,6 +2,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod browser;
 mod format;
 mod graph;
 mod keychain;
@@ -14,7 +15,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use vpnsuite_protocol::{
-    Challenge, Command, Credentials, Event, Ipv6Mode, LogLine, ProfileInfo, Sample, Secret, State, Status,
+    Challenge, Command, Credentials, Event, Ipv6Mode, LogLine, ProfileInfo, Sample, Secret, State, Status, web_host,
 };
 
 slint::include_modules!();
@@ -238,6 +239,14 @@ impl Ui {
         state.set_question_waiting(
             status.challenge.is_some() && !matches!(status.state, State::Disconnected | State::Blocked),
         );
+        let url = status.sign_in_url.as_deref().unwrap_or_default();
+        let host = web_host(url);
+        state.set_sign_in_url(if host.is_some() { url.into() } else { SharedString::new() });
+        state.set_sign_in_host(host.unwrap_or_default().into());
+        // Somebody has to see it; the program may sit in the tray.
+        if status.sign_in_url.is_some() && status.sign_in_url != self.status.sign_in_url {
+            let _ = window.show();
+        }
         let profile = self.profiles.iter().find(|p| Some(&p.id) == status.profile_id.as_ref());
         state.set_profile_name(status.profile_name.as_deref().unwrap_or_default().into());
         state.set_profile_kind(profile.map(|p| p.kind.label()).unwrap_or_default().into());
@@ -468,6 +477,15 @@ fn wire(window: &AppWindow) {
             let profile = ui.profiles.iter().find(|p| Some(&p.id) == status.profile_id.as_ref()).cloned();
             if let (Some(question), Some(profile)) = (status.challenge.clone(), profile) {
                 ui.ask(&profile, Credentials::default(), "", Asking::Waiting, Some(question));
+            }
+        });
+    });
+    state.on_open_sign_in(|| {
+        act(|ui| {
+            if let Some(url) = &ui.status.sign_in_url
+                && let Err(e) = browser::open(url)
+            {
+                ui.state().set_error(format!("Cannot open the browser: {e}").into());
             }
         });
     });

@@ -22,10 +22,14 @@ use vpnsuite_backend_wireguard::{Options as WireGuardOptions, WireGuard};
 use vpnsuite_core_net::{Backend, Helper, Intrusion, IpNet, NetManager, NetworkChange, TunnelConfig, is_local};
 use vpnsuite_protocol::{
     Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_PAUSE_SECS, PROTOCOL_VERSION,
-    ProfileInfo, Reply, SessionDetails, Severity, State, Status, printable,
+    ProfileInfo, Reply, SessionDetails, Severity, State, Status, printable, web_host,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a sign-in on a web page may take, unless the server says otherwise,
+/// and at most.
+const PENDING_TIME: Duration = Duration::from_secs(5 * 60);
+const MAX_PENDING_TIME: Duration = Duration::from_secs(10 * 60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const ROLLBACK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -58,6 +62,8 @@ struct Session {
     /// Whether the server connection is up right now.
     up: bool,
     detail: String,
+    /// The sign-in page the server sent, and when to stop offering it.
+    sign_in: Option<(String, Instant)>,
     pause: Option<Pause>,
     tunnel: Option<TunnelConfig>,
     details: SessionDetails,
@@ -254,6 +260,7 @@ impl<B: Backend> Controller<B> {
             return;
         };
         self.next_tick = now + telemetry::INTERVAL;
+        s.sign_in.take_if(|(_, until)| *until <= now);
 
         if s.stopping.is_some_and(|since| now - since > STOP_TIMEOUT) {
             s.backend.kill();
@@ -446,6 +453,7 @@ impl<B: Backend> Controller<B> {
             connected: None,
             up: false,
             detail: "Starting".into(),
+            sign_in: None,
             pause: None,
             tunnel: None,
             details: SessionDetails { interface: self.dev.clone(), ..Default::default() },
@@ -653,6 +661,7 @@ impl<B: Backend> Controller<B> {
                 }
                 let Some(s) = &mut self.session else { return };
                 s.up = true;
+                s.sign_in = None;
                 self.question = None;
                 s.connected.get_or_insert_with(Instant::now);
                 s.detail.clear();
@@ -667,6 +676,7 @@ impl<B: Backend> Controller<B> {
             BackendEvent::Progress(step) => {
                 s.up = false;
                 if step == Progress::Retrying {
+                    s.sign_in = None;
                     self.question.take_if(|q| q.is_live());
                 }
                 s.detail = match step {
@@ -690,9 +700,42 @@ impl<B: Backend> Controller<B> {
                 self.question = Some(Question::new(&s.profile.id, question, cookie));
                 self.log(Severity::Info, "The server asks for more to sign you in");
             }
+            BackendEvent::OpenUrl { url } => self.browser_sign_in(url.0.clone()),
+            BackendEvent::AuthPending { timeout_secs } => {
+                let wait = timeout_secs.map_or(PENDING_TIME, Duration::from_secs).min(MAX_PENDING_TIME);
+                if s.connected.is_none() {
+                    s.started = Instant::now() + wait.saturating_sub(CONNECT_TIMEOUT);
+                    s.detail = "Waiting for the sign-in to be approved".into();
+                }
+            }
             BackendEvent::Stats(stats) => self.telemetry.update(stats),
             BackendEvent::Exit(reason) => self.finished(reason),
         }
+    }
+
+    /// Offer the server's sign-in page to the user. The daemon never opens it.
+    fn browser_sign_in(&mut self, url: String) {
+        let Some(s) = &mut self.session else { return };
+        let Some(host) = web_host(&url) else {
+            self.fail("The server asks for a sign-in on a page whose address is not a plain web address");
+            return;
+        };
+        // Held traffic cannot reach the page, and opening it up for that is the
+        // user's decision.
+        if !s.up && s.pause.is_none() && self.net.is_protecting() {
+            self.fail(
+                "The server asks for a sign-in with a browser, which cannot work while traffic is blocked. \
+                 Disconnect, then connect again",
+            );
+            return;
+        }
+        let message = format!("The server asks you to sign in with your browser at {host}");
+        let now = Instant::now();
+        if s.connected.is_none() {
+            s.started = s.started.max(now + PENDING_TIME.saturating_sub(CONNECT_TIMEOUT));
+        }
+        s.sign_in = Some((url, now + PENDING_TIME.max(s.started.saturating_duration_since(now) + CONNECT_TIMEOUT)));
+        self.log(Severity::Info, &message);
     }
 
     fn answer(&mut self, id: u64, result: Result<()>) {
@@ -786,6 +829,7 @@ impl<B: Backend> Controller<B> {
             _ => State::Reconnecting,
         };
         status.detail = s.detail.clone();
+        status.sign_in_url = s.sign_in.as_ref().filter(|_| s.stopping.is_none()).map(|(url, _)| url.clone());
         status.profile_id = Some(s.profile.id.clone());
         status.profile_name = Some(s.profile.name.clone());
         status.connected_secs = s.connected.map(|c| c.elapsed().as_secs());

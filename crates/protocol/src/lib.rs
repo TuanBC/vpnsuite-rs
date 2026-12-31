@@ -42,6 +42,39 @@ fn disguises(c: char) -> bool {
         | '\u{e0000}'..='\u{e0fff}')
 }
 
+/// The host (and port) of a web address that may be opened in a browser, or
+/// `None` for anything else. Such addresses come from servers, so only plain
+/// `http` and `https` ones pass, in printable ASCII and without the tricks that
+/// make one host look like another.
+pub fn web_host(url: &str) -> Option<&str> {
+    if url.len() > 2048 || !url.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"' | b'<' | b'>')) {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => {
+            let (address, after) = v6.split_once(']')?;
+            address.parse::<std::net::Ipv6Addr>().ok()?;
+            (address, if after.is_empty() { None } else { Some(after.strip_prefix(':')?) })
+        }
+        None => {
+            let (host, port) = authority.split_once(':').map_or((authority, None), |(h, p)| (h, Some(p)));
+            if !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')) {
+                return None;
+            }
+            (host, port)
+        }
+    };
+    if host.is_empty() || port.is_some_and(|p| p.parse::<u16>().is_err()) {
+        return None;
+    }
+    Some(authority)
+}
+
 /// A string that is wiped on drop and never shown by `Debug`.
 #[derive(Clone, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop, PartialEq, Eq)]
 #[serde(transparent)]
@@ -200,6 +233,10 @@ pub struct Status {
     /// [`Command::Connect`]; otherwise [`Command::Respond`].
     #[serde(default)]
     pub challenge: Option<Challenge>,
+    /// The web page on which the server wants the user to sign in. It passed
+    /// [`web_host`]; a client shows it and opens it only when asked to.
+    #[serde(default)]
+    pub sign_in_url: Option<String>,
     pub session: Option<SessionDetails>,
 }
 
@@ -390,6 +427,41 @@ mod tests {
         }
         // Ordinary text of other scripts stays.
         assert_eq!(printable("Zürich 東京 العربية 🔒"), "Zürich 東京 العربية 🔒");
+    }
+
+    #[test]
+    fn only_plain_web_addresses_may_be_opened() {
+        for (url, host) in [
+            ("https://sso.example/login?a=1&b=%20#x", "sso.example"),
+            ("HTTP://10.0.0.1:8080", "10.0.0.1:8080"),
+            ("https://[2001:db8::1]:443/", "[2001:db8::1]:443"),
+            ("https://xn--bcher-kva.example", "xn--bcher-kva.example"),
+        ] {
+            assert_eq!(web_host(url), Some(host), "{url}");
+        }
+        for url in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://h/",
+            "https:/h",
+            "https://",
+            "https://:443/",
+            "https://bank.example@evil.example/",
+            "https://evil.example\\@bank.example/",
+            "https://h/a b",
+            "https://h/\n",
+            "https://h/\u{202e}",
+            "https://bücher.example/",
+            "https://h%2e/",
+            "https://h:99999/",
+            "https://[nonsense]/",
+            "https://[::1]evil/",
+            "-https://h",
+        ] {
+            assert_eq!(web_host(url), None, "{url:?}");
+        }
+        assert_eq!(web_host(&format!("https://h/{}", "a".repeat(3000))), None);
     }
 
     #[test]

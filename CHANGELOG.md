@@ -11,6 +11,9 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   in. Graphical program `vpn-gui` and command line `vpnctl`.
 - One-time codes: asked for by the profile (`static-challenge`), or by the server while signing in. `vpnctl respond`
   answers a waiting server. Checked by hand on Linux only.
+- Sign-in with a browser (`WEB_AUTH`, `OPEN_URL`, pending authentication): the app shows the server's page and opens it
+  only when you ask, `vpnctl connect` prints it. Tested against an OpenVPN 2.6 server with a stand-in for the web page,
+  not with a real identity provider; on Windows it is built only.
 - PKCS#12 (`.p12`) certificates, in the profile or in a file next to it. Checked by hand only.
 - A warning at import for profiles that weaken security, and `vpnctl leak-check` and `vpnctl status` report routes that
   lead past the tunnel (TunnelVision).

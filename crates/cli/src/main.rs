@@ -245,6 +245,7 @@ fn print_status(s: &Status) {
         };
         show("Asked", Some(format!("\"{}\" ({how})", printable(&c.text))));
     }
+    show("Sign in", s.sign_in_url.clone());
     if s.state == State::Blocked {
         show("Traffic", Some("blocked; `vpnctl disconnect` allows normal traffic".into()));
     }
@@ -346,7 +347,15 @@ async fn connect_and_wait(
     call(client, connect(&credentials)).await?;
     let Reply::Status(mut status) = call(client, Command::Subscribe).await? else { bail!("unexpected reply") };
     let mut answered = None;
+    let mut page = None;
     loop {
+        if status.sign_in_url != page {
+            page = status.sign_in_url.clone();
+            if let Some(url) = &page {
+                // Printed, never opened: the address is the server's.
+                eprintln!("The VPN asks you to sign in with a browser. Open this address:\n  {url}");
+            }
+        }
         match progress(&status, &mut answered)? {
             Some(Progress::Up(status)) => return Ok(*status),
             Some(Progress::Asked(challenge, live)) => {

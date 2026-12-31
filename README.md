@@ -7,6 +7,7 @@ signed in, so resuming takes milliseconds and never asks for your password. Paus
 
 - **OpenVPN** servers, including older ones (AES-128-CBC), and **WireGuard**, in the kernel or in user space.
 - One-time codes: asked for by the profile, or by the server during sign-in.
+- Sign-in with a browser (SAML, OpenID Connect and the like), when the OpenVPN server sends the address of its page.
 - PKCS#12 (`.p12`) certificates, in the profile or in a file next to it. The bundle stays encrypted as it is; leave the
   passphrase empty if it has none.
 - Live speed graph, session details, log viewer, tray icon, light and dark theme.
@@ -72,7 +73,7 @@ made: [docs/RELEASING.md](docs/RELEASING.md).
 
 See the commands in [CLAUDE.md](CLAUDE.md). `packaging/linux/build-deb.sh` builds the package.
 
-Not supported yet: browser sign-in, proxies. Not planned: bridged (tap) and static-key
+Not supported yet: proxies. Not planned: bridged (tap) and static-key
 profiles, `fragment`, and Blowfish or 3DES encryption.
 Commands in profiles (`up`, `PostUp`, plugins) are never run.
 

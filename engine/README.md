@@ -26,6 +26,10 @@ A `<pkcs12>` block in the profile (the bundle in base64) is read by the helper; 
 One-time codes work: give the answer to `static-challenge` in `Config::response`, and handle `Event::Challenge` for what the
 server asks (`CRV1` and `CR_TEXT`). With `concat`, append it to the password and set `Config::password_has_code`.
 
+Sign-in on a web page works too: show the address of `Event::OpenUrl` to the user (it is the server's, so check that it is
+a web address before opening it, and keep it out of logs), and give the user time while `Event::AuthPending` says the
+server waits.
+
 ## Build the program
 
 It needs a checkout of OpenVPN 3 Core 3.11.9 and, on Ubuntu 24.04: `cmake ninja-build g++ libasio-dev libssl-dev liblz4-dev
@@ -40,7 +44,7 @@ Install it so that ordinary users cannot change it, because it starts as root.
 
 ## Not supported
 
-Bridged (tap) and static-key profiles, `fragment`, signing in with a browser, external certificate stores,
+Bridged (tap) and static-key profiles, `fragment`, external certificate stores,
 and data channel offload.
 
 ## Licence

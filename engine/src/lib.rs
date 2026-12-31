@@ -131,6 +131,17 @@ pub enum Event {
         data: Option<String>,
         control: Option<String>,
     },
+    /// The server wants the user to sign in on a web page. The address is the
+    /// server's: check it before opening it, show it, and do not log it.
+    OpenUrl {
+        url: String,
+    },
+    /// The server holds the sign-in until something happens elsewhere, such as
+    /// a sign-in on a web page or an approval on a phone.
+    AuthPending {
+        /// How long the server says it waits.
+        timeout_secs: Option<u64>,
+    },
     /// Bytes since the session began.
     Stats {
         received: u64,
@@ -474,7 +485,12 @@ fn parse(line: &str) -> Vec<Event> {
 
 /// The core reports ciphers only in its log. Servers influence other log lines,
 /// so only accept the exact form and position in which the core writes them.
-fn log(text: String) -> Vec<Event> {
+fn log(mut text: String) -> Vec<Event> {
+    // The core writes what the server sends to its log, too.
+    if let Some(at) = ["WEB_AUTH:", "OPEN_URL:"].iter().filter_map(|m| text.find(m)).min() {
+        text.truncate(at);
+        text.push_str("(sign-in address left out)");
+    }
     let mut events = Vec::new();
     let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
     if text.starts_with("PROTOCOL OPTIONS:") {
@@ -510,6 +526,21 @@ fn text_challenge(info: &str) -> Option<Event> {
     Some(Event::Challenge { text: text.to_owned(), echo, cookie: None })
 }
 
+/// `OPEN_URL:URL`, or `WEB_AUTH:FLAGS:URL`.
+fn sign_in_url(info: &str) -> Option<&str> {
+    if let Some(url) = info.strip_prefix("OPEN_URL:") {
+        return Some(url);
+    }
+    info.strip_prefix("WEB_AUTH:")?.split_once(':').map(|(_, url)| url)
+}
+
+/// The number in `timeout N`, among the words of `AUTH_PENDING`.
+fn pending_timeout(info: &str) -> Option<u64> {
+    let mut words = info.split([' ', ',', ':']);
+    words.find(|w| *w == "timeout")?;
+    words.next()?.parse().ok()
+}
+
 fn progress(name: &str, info: &str, fatal: bool) -> Vec<Event> {
     let step = match name {
         "RESOLVE" => Some(Step::Resolving),
@@ -522,7 +553,15 @@ fn progress(name: &str, info: &str, fatal: bool) -> Vec<Event> {
     };
     // The info of a dynamic challenge is the cookie, which must not be logged.
     let secret = name == "DYNAMIC_CHALLENGE";
-    let text = if info.is_empty() || secret { name.to_owned() } else { format!("{name}: {info}") };
+    // The address of a sign-in page may hold a token for this session.
+    let url = if name == "INFO" { sign_in_url(info) } else { None };
+    let text = if info.is_empty() || secret {
+        name.to_owned()
+    } else if url.is_some() {
+        format!("{name}: the server sent a sign-in address")
+    } else {
+        format!("{name}: {info}")
+    };
     let mut events = vec![Event::Log(text)];
     events.extend(step.map(Event::Step));
     if name == "INFO" {
@@ -531,9 +570,9 @@ fn progress(name: &str, info: &str, fatal: bool) -> Vec<Event> {
     let challenge = if secret { dynamic_challenge(info) } else { None };
     let asked = challenge.is_some();
     events.extend(challenge);
-    if name == "INFO" && (info.starts_with("OPEN_URL") || info.starts_with("WEB_AUTH")) {
-        let message = "This server requires signing in with a browser, which is not supported yet".into();
-        events.push(Event::Fatal(Failure { message, credentials: false }));
+    events.extend(url.map(|url| Event::OpenUrl { url: url.to_owned() }));
+    if name == "AUTH_PENDING" {
+        events.push(Event::AuthPending { timeout_secs: pending_timeout(info) });
     }
     if fatal {
         let readable = name.replace('_', " ").to_lowercase();
@@ -657,6 +696,29 @@ mod tests {
         assert_eq!(progress("WARNING", "CR_TEXT:R:x", false).len(), 1);
         let expired = progress("SESSION_EXPIRED", "", true);
         assert!(expired.iter().any(|e| matches!(e, Event::Fatal(f) if f.credentials)));
+    }
+
+    #[test]
+    fn sign_in_pages_are_passed_on_and_not_logged() {
+        for (info, url) in [
+            ("OPEN_URL:https://sso.example/a?t=secret", "https://sso.example/a?t=secret"),
+            ("WEB_AUTH::https://sso.example/b", "https://sso.example/b"),
+            ("WEB_AUTH:hidden,proxy:https://sso.example/c:8443/x", "https://sso.example/c:8443/x"),
+        ] {
+            let events = progress("INFO", info, false);
+            let [Event::Log(log), Event::OpenUrl { url: got }] = &events[..] else { panic!("{events:?}") };
+            assert_eq!(got, url);
+            assert!(!log.contains("sso.example"), "{log}");
+        }
+        // Only the server's messages may send one.
+        assert_eq!(progress("WARNING", "OPEN_URL:https://x", false).len(), 1);
+        let events = log("EVENT: INFO WEB_AUTH::https://sso.example/?t=secret".into());
+        let [Event::Log(line)] = &events[..] else { panic!() };
+        assert_eq!(line, "EVENT: INFO (sign-in address left out)");
+        for (info, timeout) in [("timeout 600", Some(600)), ("timeout:60,webauth", Some(60)), ("webauth", None)] {
+            let events = progress("AUTH_PENDING", info, false);
+            assert!(matches!(events.last(), Some(Event::AuthPending { timeout_secs }) if *timeout_secs == timeout));
+        }
     }
 
     #[test]
