@@ -348,9 +348,9 @@ test_wireguard() {
     check "timed pause" ctl pause 2s
     check "  resumes by itself" until_true 5 wg_moved
 
-    client iperf3 -c 203.0.113.80 -t 2 -R >"$work/iperf" 2>&1 &
-    ip netns exec ovl-inet timeout 5 iperf3 -s -1 -B 203.0.113.80 >/dev/null 2>&1
-    wait $!
+    ip netns exec ovl-inet iperf3 -s -1 -B 203.0.113.80 >/dev/null 2>&1 &
+    until_true 3 ip netns exec ovl-inet bash -c "ss -ltn | grep -q :5201"
+    client timeout 8 iperf3 -c 203.0.113.80 -t 2 -R >"$work/iperf" 2>&1
     echo "      throughput: $(awk '/receiver/ {print $7, $8}' "$work/iperf" | tail -1)"
 
     "$lab" uplink eth0 down >/dev/null 2>&1

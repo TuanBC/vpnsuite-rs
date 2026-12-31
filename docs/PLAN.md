@@ -13,14 +13,18 @@ vpn-gui (Slint, unprivileged, tray)      vpnctl (headless)
 vpn-daemon (root / Windows service)                                         │
    ├── controller   one task, owns the session; all changes are sequential ◄┘
    ├── core-net     routes, DNS, IPv6 guard, crash journal
-   └── backend      OpenVPN 3 Core helper process  |  WireGuard (planned)
+   └── backend      asks for changes, never makes them
+         ├── OpenVPN     ovpn3-engine, a process without privileges
+         └── WireGuard   the kernel, or wg-userspace, also without privileges
 ```
 
 | Path | Role |
 | :--- | :--- |
 | `crates/protocol` | IPC types, `.ovpn` parser and sanitizer |
 | `crates/core-net` | Journaled route, DNS and IPv6 changes; the only code that alters the system |
-| `crates/daemon` | Session state machine, engine supervision, telemetry, logs |
+| `crates/backend` | The contract between the daemon and a tunnel protocol |
+| `crates/backend-openvpn`, `crates/backend-wireguard` | The two protocols |
+| `crates/daemon` | Session state machine, telemetry, logs, local socket |
 | `crates/gui`, `crates/cli` | `vpn-gui` and `vpnctl` |
 | `engine/` | `ovpn3-engine`, a C++ helper around OpenVPN 3 Core |
 | `tests/` | Network-namespace lab with real servers, end-to-end tests |
@@ -76,34 +80,17 @@ Goal: a second backend without rewriting the daemon, the IPC protocol, `core-net
 Crates as of 2026-12: `nl-wireguard` is a release candidate (1.0.0-rc1), so pin it exactly, or use `wireguard-control` 2.0
 (LGPL-2.1). `boringtun` 0.7 is stable. `wireguard-nt` 0.5 is from 2024: review it before relying on it.
 
-### Layout
+### `TunnelSession`
 
-```text
-crates/
-├── protocol/            + ProfileKind::{OpenVpn, WireGuard}, last_handshake_secs
-├── core-net/            reused; the journal also records created interfaces
-├── backend-openvpn/     today's crates/daemon/src/engine.rs, moved out
-├── backend-wireguard/   NEW: .conf parser, key and endpoint checks, drivers
-├── daemon/              talks to backends only through TunnelBackend
-└── gui/                 + protocol badge, "Last handshake" row in Details
-```
-
-### `TunnelBackend`
-
-| Operation | Contract |
-| :--- | :--- |
-| `connect(profile)` / `disconnect()` | Bring the session up or down |
-| `pause_routes()` / `resume_routes()` | Implemented once, in the daemon through `core-net`. A backend may only add `wg-down-pause` |
-| `poll_stats()` | `TelemetrySample { rx_bytes, tx_bytes, rx_bps, tx_bps, last_handshake_secs }`; the shared sampler computes the rates |
-| `logs()` | Normalized lines for the shared log view |
-
-A backend also reports events the way `EngineEvent` does today: *protect this server address*, *here is the tunnel
-configuration*, *connected*, *lost*, *ended*. Backends never touch routes or DNS themselves.
+The contract is in `crates/backend`. A backend reports events: *protect this address*, *create an interface*, *here is the
+tunnel configuration*, *connected*, *retrying*, *statistics*, *ended*. The daemon answers and does the work through `core-net`.
+It differs from the first draft in one way: there is no `pause_routes()` in a backend. Pausing is the same for every protocol,
+so it exists once, in the daemon. A backend only offers `set_dormant()`, for a pause in which nothing at all is sent.
 
 ### Where WireGuard differs
 
 - **No connected state.** A wrong key or a blocked port is silent. Show *Connected* only after the first handshake, and
-  *Reconnecting* when the last one is older than 180 s while data is being sent. Never report success just because the
+  *Reconnecting* when sent data has been unanswered for 20 s: a live peer always answers within 10. Never report success just because the
   interface exists.
 - **The kernel interface outlives a crash.** An OpenVPN tun disappears with its process, a kernel WireGuard interface does
   not. The journal must record it before creation, and recovery must delete it.
@@ -118,21 +105,22 @@ configuration*, *connected*, *lost*, *ended*. Backends never touch routes or DNS
 
 - **Default (fast resume):** remove the `0.0.0.0/0, ::/0` overrides, pushed routes and DNS. The interface, keys and peers
   stay. `PersistentKeepalive`, if set, keeps running. Resume restores the routes; there is nothing to sign in to.
-- **`wg-down-pause` (opt-in, per profile):** also take the interface down, so nothing is sent at all. Resume needs a new
-  handshake, usually one round trip.
+- **Silent pause (`vpnctl pause --dormant`, or the switch in the app):** also forget the peers, so nothing is sent at all.
+  Resume needs a new handshake, usually one round trip.
 
 ### Milestones
 
 | | Scope | Done when |
 | :--- | :--- | :--- |
-| **WG-0** | Move the OpenVPN engine into `backend-openvpn` behind `TunnelBackend` | All existing tests pass unchanged |
+| **WG-0** | Move the OpenVPN engine into `backend-openvpn` behind `TunnelSession` | All existing tests pass unchanged |
 | **WG-1** (2–3 days) | Parse and validate `.conf`: `[Interface]`, `[Peer]`, `AllowedIPs`, `Endpoint`, `PersistentKeepalive`, `MTU`, `DNS`, `PresharedKey` | Hooks never survive parsing; keys never appear in logs, `Debug`, IPC replies or exports |
 | **WG-2** (~1 week) | Interface on Linux and Windows, wired into the journal | `SIGKILL` at any point leaves no interface, route or DNS change after restart |
 | **WG-3** (3–4 days) | Pause/resume, leak checks, speed graph, last handshake | The OpenVPN end-to-end groups also pass for WireGuard |
 | **WG-4** (later) | Split tunneling: IP/CIDR exclusions first, then domain rules | To be specified |
 
-**Testing.** The cloud container's kernel has neither WireGuard nor IPv6, but `tests/vm.sh` boots one that has both. The Windows
-driver needs Windows.
+**Testing.** Run the group `wireguard` in `tests/vm.sh`, once as it is (kernel) and once with `WG_DRIVER=userspace`. boringtun
+needs a kernel with IPv6, cannot change an existing peer, and reports the age of a handshake instead of its time; the
+session code allows for all three. The Windows driver needs Windows.
 
 ### Licences and attribution
 

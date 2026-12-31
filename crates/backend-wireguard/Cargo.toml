@@ -21,6 +21,7 @@ zeroize.workspace = true
 boringtun = { version = "0.7.1", features = ["device"] }
 nix = { version = "0.30", default-features = false, features = ["user"] }
 rustix.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
 wireguard-control = "2.0"
 
 [lints]

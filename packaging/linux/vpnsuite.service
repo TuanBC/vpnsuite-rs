@@ -5,8 +5,8 @@ After=systemd-resolved.service dbus.service
 
 [Service]
 Type=simple
-User=root
-Group=root
+# Runs as root. Do not write "User=root": systemd then drops CAP_SETUID for good, and
+# the helpers could not change to their own account.
 ExecStart=/usr/libexec/vpnsuite/vpn-daemon
 Restart=always
 RestartSec=1

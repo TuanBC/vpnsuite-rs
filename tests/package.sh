@@ -43,6 +43,7 @@ check "a group member can import" runuser -u bob -- vpnctl import /tmp/full.ovpn
 check "  and connect" bash -c 'echo test | runuser -u bob -- vpnctl connect full -u test --password-stdin'
 check "traffic uses the tunnel" sees '10.8.0.*'
 check "DNS uses the tunnel" resolves 10.8.0.1
+check "the engine runs as its own user" bash -c '[[ $(ps -o user= -C ovpn3-engine) == vpnsuite* ]]'
 check "no leaks" vpnctl leak-check
 resolvectl domain up0 '~.' # as another VPN would
 check "leak check reports a competing resolver" bash -c 'vpnctl leak-check 2>&1 | grep -q "DNS queries to 203.0.113.53 leave through up0"'
@@ -53,10 +54,15 @@ check "  direct DNS" resolves 203.0.113.53
 vpnctl resume >/dev/null
 check "resume: tunnel" sees '10.8.0.*'
 check "  tunnel DNS" resolves 10.8.0.1
+vpnctl disconnect >/dev/null
+check "WireGuard connects" bash -c 'vpnctl import /run/ovpn-lab/profiles/wg.conf 2>/dev/null && vpnctl connect wg'
+check "  traffic uses the tunnel" sees 10.8.4.2
+check "  DNS uses the tunnel" resolves 10.8.0.1
 systemctl kill -s KILL vpnsuite 2>/dev/null
 check "SIGKILL: systemd restarts the service" bash -c 'for i in {1..50}; do sleep 0.1; vpnctl status 2>/dev/null | grep -q Disconnected && exit; done; exit 1'
 check "  direct access again" sees 10.90.9.2
 check "  direct DNS again" resolves 203.0.113.53
+check "  the interface is gone" bash -c '! ip link show vpnsuite0'
 check "  none of our routes are left" bash -c '[[ -z $(ip route show proto 157; ip -6 route show proto 157) ]]'
 check "  profiles are kept" bash -c 'vpnctl profiles | grep -q full'
 check "graphical program starts" bash -c 'xvfb-run -a env SLINT_BACKEND=winit-software timeout 6 vpn-gui; [[ $? == 124 ]]'
