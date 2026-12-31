@@ -1,0 +1,5 @@
+# The scanners that come from PyPI. After a change, in this folder:
+#   uv pip compile --universal --generate-hashes --python-version 3.12 -o security.txt security.in
+# Dependabot does the same, see .github/dependabot.yml.
+semgrep==1.190.0
+zizmor==1.34.0

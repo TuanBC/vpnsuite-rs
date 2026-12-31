@@ -20,17 +20,24 @@ signed in, so resuming takes milliseconds and never asks for your password. Paus
 
 ## Windows (experimental)
 
+Download the installer or the portable version from the Releases page. The files are not signed, so Windows warns
+about an unknown publisher; check them against `SHA256SUMS-windows`.
+
 There is an installer and a portable version, which needs no installation but administrator rights at every start. The
 installer is the better choice: only then does the part that talks to VPN servers give up its rights. The CI builds both
 on Windows, see `.github/workflows/package.yml`.
 
 The installer asks who may use the VPN: only you, or everyone who signs in to the computer. You can use it right away,
-without signing out. Unattended setup takes `/VPNUSERS=me` or `/VPNUSERS=everyone`.
+without signing out. Unattended setup takes `/VPNUSERS=me` or `/VPNUSERS=everyone`. `vpnctl` is on the `PATH`.
+Uninstalling keeps your imported VPN profiles unless you choose otherwise; unattended, `/PURGE` deletes them.
 
 ## Install on Ubuntu 24.04
 
+Download the `.deb` and `SHA256SUMS` from the Releases page into one folder, then:
+
 ```bash
-sudo apt install ./dist/vpnsuite_0.1.0_amd64.deb
+sha256sum --ignore-missing -c SHA256SUMS
+sudo apt install ./vpnsuite_*_amd64.deb      # a package you built (below): ./dist/vpnsuite_*_amd64.deb
 sudo usermod -aG vpnsuite "$USER"   # who may control the VPN; sign out and in again
 vpn-gui
 ```

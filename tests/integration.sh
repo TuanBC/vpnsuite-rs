@@ -3,12 +3,19 @@
 # network-namespace lab. Needs root. Build first:
 #   cargo build --release && cmake --build engine/build/engine
 #
-#   tests/integration.sh           every group, in parallel, each in its own lab
-#   tests/integration.sh GROUP     one of: basics package pause network crash blocked filter attacks old ipv6 wireguard
+#   tests/integration.sh             every group, in parallel, each in its own lab
+#   tests/integration.sh GROUP...    some of: basics package pause network crash blocked filter attacks old ipv6 wireguard
+#
+# VPNSUITE_STRICT=1 (the CI): a skipped check, or a group that checked nothing, fails.
 set -uo pipefail
 
 groups=(basics package pause network crash blocked filter attacks old ipv6 wireguard)
-if (($# == 0)); then
+if [[ -z "${VPNSUITE_IN_LAB:-}" ]]; then
+    (($#)) && groups=("$@")
+    for group in "${groups[@]}"; do
+        [[ "$group" =~ ^(basics|package|pause|network|crash|blocked|filter|attacks|old|ipv6|wireguard)$ ]] ||
+            { echo "unknown group: $group" >&2; exit 2; }
+    done
     out="$(mktemp -d)"
     for group in "${groups[@]}"; do
         # Private mounts, processes and network: groups cannot see each other.
@@ -24,7 +31,7 @@ if (($# == 0)); then
             mount --bind /run/etc /etc
             mkdir /etc/netns /run/netns
             ip link set lo up
-            exec "$0" "$1"' "$0" "$group" >"$out/$group" 2>&1 &
+            VPNSUITE_IN_LAB=1 exec "$0" "$1"' "$0" "$group" >"$out/$group" 2>&1 &
         pids+=($!)
     done
     result=0
@@ -96,6 +103,14 @@ check() { # NAME COMMAND...
     fi
 }
 equal() { [[ "$1" == "$2" ]] || { echo "got \"$1\", want \"$2\""; return 1; }; }
+skip() { # REASON
+    if [[ "${VPNSUITE_STRICT:-}" == 1 ]]; then
+        failed=$((failed + 1))
+        echo "FAIL  skipped, but VPNSUITE_STRICT is set: $1"
+    else
+        echo "SKIP  $1"
+    fi
+}
 
 snapshot() {
     client ip -4 route show table all
@@ -761,7 +776,7 @@ LIST
 
 test_ipv6() {
     if [[ ! -e /proc/net/if_inet6 ]]; then
-        echo "SKIP  this kernel has no IPv6; use tests/vm.sh"
+        skip "this kernel has no IPv6; use tests/vm.sh"
         return
     fi
     until_true 10 is web6 fd80:1::2
@@ -831,7 +846,7 @@ wg_crash() {
 
 test_wireguard() {
     if [[ ! -e /proc/net/if_inet6 ]] && ! ip link add wgtest type wireguard 2>/dev/null; then
-        echo "SKIP  this kernel has neither WireGuard nor IPv6; use tests/vm.sh"
+        skip "this kernel has neither WireGuard nor IPv6; use tests/vm.sh"
         return
     fi
     ip link del wgtest 2>/dev/null
@@ -845,6 +860,8 @@ test_wireguard() {
         ipv6=1
         until_true 10 is web6 fd80:1::2
         original="$(snapshot)"
+    else
+        skip "this kernel has no IPv6: WireGuard's IPv6 is not checked"
     fi
 
     check "import warns about PostUp" bash -c "ip netns exec ovl-client '$bin/vpnctl' import '$lab_dir/profiles/wg.conf' 2>&1 | grep -q 'ignored: PostUp'"
@@ -1000,5 +1017,9 @@ test_wireguard() {
 
 echo "== $group"
 "test_$group"
+if [[ "${VPNSUITE_STRICT:-}" == 1 ]] && ((passed + failed == 0)); then
+    echo "FAIL  the group checked nothing"
+    failed=1
+fi
 echo "RESULT $group: $passed passed, $failed failed"
 ((failed == 0))

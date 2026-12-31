@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Tries scripts/release.sh prepare and scripts/release-notes.sh on a copy of the
+# repository, and the weekly report of .github/workflows/watch.yml with a stand-in
+# for gh. Needs git and cargo with the crates already downloaded.
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+failed=0
+
+check() { # NAME COMMAND...
+    local name="$1"
+    shift
+    if "$@" >"$work/out" 2>&1; then echo "PASS  $name"; else
+        failed=$((failed + 1))
+        echo "FAIL  $name   [$*]"
+        sed 's/^/      /' "$work/out"
+    fi
+}
+fails() { ! "$@"; }
+
+# The files as they are now, committed or not.
+mkdir "$work/repo"
+(cd "$root" && git ls-files -z | xargs -0 cp --parents -t "$work/repo")
+cd "$work/repo"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+git init -q -b main
+git config user.name test
+git config user.email test@localhost
+
+changelog() { printf '# Changelog\n\n## [Unreleased]\n\n%s\n\n## [0.0.9] - 2000-01-01\n\n- Old.\n\n[0.0.9]: x\n' "$1" >CHANGELOG.md; }
+commit() { git add -A && git commit -qm "$1"; }
+
+changelog ""
+commit empty
+check "a release without changes written down is refused" fails scripts/release.sh prepare 9.9.9
+check "  and nothing is changed" bash -c '[[ -z $(git status --porcelain) && $(git branch --show-current) == main ]]'
+
+changelog $'### Security\n\n- A hole is closed.'
+commit changes
+check "notes of a release candidate come from Unreleased" bash -c 'scripts/release-notes.sh 9.9.9-rc.1 | grep -q "A hole is closed"'
+check "  marked as a security fix" bash -c 'scripts/release-notes.sh 9.9.9-rc.1 | grep -qx "### Security"'
+check "  with how to install" bash -c 'scripts/release-notes.sh 9.9.9-rc.1 | grep -q "sha256sum --ignore-missing"'
+check "  and what the portable version gives up" bash -c 'scripts/release-notes.sh 9.9.9-rc.1 | grep -q "keeps administrator rights"'
+check "  and not the older changes" bash -c '! scripts/release-notes.sh 9.9.9-rc.1 | grep -q "Old\."'
+check "a release without its own section has no notes" fails scripts/release-notes.sh 9.9.9
+check "preparing a release candidate" scripts/release.sh prepare 9.9.9-rc.1
+check "  keeps the changes under Unreleased" bash -c '! grep -q "9\.9\.9" CHANGELOG.md'
+git switch -q main
+check "preparing a release" scripts/release.sh prepare 9.9.9
+check "  writes the version" grep -q '^version = "9.9.9"' Cargo.toml
+check "  moves the changes to it" bash -c 'scripts/release-notes.sh 9.9.9 | grep -q "A hole is closed"'
+check "  and leaves Unreleased empty" fails scripts/release-notes.sh Unreleased
+check "  in one commit on its branch" bash -c '[[ $(git branch --show-current) == release/v9.9.9 && -z $(git status --porcelain) ]]'
+version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$root/Cargo.toml")"
+check "the real CHANGELOG.md can be released" bash -c \
+    "cd '$root' && { scripts/release-notes.sh Unreleased || scripts/release-notes.sh '$version'; }"
+
+# The last step of watch.yml, as it is there.
+mkdir "$work/watch" "$work/bin"
+awk '/- name: Open an issue, or update the open one/ { step = 1; next }
+     step && /^        run: \|$/ { run = 1; next }
+     run { print substr($0, 11) }' "$root/.github/workflows/watch.yml" >"$work/report.sh"
+cat >"$work/bin/gh" <<'GH'
+#!/usr/bin/env bash
+# Records what would change, and keeps the text of the one issue.
+case "$1 $2" in
+    "issue list") echo "${ISSUE:-}" ;;
+    "issue view") cat body.md ;;
+    *)
+        echo "$2" >>calls
+        [[ "$2" != create && "$2" != edit ]] || cp findings.md body.md
+        ;;
+esac
+GH
+chmod +x "$work/bin/gh"
+report() { # OPEN-ISSUE RESULT-OF-THE-CHECKS LIST-OF-UPDATES: prints what it did to issues
+    (
+        cd "$work/watch" || return
+        rm -f findings.md
+        : >calls
+        printf '%s' "$3" >updates.md
+        PATH="$work/bin:$PATH" ISSUE="$1" RUN=https://example.invalid/run/$RANDOM UPDATES=success \
+            PUBLISHED="$2" SANITIZE=success FUZZ=success bash -e "$work/report.sh" >&2 || return
+        tr '\n' ' ' <calls
+    )
+}
+did() { # EXPECTED REPORT-ARGUMENTS...
+    local expected="$1" got
+    shift
+    got="$(report "$@")" || return 1
+    echo "did: $got"
+    [[ "$got" == "$expected" ]]
+}
+check "weekly report: nothing to say, no issue" did "" "" success ""
+check "  news opens an issue" did "create " "" success "- a is behind"
+check "  the same news again stays quiet" did "edit " 7 success "- a is behind"
+check "  other news is told in a comment" did "edit comment " 7 success "- b is behind"
+check "  a failed check, too" did "edit comment " 7 failure "- b is behind"
+check "  also when it failed before" did "edit comment " 7 failure "- b is behind"
+check "  and when all is well, the issue closes" did "close " 7 success ""
+
+echo "RESULT release-scripts: $failed failed"
+((failed == 0))

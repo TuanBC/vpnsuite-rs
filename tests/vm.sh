@@ -6,9 +6,12 @@
 #   KERNEL_DIR=DIR tests/vm.sh [--systemd] [COMMAND...]
 #
 # --systemd boots systemd first and runs the command as a unit. PREPARE names a
-# script to run before that, for example to install packages.
+# script to run before that, for example to install packages. Only the services
+# that VPN Suite needs are started, not all that the host would start: a CI runner
+# has services that wait for a network, which the machine does not have.
 #
 # Set WG_DRIVER=userspace to test WireGuard without the kernel module.
+# VPNSUITE_STRICT, as for tests/integration.sh, is passed on.
 #
 # KERNEL_DIR holds boot/vmlinuz-* and lib/modules/*, for example Ubuntu's
 # linux-image and linux-modules packages unpacked with `dpkg-deb -x`.
@@ -68,16 +71,25 @@ $b poweroff -f
 INIT
 } >"$work/fs/init"
 # The command travels in the initramfs because the host's files are read-only.
-printf 'export WG_DRIVER=%q; cd %q && exec %s\n' "${WG_DRIVER:-auto}" "$root" "$(printf '%q ' "$@")" >"$work/fs/vm-command"
+printf 'export WG_DRIVER=%q VPNSUITE_STRICT=%q; cd %q && exec %s\n' "${WG_DRIVER:-auto}" "${VPNSUITE_STRICT:-}" \
+    "$root" "$(printf '%q ' "$@")" >"$work/fs/vm-command"
 if ((systemd)); then
     touch "$work/fs/systemd"
     cat >"$work/fs/vm-boot" <<BOOT
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 cp /tmp/vm-command /root/vm-command # systemd mounts a new /tmp
+: >/etc/fstab # the disks of the host are not here
+cd $(printf '%q' "$root")
 ${PREPARE:+bash $PREPARE}
+cat >/etc/systemd/system/vm-test.target <<UNIT
+[Unit]
+Requires=basic.target
+Wants=dbus.service systemd-resolved.service vpnsuite.service vm-command.service
+After=basic.target
+UNIT
 cat >/etc/systemd/system/vm-command.service <<UNIT
 [Unit]
-After=multi-user.target
+After=basic.target dbus.service systemd-resolved.service vpnsuite.service
 [Service]
 Type=oneshot
 Environment=IN_VM=1 HOME=/root
@@ -86,8 +98,6 @@ StandardOutput=tty
 StandardError=tty
 TTYPath=/dev/ttyS0
 UNIT
-mkdir -p /etc/systemd/system/multi-user.target.wants
-ln -sf /etc/systemd/system/vm-command.service /etc/systemd/system/multi-user.target.wants/
 systemctl mask serial-getty@ttyS0.service getty@tty1.service >/dev/null 2>&1
 true
 BOOT
@@ -98,8 +108,10 @@ chmod +x "$work/fs/init"
 # shellcheck disable=SC2054 # commas belong to the option
 accel=(-accel tcg,thread=multi -cpu max)
 [[ -w /dev/kvm ]] && accel=(-accel kvm -cpu host)
+cmdline="console=ttyS0 quiet panic=-1 loglevel=3"
+((systemd)) && cmdline+=" systemd.unit=vm-test.target"
 qemu-system-x86_64 "${accel[@]}" -smp "$(nproc)" -m 3G -nographic -no-reboot -nic none \
-    -kernel "$kernel" -initrd "$work/initrd" -append "console=ttyS0 quiet panic=-1 loglevel=3" \
+    -kernel "$kernel" -initrd "$work/initrd" -append "$cmdline" \
     -virtfs local,path=/,mount_tag=host,security_model=none,readonly=on,multidevs=remap |
     stdbuf -o0 tr -d '\r' | tee "$work/console"
 grep -q '^VM-EXIT 0$' "$work/console"

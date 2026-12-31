@@ -1,0 +1,6 @@
+# Everybody, and the CI, builds with the same Rust. Dependabot proposes newer ones.
+# The oldest that must still work is rust-version in Cargo.toml; the CI checks it.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

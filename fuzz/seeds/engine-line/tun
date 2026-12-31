@@ -1,0 +1,1 @@
+{"t":"tun","id":2,"dev":"tun0","config":{"mtu":1500,"tunnel_addresses":[{"address":"10.8.0.2","prefix_length":24,"gateway":"10.8.0.1"}],"reroute_gw":{"ipv4":true,"ipv6":false},"add_routes":[{"address":"::","prefix_length":1}],"exclude_routes":[],"dns_options":{"servers":{"10":{"addresses":[{"address":"10.8.0.3"}],"domains":["corp.example"]}},"search_domains":["corp.example"]}}}

@@ -12,7 +12,7 @@ Only the latest version gets fixes.
 
 | Attacker | Defence |
 | :--- | :--- |
-| Malicious VPN server | The OpenVPN engine and user-space WireGuard run without any privileges, and drop them before they read input. Addresses, routes and domains from the server are parsed strictly by the daemon |
+| Malicious VPN server | The OpenVPN engine and user-space WireGuard give up their privileges before they read input (the Windows portable version is the exception, see below). Addresses, routes and domains from the server are parsed strictly by the daemon |
 | Malicious profile | Profiles are parsed and rebuilt from an allowlist. Commands in them (`up`, `PostUp`, plugins) are never run |
 | Other users of the computer | Only root and members of the `vpnsuite` group can reach the daemon. Its files are readable by root only |
 | Someone on the network | A lost connection holds traffic instead of leaking it. IPv6 is blocked if the VPN cannot carry it. A packet filter holds what routes cannot |
@@ -85,3 +85,6 @@ computer.
   tunnel.
 - With kernel WireGuard, packets are handled in the kernel.
 - The Windows filters and the name lookup on Windows are built and their logic is tested, but they have not run on Windows.
+
+In the installed Windows version the engine runs with almost no rights. The portable version leaves it administrator rights:
+use the installer where the VPN server is not fully trusted.

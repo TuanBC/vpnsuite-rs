@@ -6,10 +6,18 @@
 # Source checks: inventory package semgrep trivy secrets dependencies workflows cpp shell core
 # After a build:  binaries   hardening of the release programs
 #                 clang      Clang's static analyzer on the engine
+#                 auditable  the programs record their crates, and none is vulnerable
+# After packaging: sbom      scan the bills of materials, including the C libraries
+#                            (SBOMS="FILE..." chooses others than those in dist)
 #
 # Only free and open-source tools.
 #
-# Scanners are downloaded to target/tools and checked against the hashes below.
+# On a pull request (PR_BASE=commit it starts from), the default leaves out "core"
+# unless the pin changed: it depends on what upstream and the CVE database say that
+# day, not on the change. The push to main, the weekly run and releases check it.
+#
+# Scanners are downloaded to target/tools and checked against the hashes below, those
+# from PyPI against scripts/requirements/security.txt.
 # Every check fails if its scanner covered nothing: silence is not a result.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -19,8 +27,6 @@ reports="$PWD/target/security"
 mkdir -p "$tools" "$reports"
 export PATH="$tools:$tools/venv/bin:$PATH"
 
-SEMGREP=1.190.0
-ZIZMOR=1.34.0
 github=https://github.com
 
 fail() {
@@ -39,9 +45,14 @@ download() { # NAME SHA256 URL
     rm -f "$archive"
 }
 
-python_tool() { # NAME VERSION
-    [[ -x "$tools/venv/bin/pip" ]] || python3 -m venv "$tools/venv"
-    pip show "$1" 2>/dev/null | grep -qx "Version: $2" || pip install -q --disable-pip-version-check "$1==$2"
+# Every package, also those the scanners depend on, is checked against its hash.
+python_tools() {
+    local wanted
+    wanted="$(sha256sum scripts/requirements/security.txt)"
+    [[ -x "$tools/venv/bin/pip" && "$(cat "$tools/venv.sha256" 2>/dev/null)" == "$wanted" ]] && return
+    python3 -m venv --clear "$tools/venv"
+    pip install -q --disable-pip-version-check --require-hashes -r scripts/requirements/security.txt
+    echo "$wanted" >"$tools/venv.sha256"
 }
 
 forbid() { # DESCRIPTION GIT-GREP-ARGUMENTS...
@@ -95,7 +106,7 @@ check_package() {
 }
 
 check_semgrep() {
-    python_tool semgrep "$SEMGREP"
+    python_tools
     local report="$reports/semgrep.json" args=() rules
     for rules in p/default p/rust p/c p/python p/github-actions p/secrets p/security-audit p/command-injection \
         .semgrep/rules.yml; do
@@ -117,9 +128,13 @@ check_semgrep() {
     echo "semgrep: $(jq '.paths.scanned | length' "$report") files, no findings"
 }
 
-check_trivy() {
+download_trivy() {
     download trivy c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 \
         "$github/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz"
+}
+
+check_trivy() {
+    download_trivy
     local skip=(--skip-dirs target --skip-dirs dist --skip-dirs engine/build --skip-dirs engine/third_party)
     trivy fs --quiet --scanners vuln,misconfig,secret --list-all-pkgs --format json --output "$reports/trivy.json" \
         "${skip[@]}" .
@@ -139,10 +154,11 @@ check_dependencies() {
     download cargo-deny f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c \
         "$github/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz"
     cargo-deny --locked check
+    cargo-deny --manifest-path fuzz/Cargo.toml --locked --config deny.toml check advisories licenses sources
 }
 
 check_workflows() {
-    python_tool zizmor "$ZIZMOR"
+    python_tools
     zizmor --offline --quiet .github
 }
 
@@ -164,18 +180,33 @@ check_shell() {
 # No scanner recognises the vendored OpenVPN 3 Core, so ask the CVE database and
 # upstream directly. The version ranges in the database are unreliable: every ID
 # has to be reviewed by a person and noted in engine/reviewed-cves.txt.
+#
+# The database files the Core under more than one product name, and names none for
+# a CVE it has not analysed yet. So search the descriptions, too.
 check_core() {
     local pinned latest known=0 id
     pinned="$(sed -n 's|^readonly CORE_TAG="release/\(.*\)"|\1|p' scripts/fetch-openvpn3-core.sh)"
-    latest="$(git ls-remote --tags --refs "$github/OpenVPN/openvpn3.git" 'release/*' | sed 's|.*/||' | sort -V | tail -1)"
+    for _ in 1 2 3 4 5; do # the network fails now and then; curl below retries by itself
+        latest="$(git ls-remote --tags --refs "$github/OpenVPN/openvpn3.git" 'release/*' | sed 's|.*/||' | sort -V | tail -1)" &&
+            break
+        sleep 6
+    done
     [[ -n "$pinned" && -n "$latest" ]] || fail "cannot read the versions of OpenVPN 3 Core"
-    curl -sSf --proto '=https' --retry 5 --retry-delay 6 -m 60 -o "$reports/core-cves.json" \
-        'https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString=cpe:2.3:a:openvpn:openvpn_3'
+    local query ids=""
+    for query in 'keywordSearch=OpenVPN%203%20Core' 'virtualMatchString=cpe:2.3:a:openvpn:openvpn_3'; do
+        curl -sSf --proto '=https' --retry 5 --retry-delay 6 -m 60 -o "$reports/core-cves.json" \
+            "https://services.nvd.nist.gov/rest/json/cves/2.0?$query"
+        # Each search finds some; an empty answer means that it did not work.
+        jq -e '.vulnerabilities | length > 0' "$reports/core-cves.json" >/dev/null ||
+            fail "the CVE database returned nothing for $query"
+        ids+="$(jq -r '.vulnerabilities[].cve.id' "$reports/core-cves.json")"$'\n'
+        sleep 6 # without a key, the database allows five requests in 30 s
+    done
     while read -r id; do
+        [[ -n "$id" ]] || continue
         known=$((known + 1))
         grep -q "^$id " engine/reviewed-cves.txt || fail "$id affects OpenVPN 3 Core and is not reviewed"
-    done < <(jq -r '.vulnerabilities[].cve.id' "$reports/core-cves.json")
-    ((known > 0)) || fail "the CVE database returned nothing"
+    done < <(sort -u <<<"$ids")
     [[ "$pinned" == "$latest" ]] || fail "OpenVPN 3 Core $latest is out, $pinned is pinned"
     echo "OpenVPN 3 Core $pinned is the latest release; $known known CVEs reviewed"
 }
@@ -198,6 +229,68 @@ check_binaries() {
     done
 }
 
+# The programs that ship: what scanners read from them, and whether it is safe.
+check_auditable() {
+    download_trivy
+    local dir name report="$reports/binaries.json"
+    dir="$(mktemp -d)"
+    for name in vpn-daemon vpn-gui vpnctl wg-userspace; do
+        cp "target/release/$name" "$dir/" || fail "target/release/$name is not built"
+    done
+    trivy rootfs --quiet --scanners vuln --list-all-pkgs --format json --output "$report" "$dir"
+    rm -rf "$dir"
+    for name in vpn-daemon vpn-gui vpnctl wg-userspace; do
+        jq -e --arg name "$name" 'any(.Results[]?; .Target == $name and (.Packages | length) > 10)' "$report" >/dev/null ||
+            fail "$name does not record its crates: build it as scripts/package.sh does"
+    done
+    trivy convert --quiet --format table --exit-code 1 "$report" || fail "trivy reported findings"
+    echo "$(jq '[.Results[].Packages[]? | "\(.Name) \(.Version)"] | unique | length' "$report") crates recorded in the programs"
+}
+
+# Bills of materials, which also name the C libraries that no other check sees:
+# OpenSSL and others linked into the Windows engine. Matched by CPE, so a wrong
+# name finds nothing: each check plants an old version of the real entry.
+check_sbom() {
+    download grype f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538 \
+        "$github/anchore/grype/releases/download/v0.122.1/grype_0.122.1_linux_amd64.tar.gz"
+    export GRYPE_CHECK_FOR_APP_UPDATE=false GRYPE_DB_CACHE_DIR="$tools/grype-db"
+    local files=() file report
+    if [[ -n "${SBOMS:-}" ]]; then
+        read -ra files <<<"$SBOMS"
+    else
+        for file in dist/release/*.cdx.json dist/release-windows/*.cdx.json; do
+            [[ -f "$file" ]] && files+=("$file")
+        done
+    fi
+    ((${#files[@]})) || fail "no SBOM to scan"
+
+    # A library with known holes, planted: if it is not found, nothing would be.
+    local canary="$reports/canary.cdx.json"
+    jq -n '{bomFormat: "CycloneDX", specVersion: "1.6", version: 1, components: [{type: "library", name: "openssl",
+        version: "3.0.0", "bom-ref": "openssl", cpe: "cpe:2.3:a:openssl:openssl:3.0.0:*:*:*:*:*:*:*"}]}' >"$canary"
+    grype "sbom:$canary" -q -o json | jq -e '.matches | length > 0' >/dev/null ||
+        fail "grype does not find the planted old OpenSSL"
+
+    for file in "${files[@]}"; do
+        jq -e '.components | length > 100' "$file" >/dev/null || fail "$file: not the SBOM of this program"
+        ! jq -e 'any(.components[]; .name == "libfuzzer-sys")' "$file" >/dev/null ||
+            fail "$file lists what only the fuzz targets in fuzz/ use"
+        # OpenVPN 3 Core as this file names it, but in a version with a known hole.
+        jq '.components |= map(select(.name == "openvpn3-core")
+            | (.cpe, .properties[]?.value) |= (split(":") | .[5] = "3.8.0" | join(":"))
+            | .version = "3.8.0" | del(.purl))' "$file" >"$canary"
+        grype "sbom:$canary" -q -o json | jq -e 'any(.matches[]; .vulnerability.id == "CVE-2023-6247")' >/dev/null ||
+            fail "$file: a vulnerability of OpenVPN 3 Core would not be found"
+        report="$reports/grype-$(basename "$file")"
+        grype "sbom:$file" -q -o json >"$report" || fail "grype could not scan $file"
+        jq -e '.matches | length == 0' "$report" >/dev/null || {
+            jq -r '.matches[] | "\(.artifact.name) \(.artifact.version): \(.vulnerability.id) \(.vulnerability.severity)"' "$report"
+            fail "$file has known vulnerabilities"
+        }
+        echo "$file: $(jq '.components | length' "$file") components, no known vulnerabilities"
+    done
+}
+
 # Follows every path through the engine: leaks, null pointers, use after free.
 check_clang() {
     local database=engine/build/engine/compile_commands.json
@@ -211,7 +304,16 @@ check_clang() {
     }
 }
 
-(($#)) || set -- inventory package semgrep trivy secrets dependencies workflows cpp shell core
+if (($# == 0)); then
+    set -- inventory package semgrep trivy secrets dependencies workflows cpp shell
+    # If git cannot compare, "core" runs.
+    if [[ -n "${PR_BASE:-}" ]] &&
+        git diff --quiet "$PR_BASE" HEAD -- scripts/fetch-openvpn3-core.sh engine/reviewed-cves.txt scripts/security-scan.sh; then
+        echo "not on this pull request: core"
+    else
+        set -- "$@" core
+    fi
+fi
 for check in "$@"; do
     declare -F "check_$check" >/dev/null || fail "unknown check: $check"
     echo "== $check"

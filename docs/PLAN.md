@@ -107,16 +107,22 @@ warning (unit tests). Old PKIs that need it have to name the server with `verify
 `scripts/security-scan.sh` runs the same checks locally and in CI, on every push and weekly: Semgrep (public rules plus
 `.semgrep/rules.yml` for this project's own), Trivy, cargo-deny, gitleaks, zizmor, cppcheck, ShellCheck, and searches for
 binaries, invisible characters and unsafe downloads. Clang's static analyzer checks the engine. All of them are free and
-open source, and `scripts/ci.sh` runs everything without GitHub. Actions are pinned to commits, scanners to
+open source, and `scripts/ci.sh` runs the Linux checks without GitHub. Actions are pinned to commits, scanners to
 checksums. Every check was tried against a planted problem.
+
+The C libraries and drivers that ship are in no lock file, so releases and nightlies scan their SBOMs with grype, and the
+programs are built with `cargo auditable`, so that scanners can read their crates. CI fuzzes what reads hostile input
+(`fuzz/`). A weekly workflow runs longer fuzzing and the end-to-end tests with a sanitized engine, and checks what was
+published and what is pinned by hand (`.github/workflows/watch.yml`).
 
 **Attack review (2026-12-31).** An independent review attacked the code with proofs of concept and about 27 million fuzzing
 runs. It found no way to root, no access to root's files and no memory error, but 11 problems, all fixed. The worst: anyone
 on the way to the server could end a session with a wrong certificate, and traffic went out unprotected. The group `attacks`
 in `tests/integration.sh` repeats these attacks.
 
-Not covered: no scanner recognises the vendored OpenVPN 3 Core, so watch its releases and update the pin in
-`scripts/fetch-openvpn3-core.sh`. Scanners find known patterns; they do not prove that there are no vulnerabilities.
+Not covered: no scanner reads the version of the vendored OpenVPN 3 Core from the programs. The SBOMs name it, so that
+grype finds its CVEs there, the CVE database is searched for it by name, and the weekly run
+reports a new release, but updating the pin in `scripts/fetch-openvpn3-core.sh` is by hand. Scanners find known patterns; they do not prove that there are no vulnerabilities.
 
 Decisions that differ from the first draft:
 

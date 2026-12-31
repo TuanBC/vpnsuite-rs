@@ -1,0 +1,48 @@
+# Fuzz tests of what reads input that others write. Run with scripts/fuzz.sh.
+[package]
+name = "vpnsuite-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ovpn-engine = { path = "../engine" }
+serde_json = "1"
+vpnsuite-backend-wireguard = { path = "../crates/backend-wireguard" }
+vpnsuite-protocol = { path = "../crates/protocol" }
+
+# Not part of the workspace of the product.
+[workspace]
+
+[[bin]]
+name = "openvpn-profile"
+path = "fuzz_targets/openvpn_profile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wireguard-profile"
+path = "fuzz_targets/wireguard_profile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc"
+path = "fuzz_targets/ipc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "engine-line"
+path = "fuzz_targets/engine_line.rs"
+test = false
+doc = false
+bench = false
