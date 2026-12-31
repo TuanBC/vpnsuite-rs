@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use vpnsuite_protocol::profile::inline_external_files;
 use vpnsuite_protocol::transport::{self, Client};
 use vpnsuite_protocol::{
-    Challenge, Command, Credentials, Egress, Event, LogLine, ProfileInfo, ProfileKind, Reply, Secret, ServerMsg, State,
-    Status, printable,
+    Challenge, Command, Credentials, Egress, Event, LogLine, ProfileInfo, ProfileKind, ProfileOptions, Reply, Secret,
+    ServerMsg, State, Status, Transport, printable,
 };
 
 #[derive(Parser)]
@@ -37,6 +37,13 @@ enum Action {
     /// Delete a profile
     Remove {
         profile: String,
+    },
+    /// Show or change a profile's settings. They apply from the next connect
+    Options {
+        /// Profile name or id
+        profile: String,
+        #[command(flatten)]
+        changes: Changes,
     },
     /// Connect and wait until the tunnel is up
     Connect {
@@ -81,6 +88,79 @@ enum Action {
     Stats,
     /// Check where IPv4, IPv6 and DNS traffic goes; fails if something leaks
     LeakCheck,
+}
+
+#[derive(clap::Args, Default)]
+struct Changes {
+    /// Start from the profile's own settings; alone, it removes all of these
+    #[arg(long)]
+    reset: bool,
+    /// Use this name server instead of the server's; up to four
+    #[arg(long, value_name = "ADDRESS")]
+    dns: Vec<std::net::IpAddr>,
+    /// MTU of the tunnel interface
+    #[arg(long)]
+    mtu: Option<u16>,
+    /// OpenVPN: use udp or tcp for every server
+    #[arg(long, value_name = "udp|tcp", value_parser = parse_transport)]
+    proto: Option<Transport>,
+    /// OpenVPN: of the profile's servers, use only this one (host or host:port)
+    #[arg(long)]
+    server: Option<String>,
+    /// OpenVPN: refuse TLS below 1.3
+    #[arg(long)]
+    tls13: bool,
+    /// OpenVPN over TCP: HTTP proxy without sign-in, as host:port
+    #[arg(long, value_name = "HOST:PORT")]
+    proxy: Option<String>,
+    /// Do not give up a first connection after a minute
+    #[arg(long)]
+    keep_trying: bool,
+}
+
+fn parse_transport(text: &str) -> Result<Transport, String> {
+    match text {
+        "udp" => Ok(Transport::Udp),
+        "tcp" => Ok(Transport::Tcp),
+        _ => Err("use udp or tcp".into()),
+    }
+}
+
+impl Changes {
+    /// The settings after these changes, or `None` if there are none.
+    fn apply(self, old: &ProfileOptions) -> Option<ProfileOptions> {
+        let mut new = if self.reset { ProfileOptions::default() } else { old.clone() };
+        if !self.dns.is_empty() {
+            new.dns = self.dns;
+        }
+        new.mtu = self.mtu.or(new.mtu);
+        new.transport = self.proto.or(new.transport);
+        new.server = self.server.or(new.server);
+        new.proxy = self.proxy.or(new.proxy);
+        new.tls13 |= self.tls13;
+        new.keep_trying |= self.keep_trying;
+        (self.reset || new != *old).then_some(new)
+    }
+}
+
+fn print_options(o: &ProfileOptions) {
+    if o.is_default() {
+        println!("No settings of its own: the profile and the server decide.");
+        return;
+    }
+    let show = |label: &str, value: Option<String>| {
+        if let Some(v) = value {
+            println!("{label:<12} {}", printable(&v));
+        }
+    };
+    let dns: Vec<_> = o.dns.iter().map(ToString::to_string).collect();
+    show("DNS", (!dns.is_empty()).then(|| dns.join(", ")));
+    show("MTU", o.mtu.map(|m| m.to_string()));
+    show("Protocol", o.transport.map(|t| format!("{t:?}").to_lowercase()));
+    show("Server", o.server.clone());
+    show("TLS", o.tls13.then(|| "1.3 or newer".into()));
+    show("Proxy", o.proxy.clone());
+    show("Retry", o.keep_trying.then(|| "keep trying".into()));
 }
 
 fn parse_duration(text: &str) -> Result<u64> {
@@ -403,6 +483,24 @@ async fn run(cli: Cli) -> Result<()> {
         Action::Remove { profile } => {
             let profile_id = find(&profiles(&mut client).await?, &profile)?.id.clone();
             call(&mut client, Command::RemoveProfile { profile_id }).await?
+        }
+        Action::Options { profile, changes } => {
+            let list = profiles(&mut client).await?;
+            let profile = find(&list, &profile)?;
+            match changes.apply(&profile.options) {
+                Some(options) => {
+                    let profile_id = profile.id.clone();
+                    call(&mut client, Command::SetProfileOptions { profile_id, options }).await?
+                }
+                None => {
+                    if cli.json {
+                        println!("{}", serde_json::to_string(&profile.options)?);
+                    } else {
+                        print_options(&profile.options);
+                    }
+                    return Ok(());
+                }
+            }
         }
         Action::Connect { profile, username, password_stdin, no_wait } => {
             let list = profiles(&mut client).await?;

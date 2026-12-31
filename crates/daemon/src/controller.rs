@@ -22,7 +22,7 @@ use vpnsuite_backend_wireguard::{Options as WireGuardOptions, WireGuard};
 use vpnsuite_core_net::{Backend, Helper, Intrusion, IpNet, NetManager, NetworkChange, TunnelConfig, is_local};
 use vpnsuite_protocol::{
     Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_PAUSE_SECS, PROTOCOL_VERSION,
-    ProfileInfo, Reply, SessionDetails, Severity, State, Status, printable, web_host,
+    ProfileInfo, ProfileOptions, Reply, SessionDetails, Severity, State, Status, printable, web_host,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -266,7 +266,8 @@ impl<B: Backend> Controller<B> {
             s.backend.kill();
             return;
         }
-        if s.connected.is_none() && s.stopping.is_none() && now - s.started > CONNECT_TIMEOUT {
+        let too_long = !s.profile.options.keep_trying && now.saturating_duration_since(s.started) > CONNECT_TIMEOUT;
+        if s.connected.is_none() && s.stopping.is_none() && too_long {
             s.error.get_or_insert_with(|| "The server did not respond in time".into());
             self.stop();
             return;
@@ -327,7 +328,7 @@ impl<B: Backend> Controller<B> {
                 let (profile, warnings) = self.store.import(&name, &config)?;
                 self.log(Severity::Info, &format!("Imported profile \"{}\"", profile.name));
                 self.profiles_changed();
-                Reply::Imported { profile, warnings }
+                Reply::Imported { profile: Box::new(profile), warnings }
             }
             Command::RemoveProfile { profile_id } => {
                 if self.session.as_ref().is_some_and(|s| s.profile.id == profile_id) {
@@ -335,6 +336,14 @@ impl<B: Backend> Controller<B> {
                 }
                 self.store.remove(&profile_id)?;
                 self.question.take_if(|q| q.profile_id() == profile_id);
+                self.profiles_changed();
+                Reply::Ok
+            }
+            Command::SetProfileOptions { profile_id, options } => {
+                self.store.set_options(&profile_id, options)?;
+                if let Some(info) = self.store.info(&profile_id) {
+                    self.log(Severity::Info, &format!("Changed the settings of \"{}\"", info.name));
+                }
                 self.profiles_changed();
                 Reply::Ok
             }
@@ -384,7 +393,11 @@ impl<B: Backend> Controller<B> {
         if self.session.is_some() {
             bail!("a session is already active; disconnect first");
         }
-        let (info, profile) = self.store.load(profile_id)?;
+        let (info, mut profile) = self.store.load(profile_id)?;
+        // Before anything else: settings that no longer suit must change nothing.
+        if let Profile::OpenVpn(openvpn) = &mut profile {
+            openvpn.apply(&info.options)?;
+        }
         if info.needs_credentials && credentials.username.is_empty() {
             bail!("this profile needs a username and password");
         }
@@ -423,7 +436,6 @@ impl<B: Backend> Controller<B> {
             let _ = tx.send(Msg::Backend { session: id, event });
         });
         let servers = servers(&profile);
-        let mut profile = profile;
         if held.is_some()
             && let Profile::OpenVpn(openvpn) = &mut profile
         {
@@ -636,11 +648,16 @@ impl<B: Backend> Controller<B> {
                     self.log(Severity::Info, &format!("No WireGuard in this kernel: {e:#}"));
                 }
             }
-            BackendEvent::BringUp { id, config } => {
-                let result = self.net.configure_interface(&config);
+            BackendEvent::BringUp { id, mut config } => {
+                let result =
+                    adjust(&mut config, &s.profile.options).and_then(|()| self.net.configure_interface(&config));
                 self.answer(id, result);
             }
-            BackendEvent::Tunnel { id, config } => {
+            BackendEvent::Tunnel { id, mut config } => {
+                if let Err(e) = adjust(&mut config, &s.profile.options) {
+                    self.answer(id, Err(e));
+                    return;
+                }
                 let result = match s.pause {
                     Some(_) => self.net.configure_interface(&config),
                     None => self.net.activate(&config),
@@ -918,6 +935,30 @@ impl<B: Backend> Controller<B> {
     }
 }
 
+/// Give the tunnel the name servers and MTU that the user chose for it.
+fn adjust(config: &mut TunnelConfig, options: &ProfileOptions) -> Result<()> {
+    if let Some(mtu) = options.mtu {
+        config.mtu = Some(mtu.into());
+    }
+    if options.dns.is_empty() {
+        return Ok(());
+    }
+    for &server in &options.dns {
+        let carried = |v6: bool| config.addresses.iter().any(|a| a.addr().is_ipv6() == v6);
+        if !carried(server.is_ipv6()) {
+            bail!("the chosen name server {server} cannot be reached: this VPN carries no such addresses");
+        }
+        // Into the tunnel, also in a split one.
+        let full = if server.is_ipv6() { config.full_ipv6 } else { config.full_ipv4 };
+        if !full && !config.routes.iter().any(|r| r.contains(&server)) {
+            config.routes.push(IpNet::from(server));
+        }
+        config.excluded.retain(|net| net.prefix_len() < IpNet::from(server).prefix_len() || !net.contains(&server));
+    }
+    config.dns.servers.clone_from(&options.dns);
+    Ok(())
+}
+
 /// Enough to read, and small enough to send with every status.
 fn shown(nets: &[IpNet]) -> Vec<String> {
     const MOST: usize = 64;
@@ -941,6 +982,8 @@ fn intrusion(found: &Intrusion) -> String {
 /// The servers of a profile as (host, port, TCP).
 fn servers(profile: &Profile) -> Vec<(String, u16, bool)> {
     match profile {
+        // Behind a proxy, this computer talks to the proxy only.
+        Profile::OpenVpn(profile) if let Some((host, port)) = profile.proxy() => vec![(host, port, true)],
         Profile::OpenVpn(profile) => profile
             .remotes()
             .into_iter()

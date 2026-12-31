@@ -4,9 +4,11 @@
 //! daemon answers with [`ServerMsg`]s. Events are only sent after
 //! [`Command::Subscribe`].
 
+pub mod options;
 pub mod profile;
 pub mod transport;
 
+pub use options::{ProfileOptions, Transport};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -132,6 +134,11 @@ pub enum Command {
     RemoveProfile {
         profile_id: String,
     },
+    /// Replace the settings of a profile. They apply from the next connect.
+    SetProfileOptions {
+        profile_id: String,
+        options: ProfileOptions,
+    },
     Connect {
         profile_id: String,
         credentials: Credentials,
@@ -180,7 +187,7 @@ pub enum Reply {
     Error(String),
     Status(Box<Status>),
     Profiles(Vec<ProfileInfo>),
-    Imported { profile: ProfileInfo, warnings: Vec<String> },
+    Imported { profile: Box<ProfileInfo>, warnings: Vec<String> },
     Logs(Vec<LogLine>),
     Telemetry(Vec<Sample>),
     LeakCheck(LeakReport),
@@ -317,6 +324,8 @@ pub struct ProfileInfo {
     /// See [`profile::Profile::weaknesses`].
     #[serde(default)]
     pub weaknesses: Vec<String>,
+    #[serde(default)]
+    pub options: ProfileOptions,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]

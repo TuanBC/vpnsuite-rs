@@ -4,16 +4,16 @@
 #   cargo build --release && cmake --build engine/build/engine
 #
 #   tests/integration.sh             every group, in parallel, each in its own lab
-#   tests/integration.sh GROUP...    some of: basics package pause network crash blocked filter attacks old ipv6 wireguard signin
+#   tests/integration.sh GROUP...    some of: basics package pause network crash blocked filter attacks old ipv6 wireguard signin options
 #
 # VPNSUITE_STRICT=1 (the CI): a skipped check, or a group that checked nothing, fails.
 set -uo pipefail
 
-groups=(basics package pause network crash blocked filter attacks old ipv6 wireguard signin)
+groups=(basics package pause network crash blocked filter attacks old ipv6 wireguard signin options)
 if [[ -z "${VPNSUITE_IN_LAB:-}" ]]; then
     (($#)) && groups=("$@")
     for group in "${groups[@]}"; do
-        [[ "$group" =~ ^(basics|package|pause|network|crash|blocked|filter|attacks|old|ipv6|wireguard|signin)$ ]] ||
+        [[ "$group" =~ ^(basics|package|pause|network|crash|blocked|filter|attacks|old|ipv6|wireguard|signin|options)$ ]] ||
             { echo "unknown group: $group" >&2; exit 2; }
     done
     out="$(mktemp -d)"
@@ -1121,6 +1121,59 @@ VERIFY
     check "  with the reason" grep -q "not a plain web address" "$work/err"
     check "  and nothing changed" clean
     kill "${evils[@]}" 2>/dev/null
+}
+
+# What the user sets for a profile, and an HTTP proxy.
+test_options() {
+    local proxy
+    ip -n ovl-inet addr add 198.51.100.13/32 dev lo
+    ip netns exec ovl-inet python3 -I "$root/tests/lab/helpers/proxy.py" 198.51.100.13 3128 >"$work/proxy.log" 2>&1 &
+    proxy=$!
+    until_true 3 ip netns exec ovl-inet bash -c "ss -ltn | grep -q :3128"
+
+    check "settings: name server, MTU, protocol and TLS" ctl options split --dns 10.8.2.1 --mtu 1300 --tls13
+    check "  are shown" bash -c "ip netns exec ovl-client '$bin/vpnctl' options split | grep -q 10.8.2.1"
+    check "  connects with them" connect split
+    check "  the MTU is set" bash -c "ip -n ovl-client link show vpnsuite0 | grep -q 'mtu 1300'"
+    check "  the name server is in use" equal "$(ctl --json status | jq -r '.session.dns[]')" 10.8.2.1
+    check "  and reached through the tunnel" bash -c "ip netns exec ovl-client ip route get 10.8.2.1 | grep -q vpnsuite0"
+    check "  TLS 1.3 is used" bash -c "ip netns exec ovl-client '$bin/vpnctl' --json status | jq -e '.session.control_cipher | contains(\"TLSv1.3\")'"
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+    check "  and can be removed" bash -c "ip netns exec ovl-client '$bin/vpnctl' options split --reset &&
+        ip netns exec ovl-client '$bin/vpnctl' options split | grep -q 'No settings'"
+    check "a protocol the server does not offer fails" bash -c "
+        ip netns exec ovl-client '$bin/vpnctl' options full --proto tcp &&
+        ! echo test | ip netns exec ovl-client timeout 90 '$bin/vpnctl' connect full -u test --password-stdin"
+    ctl disconnect >/dev/null 2>&1
+    ctl options full --reset >/dev/null
+
+    check "a proxy needs TCP" bash -c "! ip netns exec ovl-client '$bin/vpnctl' options full --proxy 198.51.100.13:3128"
+    check "through an HTTP proxy" ctl options legacy --proxy 198.51.100.13:3128
+    check "  connects" connect legacy vpn vpn
+    check "  by way of the proxy" grep -q "CONNECT 198.51.100.11:443" "$work/proxy.log"
+    check "  traffic uses the tunnel" bash -c "[[ \$(ip netns exec ovl-client curl -s -m 2 http://203.0.113.80/) == 10.8.1.* ]]"
+    check "  no leaks" ctl leak-check
+    check "  others cannot use the way to the proxy" bash -c "
+        ! ip netns exec ovl-client curl -s -m 2 --noproxy '*' --interface eth0 http://198.51.100.13:3128/"
+    check "  pause" ctl pause
+    check "  resume" ctl resume
+    check "  still connected" until_true 10 is state connected
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+
+    # The same from the profile itself, by name.
+    echo "proxy.test 198.51.100.13" >"$lab_dir/records"
+    (cat "$lab_dir/profiles/legacy.ovpn"; echo "http-proxy proxy.test 3128") >"$work/proxied.ovpn"
+    check "a profile's own http-proxy" ctl import "$work/proxied.ovpn"
+    check "  connects through it, by its name" connect proxied vpn vpn
+    check "    with traffic in the tunnel" bash -c "[[ \$(ip netns exec ovl-client curl -s -m 2 http://203.0.113.80/) == 10.8.1.* ]]"
+    ctl disconnect >/dev/null
+    kill "$proxy"
+    wait "$proxy" 2>/dev/null
+    check "  without the proxy, it does not connect" bash -c "
+        ! echo vpn | ip netns exec ovl-client timeout 90 '$bin/vpnctl' connect proxied -u vpn --password-stdin"
+    check "  and nothing is left" clean
 }
 
 echo "== $group"

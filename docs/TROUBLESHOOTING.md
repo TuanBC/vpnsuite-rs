@@ -135,7 +135,8 @@ The journal contains the addresses of VPN servers and your DNS settings. Remove 
 
 | Message | Reason, and what you can do |
 | :--- | :--- |
-| `http-proxy` / `socks-proxy is not supported` | Proxies are not supported |
+| `socks-proxy is not supported` | SOCKS proxies are not supported |
+| `only an HTTP proxy that needs no sign-in is supported` | Proxy passwords are not supported. If the proxy needs none, write only `http-proxy HOST PORT` |
 | `static-key profiles are not supported` | The profile uses `secret`. Ask for a certificate-based one |
 | `bridged (tap) profiles are not supported` | Ask for a routed (`tun`) profile |
 | `this profile uses "fragment"` | OpenVPN 3 has no `fragment`; it has to be removed on the server too |

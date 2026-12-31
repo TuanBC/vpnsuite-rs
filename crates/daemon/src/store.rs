@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use vpnsuite_backend_wireguard::Config as WireGuardConfig;
 use vpnsuite_core_net::write_atomic;
 use vpnsuite_protocol::profile::{MAX_PROFILE_BYTES, Profile as OpenVpnProfile};
-use vpnsuite_protocol::{Challenge, ProfileInfo, ProfileKind, printable};
+use vpnsuite_protocol::{Challenge, ProfileInfo, ProfileKind, ProfileOptions, printable};
 
 const MAX_PROFILES: usize = 200;
 
@@ -14,6 +14,8 @@ const MAX_PROFILES: usize = 200;
 struct Stored {
     name: String,
     config: String,
+    #[serde(default, skip_serializing_if = "ProfileOptions::is_default")]
+    options: ProfileOptions,
 }
 
 pub enum Profile {
@@ -66,6 +68,7 @@ fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
                 needs_credentials: profile.needs_credentials(),
                 needs_key_passphrase: profile.needs_key_passphrase(),
                 weaknesses: profile.weaknesses(),
+                options: ProfileOptions::default(),
                 static_challenge: profile
                     .static_challenge()
                     .filter(|_| profile.needs_credentials())
@@ -82,6 +85,7 @@ fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
             needs_key_passphrase: false,
             weaknesses: Vec::new(),
             static_challenge: None,
+            options: ProfileOptions::default(),
         },
     }
 }
@@ -118,7 +122,30 @@ impl Store {
         let bytes = std::fs::read(self.path(id)?).context("no such profile")?;
         let stored: Stored = serde_json::from_slice(&bytes)?;
         let (profile, _) = Profile::parse(&stored.config)?;
-        Ok((info(id, &stored.name, &profile), profile))
+        let mut info = info(id, &stored.name, &profile);
+        info.options = stored.options;
+        Ok((info, profile))
+    }
+
+    /// Store the user's settings for a profile, if they suit it. It is for the
+    /// caller to apply them.
+    pub fn set_options(&mut self, id: &str, options: ProfileOptions) -> Result<()> {
+        options.check().map_err(anyhow::Error::msg)?;
+        let bytes = std::fs::read(self.path(id)?).context("no such profile")?;
+        let mut stored: Stored = serde_json::from_slice(&bytes)?;
+        match Profile::parse(&stored.config)?.0 {
+            Profile::OpenVpn(mut profile) => profile.apply(&options)?,
+            Profile::WireGuard(_) if options.needs_openvpn() => {
+                bail!("a WireGuard profile has no protocol, server choice, TLS or proxy to set")
+            }
+            Profile::WireGuard(_) => {}
+        }
+        stored.options = options.clone();
+        write_atomic(&self.path(id)?, &serde_json::to_vec(&stored)?, 0o600)?;
+        if let Some(info) = self.known.iter_mut().find(|p| p.id == id) {
+            info.options = options;
+        }
+        Ok(())
     }
 
     /// Profiles sorted by name.
@@ -144,7 +171,7 @@ impl Store {
             bail!("too many profiles");
         }
         let id = random_id()?;
-        let stored = Stored { name: name.to_owned(), config: profile.render() };
+        let stored = Stored { name: name.to_owned(), config: profile.render(), options: ProfileOptions::default() };
         write_atomic(&self.path(&id)?, &serde_json::to_vec(&stored)?, 0o600)?;
         let info = info(&id, name, &profile);
         self.known.push(info.clone());
@@ -171,6 +198,27 @@ fn random_id() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_are_kept_with_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("profiles")).unwrap();
+        let (p, _) = store.import("a", "client\nremote h\n").unwrap();
+        let options = ProfileOptions { mtu: Some(1400), tls13: true, ..Default::default() };
+        store.set_options(&p.id, options.clone()).unwrap();
+        assert_eq!(store.load(&p.id).unwrap().0.options, options);
+        assert_eq!(Store::open(dir.path().join("profiles")).unwrap().list()[0].options, options);
+        let unsuited = ProfileOptions { proxy: Some("p:1".into()), ..Default::default() };
+        assert!(store.set_options(&p.id, unsuited.clone()).is_err(), "a UDP profile cannot use a proxy");
+        let key = "C".repeat(42) + "A=";
+        let wg = format!(
+            "[Interface]\nPrivateKey = {key}\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = {key}\nEndpoint = h:1\n"
+        );
+        let (w, _) = store.import("w", &wg).unwrap();
+        assert!(store.set_options(&w.id, options).is_err());
+        assert!(store.set_options(&w.id, ProfileOptions { mtu: Some(1400), ..Default::default() }).is_ok());
+        assert!(store.set_options("0123456789abcdef", ProfileOptions::default()).is_err());
+    }
 
     #[test]
     fn import_list_remove() {

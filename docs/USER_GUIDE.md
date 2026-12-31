@@ -109,6 +109,33 @@ Commands in profiles (`up`, `PostUp`, plugins) are never run.
 The import also says when a profile weakens security, for example by turning encryption off or by not requiring a server
 certificate. The profile is still used.
 
+### Settings of a profile
+
+A profile can have settings of its own, on top of what it says itself. They are set on the command line (the app has no
+page for them yet) and apply from the next connect:
+
+```bash
+vpnctl options office                                   # show them
+vpnctl options office --dns 10.0.0.53 --mtu 1400        # OpenVPN and WireGuard
+vpnctl options office --proto tcp --tls13               # OpenVPN only
+vpnctl options office --server backup.example.com:443   # one of the profile's servers
+vpnctl options office --proxy proxy.example.com:3128    # HTTP proxy, TCP only
+vpnctl options office --keep-trying                     # no one-minute limit for the first connection
+vpnctl options office --reset                           # remove them all
+```
+
+- **`--dns`** (up to four) replaces the servers that the VPN sends. They are reached **through the tunnel**, also in a split
+  tunnel, so they must be reachable over the VPN. With WireGuard their addresses must be within `AllowedIPs`.
+- **`--mtu`** is between 1280 and 9000.
+- **`--proto`** uses this protocol for every server of the profile, on the same ports. The server has to offer it.
+
+### HTTP proxies
+
+A network that only lets you out through a proxy needs an OpenVPN server on TCP. Give the proxy with
+`vpnctl options NAME --proxy HOST:PORT` (add `--proto tcp` if the profile says UDP), or as `http-proxy HOST PORT` in the
+profile. Only proxies that need **no sign-in** work, and SOCKS proxies do not. While connected, only the VPN itself can reach
+the proxy outside the tunnel.
+
 ### Connect, pause, disconnect
 
 ```bash
@@ -185,6 +212,6 @@ The **Logs** view in the app, with **Export**, or `vpnctl logs` (`-f` to follow)
 
 ## Not supported
 
-Proxies, bridged (tap) and static-key profiles, `fragment`, certificates from the Windows certificate
+Proxies that need a sign-in, SOCKS proxies, bridged (tap) and static-key profiles, `fragment`, certificates from the Windows certificate
 store or a smart card, `verify-hash`, `x509-username-field`, and Blowfish or 3DES encryption. There is no automatic
 connection at start-up and no per-application split tunneling.

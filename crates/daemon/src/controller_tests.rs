@@ -881,3 +881,55 @@ fn a_browser_sign_in_does_not_open_held_traffic() {
     assert!(!lab.open() && lab.state() == State::Blocked);
     assert!(lab.c.status().last_error.unwrap().contains("Disconnect"));
 }
+
+#[test]
+fn the_users_name_servers_and_mtu_reach_a_split_tunnel_through_it() {
+    let chosen: IpAddr = "10.99.0.53".parse().unwrap();
+    let options = ProfileOptions { dns: vec![chosen], mtu: Some(1350), ..Default::default() };
+    let mut config = TunnelConfig {
+        addresses: vec!["10.8.0.2/24".parse().unwrap()],
+        routes: vec!["10.20.0.0/16".parse().unwrap()],
+        excluded: vec!["10.99.0.53/32".parse().unwrap(), "10.0.0.0/8".parse().unwrap()],
+        ..full()
+    };
+    config.full_ipv4 = false;
+    adjust(&mut config, &options).unwrap();
+    assert_eq!((config.dns.servers.as_slice(), config.mtu), ([chosen].as_slice(), Some(1350)));
+    assert!(config.routes.contains(&IpNet::from(chosen)));
+    assert_eq!(config.excluded, ["10.0.0.0/8".parse().unwrap()]);
+    // Nothing is added to a full tunnel, and nothing changes without settings.
+    let mut config = full();
+    adjust(&mut config, &ProfileOptions::default()).unwrap();
+    assert_eq!(config, full());
+    let v6 = ProfileOptions { dns: vec!["fd00::53".parse().unwrap()], ..Default::default() };
+    assert!(adjust(&mut config, &v6).is_err());
+}
+
+#[test]
+fn settings_of_a_profile_apply_from_the_next_connect() {
+    let mut lab = Lab::new();
+    let options = ProfileOptions { dns: vec!["10.8.0.99".parse().unwrap()], keep_trying: true, ..Default::default() };
+    lab.command(Command::SetProfileOptions { profile_id: lab.profile.clone(), options }).unwrap();
+    lab.connected();
+    assert_eq!(lab.net.world().dns, ["10.8.0.99".parse::<IpAddr>().unwrap()]);
+    lab.command(Command::Disconnect).unwrap();
+    lab.exit(None);
+    lab.connect().unwrap();
+    lab.c.session.as_mut().unwrap().started = Instant::now().checked_sub(CONNECT_TIMEOUT * 2).unwrap();
+    lab.tick();
+    assert_eq!(lab.fakes.get().stopped, 1, "keep trying");
+}
+
+#[test]
+fn behind_a_proxy_the_filter_opens_the_way_to_the_proxy() {
+    let mut lab = Lab::new();
+    let (p, _) =
+        lab.c.store.import("proxied", &PROFILE.replace("1194 udp", "443 tcp\nhttp-proxy 6.6.6.6 3128")).unwrap();
+    lab.profile = p.id;
+    lab.connect().unwrap();
+    lab.event(BackendEvent::Protect { id: 1, ip: "6.6.6.6".parse().unwrap() });
+    lab.event(BackendEvent::Tunnel { id: 2, config: Box::new(full()) });
+    let firewall = lab.net.world().firewall.clone().unwrap();
+    let servers: Vec<_> = firewall.servers.iter().map(|s| (s.ip.to_string(), s.port, s.tcp)).collect();
+    assert_eq!(servers, [("6.6.6.6".to_owned(), 3128, true)]);
+}
