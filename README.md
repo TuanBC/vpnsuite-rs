@@ -42,14 +42,14 @@ Uninstalling keeps your imported VPN profiles unless you choose otherwise; unatt
 
 Download the `.deb` and `SHA256SUMS` from the Releases page into one folder, then:
 
-Whoever installs it with `sudo` may control the VPN. To let another account: `sudo usermod -aG vpnsuite NAME`.
-
 ```bash
 sha256sum --ignore-missing -c SHA256SUMS
 sudo apt install ./vpnsuite_*_amd64.deb      # a package you built (below): ./dist/vpnsuite_*_amd64.deb
 # Sign out and in again: installing with sudo lets your account control the VPN.
 vpn-gui
 ```
+
+Whoever installs it with `sudo` may control the VPN. To let another account: `sudo usermod -aG vpnsuite NAME`.
 
 Or from a terminal:
 

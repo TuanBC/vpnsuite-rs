@@ -529,6 +529,10 @@ impl Profile {
                     let lines = block_content(&tag, lines.iter().map(String::as_str))?;
                     items.push(Item::Inline { tag, lines });
                 }
+                // Dropping it would connect past the proxy the profile asks for.
+                Item::Inline { tag, .. } if tag == "http-proxy" => {
+                    return err("write the proxy as one line, \"http-proxy HOST PORT\"");
+                }
                 Item::Inline { tag, .. } => {
                     if let Some(reason) = refusal(&tag) {
                         return err(reason);
@@ -1041,6 +1045,7 @@ mod tests {
             "http-proxy p 80 /etc/shadow basic\n",
             "http-proxy \"a b\" 80\n",
             "<connection>\nremote b\nhttp-proxy p 80\n</connection>\n",
+            "<http-proxy>\np 80\n</http-proxy>\n",
         ] {
             assert!(Profile::parse(&format!("client\nremote a\n{bad}")).is_err(), "{bad}");
         }

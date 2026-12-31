@@ -602,7 +602,8 @@ impl<B: Backend> Controller<B> {
             s.backend.set_dormant(false);
         }
         // A tunnel that came up during the pause has set no name servers yet.
-        let warn = takes_all_lookups(&self.net, s.tunnel.as_ref()) && !s.details.warnings.iter().any(|w| w == ALL_LOOKUPS);
+        let warn =
+            takes_all_lookups(&self.net, s.tunnel.as_ref()) && !s.details.warnings.iter().any(|w| w == ALL_LOOKUPS);
         if warn {
             s.details.warnings.push(ALL_LOOKUPS.into());
             self.log(Severity::Warning, ALL_LOOKUPS);

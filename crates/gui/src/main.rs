@@ -243,8 +243,10 @@ impl Ui {
         let host = web_host(url);
         state.set_sign_in_url(if host.is_some() { url.into() } else { SharedString::new() });
         state.set_sign_in_host(host.unwrap_or_default().into());
-        // Somebody has to see it; the program may sit in the tray.
-        if status.sign_in_url.is_some() && status.sign_in_url != self.status.sign_in_url {
+        // Somebody has to see it; the program may sit in the tray. Only when a
+        // sign-in appears: a server that changes the address cannot keep the
+        // window coming back.
+        if status.sign_in_url.is_some() && self.status.sign_in_url.is_none() {
             let _ = window.show();
         }
         let profile = self.profiles.iter().find(|p| Some(&p.id) == status.profile_id.as_ref());
