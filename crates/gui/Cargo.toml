@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 vpnsuite-protocol.workspace = true
 anyhow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
 tokio.workspace = true
@@ -22,16 +23,21 @@ rfd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service = { version = "5.2", default-features = false, features = ["rt-tokio", "crypto-rust"] }
+# The session bus, for notifications and to look for a tray.
+zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+futures-util = { version = "0.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 keyring = { workspace = true, features = ["windows-native"] }
-windows-sys = { workspace = true, features = ["Win32_System_Time"] }
+windows-sys = { workspace = true, features = ["Win32_System_Registry"] }
+windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications"] }
 
 [build-dependencies]
 slint-build.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
+[dev-dependencies]
+i-slint-backend-testing = "=1.19.1"
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -1,5 +1,5 @@
-import { ScrollView, Switch } from "std-widgets.slint";
-import { Theme, Icons, Icon, Card, ActionButton, IconButton } from "theme.slint";
+import { ScrollView, Switch, LineEdit } from "std-widgets.slint";
+import { Theme, Icons, Icon, Card, ActionButton, IconButton, Selectable } from "theme.slint";
 import { AppState, Phase, ProfileRow } from "state.slint";
 
 component StatusPill inherits Rectangle {
@@ -105,6 +105,22 @@ component Rate inherits HorizontalLayout {
     }
 }
 
+component CustomPause inherits VerticalLayout {
+    in property <string> verb;
+    spacing: 4px;
+    HorizontalLayout {
+        spacing: 8px;
+        field := LineEdit {
+            horizontal-stretch: 1;
+            placeholder-text: "Other length, e.g. 45 or 2h";
+            accessible-label: "Pause length: minutes, or hours such as 2h";
+            accepted => { AppState.pause-custom(self.text); }
+        }
+        ActionButton { text: root.verb; height: 34px; clicked => { AppState.pause-custom(field.text); } }
+    }
+    if AppState.custom-pause-error != "": Text { text: AppState.custom-pause-error; color: Theme.critical; font-size: 12px; wrap: word-wrap; }
+}
+
 component SessionCard inherits Card {
     vertical-stretch: 0;
     VerticalLayout {
@@ -202,12 +218,18 @@ component SessionCard inherits Card {
             primary: true;
             clicked => { AppState.resume(); }
         }
+        if AppState.phase == Phase.paused && AppState.pause-timed: ActionButton {
+            text: "Pause 15 minutes longer";
+            height: 36px;
+            clicked => { AppState.extend-pause(15 * 60); }
+        }
+        if AppState.phase == Phase.paused: CustomPause { verb: "Pause"; }
 
         if AppState.phase == Phase.connected || AppState.phase == Phase.reconnecting: ActionButton {
-            text: "Pause";
+            text: AppState.pause-label;
             icon: Icons.pause;
             primary: true;
-            clicked => { AppState.pause(0); }
+            clicked => { AppState.pause(AppState.pause-default); }
         }
         if AppState.phase == Phase.connected || AppState.phase == Phase.reconnecting: VerticalLayout {
             spacing: 8px;
@@ -219,6 +241,7 @@ component SessionCard inherits Card {
                 PauseChoice { text: "1 hour"; clicked => { AppState.pause(60 * 60); } }
                 PauseChoice { text: "4 hours"; clicked => { AppState.pause(4 * 60 * 60); } }
             }
+            CustomPause { verb: "Pause"; }
             if AppState.can-be-dormant: Switch {
                 text: "Send nothing at all while paused";
                 checked <=> AppState.dormant;
@@ -229,7 +252,9 @@ component SessionCard inherits Card {
 
 component ProfileCard inherits Card {
     in property <ProfileRow> profile;
-    private property <bool> confirming;
+    // 0 closed, 1 actions, 2 rename, 3 delete
+    private property <int> mode;
+    private property <bool> signs-in: root.profile.needs-credentials || root.profile.needs-passphrase;
 
     VerticalLayout {
         padding: 14px;
@@ -252,23 +277,64 @@ component ProfileCard inherits Card {
             VerticalLayout {
                 alignment: center;
                 IconButton {
-                    icon: Icons.trash;
-                    label: "Delete " + root.profile.name;
-                    clicked => { root.confirming = !root.confirming; }
+                    icon: Icons.more;
+                    label: "Options for " + root.profile.name;
+                    clicked => { root.mode = root.mode == 0 ? 1 : 0; }
                 }
             }
         }
         if root.profile.weakness != "": Weakness { text: root.profile.weakness; }
-        if root.confirming: HorizontalLayout {
+        if root.mode == 1: VerticalLayout {
+            spacing: 6px;
+            ActionButton {
+                text: "Rename";
+                height: 34px;
+                clicked => { AppState.rename-text = root.profile.name; root.mode = 2; }
+            }
+            if root.signs-in: ActionButton {
+                text: "Sign in as…";
+                height: 34px;
+                clicked => { root.mode = 0; AppState.sign-in-as(root.profile); }
+            }
+            if root.signs-in: ActionButton {
+                text: "Forget saved sign-in";
+                height: 34px;
+                clicked => { root.mode = 0; AppState.forget-sign-in(root.profile); }
+            }
+            ActionButton { text: "Delete"; height: 34px; clicked => { root.mode = 3; } }
+        }
+        if root.mode == 2: VerticalLayout {
+            spacing: 8px;
+            LineEdit {
+                text <=> AppState.rename-text;
+                accessible-label: "New name for " + root.profile.name;
+                init => { self.focus(); }
+                accepted => { root.mode = 0; AppState.rename(root.profile, self.text); }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                ActionButton { text: "Cancel"; height: 34px; horizontal-stretch: 1; clicked => { root.mode = 0; } }
+                ActionButton {
+                    text: "Save";
+                    height: 34px;
+                    primary: true;
+                    horizontal-stretch: 1;
+                    enabled: AppState.rename-text != "";
+                    clicked => { root.mode = 0; AppState.rename(root.profile, AppState.rename-text); }
+                }
+            }
+        }
+        if root.mode == 3: HorizontalLayout {
             spacing: 8px;
             Text { text: "Delete this profile?"; color: Theme.text; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
-            ActionButton { text: "Keep"; height: 34px; clicked => { root.confirming = false; } }
-            ActionButton { text: "Delete"; height: 34px; primary: true; clicked => { root.confirming = false; AppState.remove(root.profile); } }
+            ActionButton { text: "Keep"; height: 34px; clicked => { root.mode = 0; } }
+            ActionButton { text: "Delete"; height: 34px; primary: true; clicked => { root.mode = 0; AppState.remove(root.profile); } }
         }
     }
 }
 
 export component ConnectionView inherits VerticalLayout {
+    callback show-logs();
     padding: 16px;
     spacing: Theme.gap;
 
@@ -279,27 +345,40 @@ export component ConnectionView inherits VerticalLayout {
             padding: 18px;
             spacing: 8px;
             Text { text: AppState.service-title; color: Theme.text; font-size: 16px; font-weight: 600; wrap: word-wrap; }
-            Text { text: AppState.service-message; color: Theme.text-soft; font-size: 13px; wrap: word-wrap; }
+            Selectable { text: AppState.service-message; color: Theme.text-soft; accessible-label: AppState.service-message; }
+            ActionButton { text: "Try again now"; height: 36px; clicked => { AppState.retry-service(); } }
         }
     }
 
-    if AppState.error != "": Card {
-        border-color: Theme.critical;
-        HorizontalLayout {
+    if AppState.error != "": banner := Card {
+        property <color> tint: AppState.error-kind == 2 ? Theme.good : AppState.error-kind == 1 ? Theme.warning : Theme.critical;
+        border-color: self.tint;
+        VerticalLayout {
             padding: 12px;
-            spacing: 10px;
-            VerticalLayout { alignment: center; Icon { source: Icons.alert; colorize: Theme.critical; } }
-            Text {
-                horizontal-stretch: 1;
-                text: AppState.error;
-                color: Theme.text;
-                font-size: 13px;
-                wrap: word-wrap;
-                vertical-alignment: center;
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    Icon { source: AppState.error-kind == 2 ? Icons.info : Icons.alert; colorize: banner.tint; }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: AppState.error;
+                    color: Theme.text;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton { icon: Icons.close; label: "Dismiss"; clicked => { AppState.dismiss-error(); } }
+                }
             }
-            VerticalLayout {
-                alignment: center;
-                IconButton { icon: Icons.close; label: "Dismiss"; clicked => { AppState.dismiss-error(); } }
+            if AppState.error-kind == 0: ActionButton {
+                text: "Show the logs";
+                height: 34px;
+                clicked => { root.show-logs(); }
             }
         }
     }

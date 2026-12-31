@@ -5722,16 +5722,21 @@ name = "vpn-gui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
+ "i-slint-backend-testing",
  "keyring",
- "libc",
  "rfd",
  "secret-service",
+ "serde",
  "serde_json",
  "slint",
  "slint-build",
+ "tempfile",
  "tokio",
  "vpnsuite-protocol",
+ "windows",
  "windows-sys 0.61.2",
+ "zbus",
  "zeroize",
 ]
 
