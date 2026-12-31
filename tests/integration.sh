@@ -4,10 +4,10 @@
 #   cargo build --release && cmake --build engine/build/engine
 #
 #   tests/integration.sh           every group, in parallel, each in its own lab
-#   tests/integration.sh GROUP     one of: basics pause network crash attacks ipv6 wireguard
+#   tests/integration.sh GROUP     one of: basics pause network crash attacks old ipv6 wireguard
 set -uo pipefail
 
-groups=(basics pause network crash attacks ipv6 wireguard)
+groups=(basics pause network crash attacks old ipv6 wireguard)
 if (($# == 0)); then
     out="$(mktemp -d)"
     for group in "${groups[@]}"; do
@@ -295,8 +295,10 @@ evil() {
     until_true 5 grep -q "Initialization Sequence Completed" "$work/$name.log" || tail -5 "$work/$name.log"
     sed "s/^remote .*/remote 198.51.100.10 $port/; s/^data-ciphers.*//" "$lab_dir/profiles/full.ovpn" |
         sed '/^<tls-crypt>/,/^<\/tls-crypt>/d' >"$work/$name.ovpn"
+    printf '%s\n' "${PROFILE_LINES[@]}" >>"$work/$name.ovpn"
     ctl import "$work/$name.ovpn" >/dev/null
 }
+PROFILE_LINES=()
 
 # Each of these once worked; see docs/PLAN.md.
 test_attacks() {
@@ -358,6 +360,36 @@ test_attacks() {
     took=$(($(now_ms) - start))
     check "disconnecting at once is quick ($took ms)" test "$took" -lt 2000
 
+    kill "${evils[@]}" 2>/dev/null
+}
+
+# Settings from old OpenVPN 2 servers. "Connected" is not enough: data must pass.
+test_old() {
+    local evils=() port=1400 case name server profile
+    while IFS='|' read -r name server profile; do
+        port=$((port + 1))
+        mapfile -t PROFILE_LINES < <(tr ';' '\n' <<<"$profile")
+        mapfile -t case < <(tr ';' '\n' <<<"$server")
+        evil "old$port" "$port" 'push "redirect-gateway def1"' "${case[@]}"
+        check "$name" connect "old$port"
+        check "  data passes" bash -c "[[ '$(web)' == 10.66.* ]]"
+        ctl disconnect >/dev/null
+    done <<'LIST'
+AES-256-CBC with SHA-256|data-ciphers AES-256-CBC;cipher AES-256-CBC;auth SHA256|cipher AES-256-CBC;auth SHA256
+TLS 1.2|tls-version-max 1.2|
+comp-lzo no|comp-lzo no;push "comp-lzo no"|comp-lzo no
+comp-lzo yes|allow-compression yes;comp-lzo yes;push "comp-lzo yes"|comp-lzo yes
+compress lz4-v2|allow-compression yes;compress lz4-v2;push "compress lz4-v2"|compress lz4-v2
+profile names Blowfish, server also offers AES||cipher BF-CBC
+LIST
+    # What does not work must say why.
+    PROFILE_LINES=("cipher BF-CBC")
+    evil old1490 1490 "providers legacy default" "data-ciphers BF-CBC" "cipher BF-CBC"
+    check "only Blowfish: refused" bash -c "! echo x | ip netns exec ovl-client '$bin/vpnctl' connect old1490 -u x --password-stdin 2>$work/err"
+    check "  because of the encryption, not the password" grep -q "outdated encryption" "$work/err"
+    (cat "$work/old1490.ovpn"; echo "fragment 1300") >"$work/fragment.ovpn"
+    check "fragment: refused at import with the reason" bash -c "ip netns exec ovl-client '$bin/vpnctl' import '$work/fragment.ovpn' 2>&1 | grep -q 'OpenVPN 3 does not support'"
+    PROFILE_LINES=()
     kill "${evils[@]}" 2>/dev/null
 }
 

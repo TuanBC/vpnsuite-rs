@@ -41,7 +41,8 @@ made: [docs/RELEASING.md](docs/RELEASING.md).
 
 See the commands in [CLAUDE.md](CLAUDE.md). `packaging/linux/build-deb.sh` builds the package.
 
-Not supported yet: one-time codes and browser sign-in, proxies, bridged (tap) and static-key profiles, PKCS#12 files.
+Not supported yet: one-time codes and browser sign-in, proxies, PKCS#12 files. Not planned: bridged (tap) and static-key
+profiles, `fragment`, and Blowfish or 3DES encryption.
 Commands in profiles (`up`, `PostUp`, plugins) are never run.
 
 ## Licence

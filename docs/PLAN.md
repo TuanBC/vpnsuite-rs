@@ -61,36 +61,10 @@ PKCS#12 are not supported.
 ### Old OpenVPN profiles
 
 Tested on 2026-12-31 against OpenVPN 2.6 servers with old settings. AES-CBC with SHA-1 or SHA-256, `tls-auth`, TCP, `net30`
-and TLS 1.2 work. To do, right after the Windows merge, each with a permanent test:
-
-- **Compression** (`comp-lzo`, `compress`): today the app says "Connected", but no traffic passes. Accept compressed data from
-  the server (`compressionMode = "asym"`, tried and works), only when the profile or server uses it. Never compress what we
-  send: that can leak information about it.
-- **Blowfish (`BF-CBC`) and 3DES stay unsupported** (owner's decision, 2026-12-31). Warn at import if a profile names them, but
-  do not refuse it, because a newer server may still agree on AES. If it does not, say that the encryption is outdated;
-  today the message wrongly blames the password.
-- **`fragment`**, which OpenVPN 3 does not support, is refused at import with the reason, like `tap` and static keys already.
-
-### The engine on Windows
-
-It is the same program with the same protocol. Only `src/tun_linux.hpp` and `src/tun_windows.hpp` differ. OpenVPN 3 Core has
-its own Windows code, but that sets addresses, routes, DNS and filters itself. So the core is built with
-`OPENVPN_EXTERNAL_TUN_FACTORY` and gets a tun client of ours, which drives Wintun through the official `wintun.dll`. The adapter
-belongs to the process: it stays while the core reconnects, and Windows removes it when the engine ends.
-
-**Privileges.** Making the adapter needs full rights. The daemon starts the engine as "Local Service" and lends its own rights
-to the first thread only. Once the adapter exists, the engine returns them, removes every remaining privilege, lowers itself to
-low integrity, forbids itself to start programs or to run generated code, and checks the result, all before it reads any input.
-This is how Chromium starts its sandbox, but it is **untested**: Wintun may refuse a borrowed right. The installer therefore
-installs the driver beforehand, with full rights. `vpn-daemon run --console --keep-administrator` tells the two cases apart.
-
-### The service on Windows
-
-- **LocalSystem**, because routes, firewall filters and tunnel drivers need it.
-- **Who may control it:** administrators and the group `vpnsuite`, as on Linux. "Everyone at the keyboard" would let one user
-  of a shared computer redirect the others' traffic. The price: the user has to sign in again after the installation.
-- **`wireguard-nt` crate reviewed and not used:** version 0.5.0 panics on peers without an endpoint, prints private keys with
-  `Debug`, and cannot change a peer without ending its session. The five functions of `wireguard.dll` are bound directly.
+and TLS 1.2 work, and so does compression: we accept compressed data but never compress what we send, because its size would
+reveal its content. Blowfish (`BF-CBC`), 3DES and the like stay unsupported (owner's decision, 2026-12-31): importing such a
+profile warns, connecting works if the server also offers AES, and otherwise the reason is given. `fragment`, bridged (tap)
+and static-key profiles are refused at import with the reason. The group `old` in `tests/integration.sh` covers this.
 
 ### Security checks
 

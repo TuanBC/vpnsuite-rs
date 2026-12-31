@@ -300,6 +300,13 @@ fn progress(name: &str, info: &str, fatal: bool) -> Vec<BackendEvent> {
     if fatal {
         let readable = name.replace('_', " ").to_lowercase();
         let (message, credentials) = match name {
+            // The server's words, for example "Data channel cipher negotiation
+            // failed (no shared cipher)". Only selects between our own texts.
+            "AUTH_FAILED" if info.to_ascii_lowercase().contains("cipher") => (
+                "This VPN uses outdated encryption that is not supported. Ask its administrator to update the server"
+                    .to_owned(),
+                false,
+            ),
             "AUTH_FAILED" => ("The server rejected the username or password".to_owned(), true),
             // Only happens with `auth-nocache`, set by the profile or the server.
             "NEED_CREDS" => (
@@ -399,6 +406,12 @@ mod tests {
             })
         };
         assert!(failure("AUTH_FAILED").unwrap().credentials);
+        let cipher = progress("AUTH_FAILED", "Data channel cipher negotiation failed (no shared cipher)", true);
+        assert!(
+            cipher
+                .iter()
+                .any(|e| matches!(e, BackendEvent::Fatal(f) if !f.credentials && f.message.contains("outdated")))
+        );
         assert_eq!(failure("TLS_VERSION_MIN").unwrap().message, "tls version min");
     }
 }

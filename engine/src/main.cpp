@@ -141,6 +141,9 @@ int run(platform::Device &device)
     config.guiVersion = "vpnsuite " OVPN3_ENGINE_VERSION;
     config.tunPersist = true; // also caches resolved server addresses
     config.info = true;
+    // Old servers compress, and then nothing would get through. Accept what they
+    // send, but never compress our own data: its size would reveal its content.
+    config.compressionMode = "asym";
     config.dhcpSearchDomainsAsSplitDomains = false;
     config.privateKeyPassword = start["key_passphrase"].asString();
     if (start["allow_legacy_ciphers"].asBool())

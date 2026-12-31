@@ -129,12 +129,13 @@ async fn session(
                 ServerMsg::Event { event } => deliver(ToUi::Event(event)),
                 ServerMsg::Reply { reply: Reply::Error(e), .. } => deliver(ToUi::Error(capitalize(&e))),
                 ServerMsg::Reply { reply: Reply::Imported { profile, warnings }, .. } if !warnings.is_empty() => {
-                    let names: Vec<_> = warnings.iter().map(|w| w.trim_start_matches("ignored: ")).collect();
-                    deliver(ToUi::Error(format!(
-                        "\"{}\" was imported without these settings, which are not supported: {}",
-                        profile.name,
-                        names.join(", ")
-                    )));
+                    let ignored: Vec<_> = warnings.iter().filter_map(|w| w.strip_prefix("ignored: ")).collect();
+                    let mut notes: Vec<String> =
+                        warnings.iter().filter(|w| !w.starts_with("ignored: ")).map(|w| capitalize(w)).collect();
+                    if !ignored.is_empty() {
+                        notes.push(format!("These settings are not supported and were left out: {}", ignored.join(", ")));
+                    }
+                    deliver(ToUi::Error(format!("\"{}\" was imported. {}", profile.name, notes.join(". "))));
                 }
                 ServerMsg::Reply { .. } => {}
             },

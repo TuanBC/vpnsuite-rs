@@ -30,7 +30,6 @@ const ALLOWED: &[&str] = &[
     "dhcp-option",
     "explicit-exit-notify",
     "float",
-    "fragment",
     "hand-window",
     "key-direction",
     "keepalive",
@@ -357,6 +356,12 @@ impl Profile {
             match name {
                 "http-proxy" | "socks-proxy" => return err(format!("{name} is not supported")),
                 "secret" => return err("static-key profiles are not supported"),
+                "fragment" if tokens.get(1).is_none_or(|size| size != "0") => {
+                    return err(
+                        "this profile uses \"fragment\", which OpenVPN 3 does not support; ask for a profile without it, \
+                         after it has been removed on the server",
+                    );
+                }
                 "dev" | "dev-type" if tokens.get(1).is_some_and(|d| d.starts_with("tap")) => {
                     return err("bridged (tap) profiles are not supported");
                 }
@@ -430,8 +435,25 @@ impl Profile {
                 return err("a remote server has an invalid port or protocol");
             }
         }
-        let warnings = dropped.into_iter().map(|d| format!("ignored: {d}")).collect();
+        let mut warnings: Vec<String> = dropped.into_iter().map(|d| format!("ignored: {d}")).collect();
+        if let Some(cipher) = profile.outdated_cipher() {
+            warnings.push(format!(
+                "this profile asks for the outdated encryption {cipher}, which is not supported; it only works if the \
+                 server also offers a newer one"
+            ));
+        }
         Ok((profile, warnings))
+    }
+
+    /// A cipher with 64-bit blocks (Blowfish, DES and the like), named without a
+    /// better alternative. Such ciphers are too weak today (SWEET32).
+    fn outdated_cipher(&self) -> Option<&str> {
+        let list = self.value("data-ciphers").or(self.value("ncp-ciphers")).or(self.value("cipher"))?;
+        let outdated = |c: &str| {
+            let c = c.to_ascii_uppercase();
+            ["BF-", "DES", "RC2", "CAST5", "IDEA"].iter().any(|old| c.starts_with(old))
+        };
+        list.split(':').all(outdated).then_some(list)
     }
 
     pub fn render(&self) -> String {
@@ -635,6 +657,7 @@ mod tests {
             ("client\n", "no remote"),
             ("client\nremote a\ndev tap0\n", "tap"),
             ("client\nremote a\nhttp-proxy p 80\n", "http-proxy"),
+            ("client\nremote a\nfragment 1300\n", "fragment"),
             ("client\nremote a\n<ca>\nX\n", "never closed"),
             ("client\nremote \"a\n", "quote"),
             ("client\0", "binary"),
@@ -650,6 +673,15 @@ mod tests {
         assert!(!parse("cipher AES-256-GCM\n").0.needs_legacy_ciphers());
         assert!(!parse("cipher AES-128-CBC\ndata-ciphers AES-256-GCM:AES-128-CBC\n").0.needs_legacy_ciphers());
         assert!(!parse("").0.needs_legacy_ciphers());
+    }
+
+    #[test]
+    fn outdated_encryption_is_pointed_out() {
+        assert!(parse("cipher BF-CBC\n").1[0].contains("BF-CBC"));
+        assert!(parse("cipher des-ede3-cbc\n").1[0].contains("outdated"));
+        for fine in ["cipher AES-128-CBC\n", "cipher BF-CBC\ndata-ciphers AES-256-GCM:BF-CBC\n", ""] {
+            assert!(parse(fine).1.is_empty(), "{fine}");
+        }
     }
 
     #[test]
