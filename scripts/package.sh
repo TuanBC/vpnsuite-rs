@@ -41,6 +41,11 @@ target/tools/trivy fs --quiet --format cyclonedx --skip-dirs target --skip-dirs 
             header("libasio-dev"; $asio; "BSL-1.0"), header("libxxhash-dev"; $xxhash; "BSD-2-Clause")]
     ' >"$out/vpnsuite_${VPNSUITE_VERSION}.cdx.json"
 
+# GitHub renames an uploaded file with "~" in its name, and then the checksums
+# would not fit what people download.
+for file in "$out"/*~*; do
+    if [[ -e "$file" ]]; then mv "$file" "${file//\~/.}"; fi
+done
 (cd "$out" && sha256sum -- * >SHA256SUMS)
 echo "== $out"
 cat "$out/SHA256SUMS"
