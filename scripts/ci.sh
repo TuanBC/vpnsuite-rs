@@ -29,7 +29,10 @@ if [[ "${1:-}" != quick ]]; then
     step scripts/package.sh
     step scripts/security-scan.sh binaries clang
     step sudo tests/integration.sh
-    step sudo OPENVPN_DRIVER=management tests/integration.sh
+    if command -v wine x86_64-w64-mingw32-g++-posix >/dev/null; then
+        step scripts/build-engine-windows.sh
+        step sudo tests/windows-engine/run.sh
+    fi
 fi
 echo
 echo "Everything passed."

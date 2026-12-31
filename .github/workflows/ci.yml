@@ -37,13 +37,17 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - run: packaging/windows/fetch-parts.sh
-      - name: Unpack OpenVPN for the tests
+      - run: scripts/fetch-openvpn3-core.sh
+      - name: Build the OpenVPN engine with MSVC
         run: |
-          MSYS_NO_PATHCONV=1 msiexec.exe /a "$(cygpath -wa dist/windows-parts/openvpn.msi)" /qn "TARGETDIR=$(cygpath -w "$RUNNER_TEMP/openvpn")"
-          exe="$(find "$RUNNER_TEMP/openvpn" -name openvpn.exe -print -quit)"
-          test -n "$exe"
-          echo "VPNSUITE_TEST_OPENVPN=$(cygpath -w "$exe")" >>"$GITHUB_ENV"
-          cygpath -w "$(dirname "$exe")" >>"$GITHUB_PATH"
+          cmake -S engine -B engine/build/windows -A x64 \
+              -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
+              -DVCPKG_TARGET_TRIPLET=x64-windows-engine \
+              -DVCPKG_OVERLAY_TRIPLETS="$PWD/engine/cmake/triplets" \
+              -DVCPKG_OVERLAY_PORTS="$PWD/engine/third_party/openvpn3-core/deps/vcpkg-ports" \
+              -DPKG_CONFIG_EXECUTABLE="$PWD/engine/build/windows/vcpkg_installed/x64-windows/tools/pkgconf/pkgconf.exe"
+          cmake --build engine/build/windows --config Release
+          engine/build/windows/Release/ovpn3-engine.exe --version
       - run: cargo clippy --locked --workspace --all-targets --target "$TARGET" -- -D warnings
       - run: cargo test --locked --workspace --target "$TARGET"
       - run: cargo build --locked --release --workspace --target "$TARGET"
@@ -52,6 +56,7 @@ jobs:
           curl -fsSL --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/inno.exe" "$INNO_SETUP"
           echo "$INNO_SETUP_SHA256 *$RUNNER_TEMP/inno.exe" | sha256sum -c -
           MSYS_NO_PATHCONV=1 "$RUNNER_TEMP/inno.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER "/DIR=$(cygpath -w "$RUNNER_TEMP/inno")"
-          MSYS_NO_PATHCONV=1 "$RUNNER_TEMP/inno/ISCC.exe" "/DVersion=$(scripts/version.sh)" packaging/windows/vpnsuite.iss
+          MSYS_NO_PATHCONV=1 "$RUNNER_TEMP/inno/ISCC.exe" "/DVersion=$(scripts/version.sh)" \
+              "/DEngine=engine\\build\\windows\\Release\\ovpn3-engine.exe" packaging/windows/vpnsuite.iss
       - name: Install, use and remove it
         run: pwsh -File tests/windows-package.ps1 "$(cygpath -wa dist/vpnsuite-*-setup.exe)"

@@ -1,15 +1,12 @@
 ; Installer for Windows 10 (version 2004) and later, 64-bit. Built with Inno Setup 6.
 ;
 ;   cargo build --release --target x86_64-pc-windows-msvc
+;   cmake ... (or scripts/build-engine-windows.sh on Linux)
 ;   packaging/windows/fetch-parts.sh
 ;   iscc /DVersion=0.1.0 packaging\windows\vpnsuite.iss
 ;
-; Optional: /DBinDir=... for the programs and /DPartsDir=... for the parts, both
-; relative to the repository.
-;
-; OpenVPN is installed from its own, unchanged installer, because that is the only
-; way to get its signed drivers. It stays when VPN Suite is removed, since other
-; programs may use it.
+; Optional, relative to the repository: /DBinDir=... for the programs, /DEngine=...
+; for ovpn3-engine.exe and /DPartsDir=... for the two libraries.
 
 #ifndef Version
   #error Say which version: /DVersion=1.2.3
@@ -17,13 +14,16 @@
 #ifndef BinDir
   #define BinDir "target\x86_64-pc-windows-msvc\release"
 #endif
+#ifndef Engine
+  #define Engine "engine\build\windows\ovpn3-engine.exe"
+#endif
 #ifndef PartsDir
   #define PartsDir "dist\windows-parts"
 #endif
 #define Root AddBackslash(SourcePath) + "..\..\"
 #include "hashes.iss"
-#if LowerCase(GetSHA256OfFile(Root + PartsDir + "\openvpn.msi")) != OpenVpnSha256
-  #error openvpn.msi is not the expected file
+#if LowerCase(GetSHA256OfFile(Root + PartsDir + "\wintun.dll")) != WintunSha256
+  #error wintun.dll is not the expected file
 #endif
 #if LowerCase(GetSHA256OfFile(Root + PartsDir + "\wireguard.dll")) != WireGuardSha256
   #error wireguard.dll is not the expected file
@@ -57,11 +57,12 @@ SolidCompression=yes
 Source: "{#BinDir}\vpn-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\vpnctl.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\vpn-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Engine}"; DestDir: "{app}"; DestName: "ovpn3-engine.exe"; Flags: ignoreversion
+Source: "{#PartsDir}\wintun.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PartsDir}\wintun-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PartsDir}\wireguard.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PartsDir}\wireguard-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
-; Unpacked by the code below, into a directory that only administrators can write to.
-Source: "{#PartsDir}\openvpn.msi"; Flags: dontcopy noencryption
 
 [Icons]
 Name: "{autoprograms}\VPN Suite"; Filename: "{app}\vpn-gui.exe"
@@ -74,28 +75,18 @@ Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\EventLog\Application\VPN 
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\EventLog\Application\VPN Suite"; ValueType: dword; ValueName: "TypesSupported"; ValueData: "7"
 
 [Code]
-const
-  // The name in crates/daemon/src/windows.rs.
-  AdapterName = 'vpnsuite0';
-  RestartNeeded = 3010;
-
-function OpenVpnDir: String;
+function Run(FileName, Parameters: String; var Code: Integer): Boolean;
 begin
-  Result := ExpandConstant('{commonpf64}\OpenVPN\bin\');
-end;
-
-function Run(Program, Parameters: String; var Code: Integer): Boolean;
-begin
-  Log('Running ' + Program + ' ' + Parameters);
-  Result := Exec(Program, Parameters, '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Log('Running ' + FileName + ' ' + Parameters);
+  Result := Exec(FileName, Parameters, '', SW_HIDE, ewWaitUntilTerminated, Code);
   Log('Result: ' + IntToStr(Code));
 end;
 
-procedure MustRun(What, Program, Parameters: String);
+procedure MustRun(What, FileName, Parameters: String);
 var
   Code: Integer;
 begin
-  if not Run(Program, Parameters, Code) or (Code <> 0) then
+  if not Run(FileName, Parameters, Code) or (Code <> 0) then
     RaiseException(What + ' failed (code ' + IntToStr(Code) + '). ' +
       'The Windows event log and the setup log may say more.');
 end;
@@ -115,56 +106,14 @@ begin
   Result := '';
 end;
 
-// OpenVPN 2.7 dropped Wintun. If that is installed already, use its older driver.
-function AdapterDriver: String;
-var
-  Major, Minor, Revision, Build: Word;
-begin
-  Result := 'wintun';
-  if GetVersionComponents(OpenVpnDir + 'openvpn.exe', Major, Minor, Revision, Build) then
-    if (Major > 2) or ((Major = 2) and (Minor >= 7)) then
-      Result := 'tap';
-end;
-
-procedure InstallOpenVpn;
-var
-  Code: Integer;
-begin
-  if AdapterDriver = 'tap' then
-    exit;
-  ExtractTemporaryFile('openvpn.msi');
-  // Also adds what is missing from an existing installation of this version. A
-  // newer one makes this fail, which does no harm if it has the driver.
-  if not Run(ExpandConstant('{sys}\msiexec.exe'), '/i "' + ExpandConstant('{tmp}\openvpn.msi') +
-     '" /qn /norestart ADDLOCAL=OpenVPN,Drivers,Drivers.Wintun', Code)
-     or ((Code <> 0) and (Code <> RestartNeeded)) then
-    if not FileExists(OpenVpnDir + 'openvpn.exe') then
-      RaiseException('OpenVPN could not be installed (code ' + IntToStr(Code) + ')');
-end;
-
-procedure CreateAdapter;
-var
-  Code: Integer;
-  Hardware: String;
-begin
-  if AdapterDriver = 'tap' then
-    Hardware := 'root\tap0901'
-  else
-    Hardware := 'wintun';
-  // An older one may use another driver.
-  Run(OpenVpnDir + 'tapctl.exe', 'delete ' + AdapterName, Code);
-  MustRun('Creating the network adapter', OpenVpnDir + 'tapctl.exe',
-    'create --name ' + AdapterName + ' --hwid ' + Hardware);
-end;
-
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep <> ssPostInstall then
     exit;
-  InstallOpenVpn;
-  CreateAdapter;
+  // Once with full rights: the engine has fewer when it runs.
+  MustRun('Installing the network driver', ExpandConstant('{app}\ovpn3-engine.exe'), '--install-driver');
   MustRun('Installing the service', ExpandConstant('{app}\vpn-daemon.exe'),
-    'install --openvpn-adapter ' + AdapterDriver + ' --allow "' + ExpandConstant('{username}') + '"');
+    'install --allow "' + ExpandConstant('{username}') + '"');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -180,7 +129,8 @@ begin
         'Nothing was deleted. Restart Windows and try again.', mbCriticalError, MB_OK, IDOK);
       Abort;
     end;
-    Run(OpenVpnDir + 'tapctl.exe', 'delete ' + AdapterName, Code);
+    // Fails if another program uses the driver, too. Then it has to stay.
+    Run(ExpandConstant('{app}\ovpn3-engine.exe'), '--remove-driver', Code);
   end;
   if CurUninstallStep = usPostUninstall then begin
     Data := ExpandConstant('{commonappdata}\VPN Suite');

@@ -30,7 +30,6 @@ Check '  as LocalSystem, with quotes around its path' {
     $s = Get-CimInstance Win32_Service -Filter "Name='vpnsuite'"
     $s.StartName -eq 'LocalSystem' -and $s.PathName.StartsWith('"') -and $s.StartMode -eq 'Auto'
 }
-Check 'the tunnel adapter exists' { Get-NetAdapter -Name vpnsuite0 -IncludeHidden }
 Check 'the group exists' { Get-LocalGroup vpnsuite }
 Check 'ordinary users have no access to the data' {
     $acl = Get-Acl $data
@@ -45,21 +44,55 @@ Check 'a second service refuses to start' {
     & "$app\vpn-daemon.exe" run --console --pipe '\\.\pipe\vpnsuite-2' 2>&1 | Out-String | Select-String 'already running'
 }
 
-# A server that does not exist: starts OpenVPN, which then finds nobody.
-$fingerprint = (1..32 | ForEach-Object { '{0:x2}' -f $_ }) -join ':'
-$profile1 = Join-Path $env:TEMP 'nobody.ovpn'
-Set-Content $profile1 "client`nremote 127.0.0.1 9`nauth-user-pass`npeer-fingerprint $fingerprint"
-Check 'a profile can be imported' { & $ctl import $profile1 | Out-Host; $LASTEXITCODE -eq 0 }
-Check 'OpenVPN starts' {
-    'x' | & $ctl connect nobody -u x --password-stdin --no-wait | Out-Host
-    Start-Sleep 5
-    Get-Process openvpn
+# A server that accepts the connection and then says nothing. Far enough to see the
+# engine, its adapter and its rights.
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$listener.Start()
+$cert = New-SelfSignedCertificate -Subject 'CN=silent' -CertStoreLocation Cert:\CurrentUser\My
+$ca = [Convert]::ToBase64String($cert.RawData, 'InsertLineBreaks')
+Remove-Item $cert.PSPath
+$ovpn = Join-Path $env:TEMP 'silent.ovpn'
+Set-Content $ovpn ("client`nremote 127.0.0.1 $($listener.LocalEndpoint.Port) tcp`nauth-user-pass`n" +
+    "<ca>`n-----BEGIN CERTIFICATE-----`n$ca`n-----END CERTIFICATE-----`n</ca>")
+Check 'a profile can be imported' { & $ctl import $ovpn | Out-Host; $LASTEXITCODE -eq 0 }
+
+function Start-Silent {
+    'x' | & $ctl connect silent -u x --password-stdin --no-wait | Out-Host
+    foreach ($i in 1..100) { Start-Sleep -Milliseconds 100; if ($listener.Pending()) { return $true } }
+    & $ctl logs | Out-Host
+    $false
 }
-Check '  no password file is left' { -not (Test-Path (Join-Path $data 'openvpn.key')) }
-Check '  and it dies with the service' {
+Check 'the engine starts and contacts the server' { Start-Silent }
+Check '  with an adapter of its own' { Get-NetAdapter -Name vpnsuite0 }
+Check '  as Local Service, not as the system' {
+    $p = Get-CimInstance Win32_Process -Filter "Name='ovpn3-engine.exe'"
+    (Invoke-CimMethod $p -MethodName GetOwnerSid).Sid -eq 'S-1-5-19'
+}
+Check '  with low integrity' {
+    # whoami cannot look at other processes, but the engine checks itself and ends
+    # with "cannot give up privileges" if anything is left.
+    -not (& $ctl logs | Select-String 'cannot give up|still runs')
+}
+Check 'disconnecting ends the engine and removes the adapter' {
+    & $ctl disconnect | Out-Host
+    foreach ($i in 1..50) {
+        Start-Sleep -Milliseconds 100
+        if (-not (Get-Process ovpn3-engine -ErrorAction SilentlyContinue)) { break }
+    }
+    -not (Get-Process ovpn3-engine -ErrorAction SilentlyContinue) -and
+        -not (Get-NetAdapter -Name vpnsuite0 -ErrorAction SilentlyContinue)
+}
+$listener.Stop(); $listener.Start()
+$port = $listener.LocalEndpoint.Port
+(Get-Content $ovpn) -replace '^remote .*', "remote 127.0.0.1 $port tcp" | Set-Content $ovpn
+& $ctl remove silent | Out-Host
+& $ctl import $ovpn | Out-Host
+Check 'the engine dies with the service' {
+    $null = Start-Silent
+    if (-not (Get-Process ovpn3-engine -ErrorAction SilentlyContinue)) { throw 'it did not run' }
     Stop-Process -Force -Id (Get-CimInstance Win32_Service -Filter "Name='vpnsuite'").ProcessId
     Start-Sleep 1
-    -not (Get-Process openvpn -ErrorAction SilentlyContinue)
+    -not (Get-Process ovpn3-engine -ErrorAction SilentlyContinue)
 }
 Check 'Windows starts the service again after a crash' {
     foreach ($i in 1..100) { Start-Sleep -Milliseconds 100; if (Test-Pipe) { break } }
@@ -67,6 +100,7 @@ Check 'Windows starts the service again after a crash' {
     $LASTEXITCODE -eq 0
 }
 Check '  none of our routes are left' { -not (Get-OurRoutes) }
+$listener.Stop()
 
 Check 'it can be removed' { (Start-Setup (Get-ChildItem "$app\unins*.exe").FullName) -eq 0 }
 Start-Sleep 3 # the uninstaller works on from a copy of itself

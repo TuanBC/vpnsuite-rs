@@ -16,9 +16,10 @@ cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && ca
 cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings          # Windows: compiles only
 tests/integration.sh                          # root; all groups in parallel, about 30 s
 tests/integration.sh network                  # one group: basics, pause, network, crash, attacks, ipv6, wireguard
+scripts/build-engine-windows.sh                # ovpn3-engine.exe with MinGW
+tests/windows-engine/run.sh                    # root; runs it under Wine with a stand-in for wintun.dll
 packaging/linux/build-deb.sh                  # dist/vpnsuite_*.deb
 scripts/package.sh                            # all files of a release, in dist/release
-OPENVPN_DRIVER=management tests/integration.sh # the same with OpenVPN 2.6, as on Windows
 KERNEL_DIR=... tests/vm.sh tests/integration.sh ipv6                                         # IPv6 in a VM
 KERNEL_DIR=... tests/vm.sh tests/integration.sh wireguard                                    # and WG_DRIVER=userspace
 KERNEL_DIR=... PREPARE=tests/package-prepare.sh tests/vm.sh --systemd tests/package.sh       # installed package

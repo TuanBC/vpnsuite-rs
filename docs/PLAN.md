@@ -14,7 +14,7 @@ vpn-daemon (root / Windows service)                                         │
    ├── controller   one task, owns the session; all changes are sequential ◄┘
    ├── core-net     routes, DNS, IPv6 guard, crash journal
    └── backend      asks for changes, never makes them
-         ├── OpenVPN     ovpn3-engine, a process without privileges; OpenVPN 2.6 on Windows
+         ├── OpenVPN     ovpn3-engine, a process without privileges
          └── WireGuard   the kernel, or wg-userspace, also without privileges
 ```
 
@@ -52,31 +52,30 @@ restores the network.
 | **M4** Packages, soak tests | `.deb` **done**, tested as a sandboxed service under systemd. Wi-Fi/LAN switch, forced kill and 200 pause/resume cycles pass. **Open:** a soak test over days, other distributions |
 | VPN Gate | Tested against SoftEther, the server software VPN Gate runs, with an original VPN Gate client certificate. All 97 profiles listed on 2026-12-31 import. **Open:** a session with a public server; the cloud container only lets web traffic out |
 | Windows: routes, DNS, IPv6 guard, firewall filters | **built**: compiles, and its logic has tests, but it has never run on Windows. Needs Windows 10 2004 or newer |
-| OpenVPN 2.6 through its management interface | **done** on Linux (`--openvpn-driver management`): passes the same end-to-end tests as the engine |
-| Windows: service, named pipe, OpenVPN, WireGuardNT | **built**: compiles; under Wine the pipe works and OpenVPN for Windows starts, but it has never run on Windows |
+| Windows: service, named pipe, OpenVPN 3 engine, WireGuardNT | **built**, never run on Windows. Under Wine the pipe works, and the engine runs a complete session with a real server through a stand-in for `wintun.dll` (`tests/windows-engine/run.sh`) |
 | Windows: installer, CI job | written, never built or run. `tests/windows-package.ps1` checks an installation |
 
 Known gaps: the UI uses about 30 MB of memory, above the 9–17 MB goal. One-time codes, browser sign-in, proxies, tap and
 PKCS#12 are not supported.
 
-### OpenVPN 2.6 through its management interface
+### The engine on Windows
 
-OpenVPN 3 Core has no Windows build here, so Windows uses the official `openvpn.exe`. It normally sets addresses, routes and
-DNS itself. Here it runs with `--ifconfig-noexec --route-noexec --script-security 0`, and pull filters drop every pushed option
-that would change the system. The daemon reads the `PUSH_REPLY` from OpenVPN's log and applies it through `core-net`. The
-configuration goes in through standard input, so no key touches the disk. OpenVPN connects to the daemon, not the other way
-round, and both sides check who they talk to (`channel.rs`).
+It is the same program with the same protocol. Only `src/tun_linux.hpp` and `src/tun_windows.hpp` differ. OpenVPN 3 Core has
+its own Windows code, but that sets addresses, routes, DNS and filters itself. So the core is built with
+`OPENVPN_EXTERNAL_TUN_FACTORY` and gets a tun client of ours, which drives Wintun through the official `wintun.dll`. The adapter
+belongs to the process: it stays while the core reconnects, and Windows removes it when the engine ends.
 
-Limits: server names are looked up only when connecting. Profiles that OpenVPN 2.6 finds invalid but OpenVPN 3 accepts fail.
+**Privileges.** Making the adapter needs full rights. The daemon starts the engine as "Local Service" and lends its own rights
+to the first thread only. Once the adapter exists, the engine returns them, removes every remaining privilege, lowers itself to
+low integrity, forbids itself to start programs or to run generated code, and checks the result, all before it reads any input.
+This is how Chromium starts its sandbox, but it is **untested**: Wintun may refuse a borrowed right. The installer therefore
+installs the driver beforehand, with full rights. `vpn-daemon run --console --keep-administrator` tells the two cases apart.
 
-### Windows service
+### The service on Windows
 
-- **LocalSystem**, because the tunnel drivers, routes and filters need it. OpenVPN runs with the same rights, which is worse
-  than on Linux: a flaw in it leads to full control. Lowering them needs tests on Windows. **Open.**
+- **LocalSystem**, because routes, firewall filters and tunnel drivers need it.
 - **Who may control it:** administrators and the group `vpnsuite`, as on Linux. "Everyone at the keyboard" would let one user
   of a shared computer redirect the others' traffic. The price: the user has to sign in again after the installation.
-- **Adapters:** the installer makes `vpnsuite0` for OpenVPN, with Wintun, or with tap-windows6 if OpenVPN 2.7 is installed.
-  ovpn-dco cannot carry the old ciphers of VPN Gate. WireGuard makes `vpnsuite-wg` for each session.
 - **`wireguard-nt` crate reviewed and not used:** version 0.5.0 panics on peers without an endpoint, prints private keys with
   `Debug`, and cannot change a peer without ending its session. The five functions of `wireguard.dll` are bound directly.
 
@@ -165,14 +164,12 @@ session code allows for all three. The Windows driver needs Windows.
 ### Licences and attribution
 
 - The project is GPLv3 (`LICENSE`). OpenVPN 3 Core is MPL-2.0 or AGPLv3, Slint is used under GPLv3, `boringtun` is BSD-3.
-- **Decide before shipping Windows builds:** `wireguard.dll` may be distributed unchanged, beside software that uses only the
-  functions of `wireguard.h`. But its licence forbids reverse engineering and other uses, and GPLv3 allows no such extra
-  restrictions on a combined work; the source is GPLv2 only, which does not fit GPLv3 either. Loading a library into the
-  daemon probably makes it one work. The copyright holder of this project can solve that with an additional permission under
-  section 7 of the GPLv3 that names `wireguard.dll`. Without it, leave WireGuard out of the Windows package. This is not legal
-  advice.
-- OpenVPN (GPLv2) is a separate program, installed from its unchanged installer, so its licence does not affect ours. Whoever
-  distributes the package must also offer its source code.
+- **Decide before shipping Windows builds:** `wireguard.dll` and `wintun.dll` may be distributed unchanged, beside software that
+  uses only the functions in their header files. But their licence forbids reverse engineering and other uses, and GPLv3 allows
+  no such extra restrictions on a combined work. Their sources are GPLv2 only, which does not fit GPLv3 either. Loading a library
+  into a program probably makes them one work. Two ways out: an additional permission under section 7 of the GPLv3 that names
+  both files, given by the copyright holder of this project; or, for the engine, a licence like MPL-2.0 (see Part C), which has no
+  such rule. Without either, leave the two files out of the Windows package. This is not legal advice.
 - Third-party files come only from the official downloads. `packaging/windows/hashes.iss` pins their SHA-256.
 - README and About dialog must state: *WireGuard is a registered trademark of Jason A. Donenfeld.* OpenVPN is a trademark of
   OpenVPN Inc. The project is affiliated with neither.
