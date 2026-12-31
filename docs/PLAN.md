@@ -67,8 +67,10 @@ hand with the engine alone against an OpenVPN 2.6 server with `auth-gen-token`).
 
 PKCS#12 bundles are **built**. The client puts the file into the profile as `<pkcs12>`, and the engine helper, which has no
 privileges, turns it into PEM in memory. Checked by hand on 2026-12-31 with bundles from OpenSSL 3 (AES, and RC2 with
-`-legacy`) against an OpenVPN 2.6 server; the AES one also with the Windows build under Wine. The Windows OpenSSL is built
-without the legacy provider, so it cannot read RC2 bundles. **Open:** a group in `tests/integration.sh`; a bundle with
+`-legacy`) against an OpenVPN 2.6 server; the AES one also with the Windows build under Wine. The MinGW build used under Wine
+has OpenSSL without the legacy provider, so it cannot read RC2 bundles. The released engine is built with MSVC and vcpkg,
+whose static OpenSSL has that provider built in, going by its build files: RC2 bundles should work there, but that is not
+built or tested here. **Open:** a group in `tests/integration.sh`; a bundle with
 intermediate certificates.
 
 ### Old OpenVPN profiles
