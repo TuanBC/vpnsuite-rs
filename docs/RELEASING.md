@@ -6,14 +6,28 @@
 | Tag | `nightly-20270131-abc1234`, a new one each time; the newest 7 stay | `v1.2.3`, for good |
 | Package version | `0.1.0~nightly20270131.abc1234` | `0.1.0` |
 | GitHub shows it as | Pre-release | Latest. `v1.2.3-rc.1` is a pre-release |
-| Checks | Tests | Tests, all security checks, and the tag must match `Cargo.toml` and be on `main` |
+| Checks | The same | Tests, all security checks and a scan of what the files contain; the tag must also match `Cargo.toml` and be on `main` |
+| Notes | A fixed text | The version's part of `CHANGELOG.md`, and how to install |
 
-Both contain the `.deb`, an SBOM (the list of everything inside) and `SHA256SUMS`. Nightlies also contain the Windows
-installer (`-setup.exe`) and the portable version (`-portable.zip`). Releases do not yet, because the Windows version has
-never been tried on Windows; the files of every run are in its artifact `windows`. To change that, download that artifact in
-`release.yml` as `nightly.yml` does.
+Both contain:
+
+| File | |
+| :--- | :--- |
+| `vpnsuite_..._amd64.deb` | Ubuntu 24.04 |
+| `vpnsuite-...-windows-x64-setup.exe` | Windows installer (experimental) |
+| `vpnsuite-...-windows-x64-portable.zip` | Windows without installing (experimental) |
+| `*.cdx.json`, `*-windows.cdx.json` | SBOMs: what is inside, including the C libraries and drivers |
+| `SHA256SUMS`, `SHA256SUMS-windows` | Checksums of the Linux and Windows files |
+
+A release is only published if every job succeeded, the Windows ones included. Windows is marked experimental because
+the CI installs and runs it but has no VPN server there; what runs a session with a server is the Windows engine under
+Wine. The files are not signed, so Windows warns about an unknown publisher; that takes a code-signing certificate.
 
 ## Make a release
+
+While working, write what changes for users under **Unreleased** in `CHANGELOG.md`, security fixes under **Security**.
+`prepare` refuses to release without it, moves it under the new version, and it becomes the notes on GitHub. A release
+candidate (`0.2.0-rc.1`) shows what is under Unreleased and leaves it there.
 
 ```bash
 scripts/release.sh prepare 0.2.0
@@ -32,18 +46,29 @@ Choose the number by what changes for users: `0.1.1` for fixes, `0.2.0` for new 
 
 ## Without GitHub Actions
 
-`scripts/ci.sh` does everything the workflows do, on your computer and for free, and leaves the files in `dist/release`:
+`scripts/ci.sh` does what the Linux jobs do, on your computer and for free, and leaves the files in `dist/release`:
 
 ```bash
 scripts/ci.sh
-gh release create v0.2.0 --verify-tag --draft --generate-notes dist/release/*
+scripts/release-notes.sh 0.2.0 >notes.md
+gh release create v0.2.0 --verify-tag --draft --notes-file notes.md dist/release/*
 ```
 
-Look at the draft on GitHub, then publish it there.
+Look at the draft on GitHub, then publish it there. The Windows files are built by `scripts/package-windows.sh`, only on
+Windows, into `dist/release-windows`: programs cross-compiled on Linux crashed there.
 
-The Windows files: `scripts/package-windows.sh`, only on Windows, into `dist/release-windows`. Programs
-cross-compiled on Linux crashed there. They are not signed, so Windows warns
-about an unknown publisher; that takes a code-signing certificate.
+## Watching what was published
+
+`.github/workflows/watch.yml` runs every week. It reports, in an issue named "Updates and findings":
+
+- newer versions of what scripts pin by hand (`scripts/check-updates.sh`): OpenVPN 3 Core, Wintun, wireguard-nt, Inno
+  Setup, the scanners;
+- vulnerabilities in OpenVPN 3 Core, and in what the newest release and nightly contain, by their SBOMs;
+- findings of the slower tests: the end-to-end tests with a sanitized engine, and longer fuzzing.
+
+Dependabot (`.github/dependabot.yml`) proposes updates of crates, actions, Rust, the vcpkg baseline and the scanners from
+PyPI. A failed scheduled nightly opens an issue of its own. GitHub stops scheduled workflows of a public repository after
+60 days without activity; turn them on again under **Actions**.
 
 ## Why it works this way
 
@@ -67,5 +92,6 @@ nightlies.
 1. **Settings → General → Releases → Enable release immutability.** Published files and tags can then never be swapped.
 2. **Settings → Rules → Rulesets → New ruleset → Import** `.github/rulesets/protect-main.json`, and the same with
    `protect-tags.json`, so that release tags cannot be moved or deleted. Private repositories need GitHub Pro for this.
+3. **Settings → Advanced Security → Dependabot alerts**, to hear of vulnerable crates between the weekly runs.
 
 Not done yet: an APT repository, so that installed copies update by themselves, and a signing key for it.

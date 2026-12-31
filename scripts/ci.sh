@@ -18,6 +18,7 @@ step() {
 step cargo fmt --all -- --check
 step cargo clippy --locked --workspace --all-targets -- -D warnings
 step cargo test --locked --workspace
+step tests/release-scripts.sh
 if rustup target list --installed | grep -qx x86_64-pc-windows-gnu; then
     step cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 else
@@ -27,7 +28,10 @@ step scripts/security-scan.sh
 if [[ "${1:-}" != quick ]]; then
     step scripts/fetch-openvpn3-core.sh
     step scripts/package.sh
-    step scripts/security-scan.sh binaries clang
+    step scripts/security-scan.sh binaries clang auditable sbom
+    if command -v lintian >/dev/null; then
+        step lintian --fail-on error dist/release/*.deb
+    fi
     step sudo tests/integration.sh
     if command -v wine x86_64-w64-mingw32-g++-posix >/dev/null; then
         step scripts/build-engine-windows.sh
