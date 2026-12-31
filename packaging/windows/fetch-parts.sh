@@ -12,10 +12,18 @@ trap 'rm -rf "$work"' EXIT
 fetch() { curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o "$work/$1" "$2"; }
 check() { echo "$2  $work/$1" | sha256sum -c - >/dev/null || { echo "$1: wrong SHA-256" >&2; exit 1; }; }
 
+unpack() { # ZIP PATTERN: to standard output
+    if command -v unzip >/dev/null; then
+        unzip -qp "$1" "$2"
+    else # Git for Windows has no unzip, but Windows has a tar that reads ZIP files
+        "$(cygpath "$SYSTEMROOT")/System32/tar.exe" -xOf "$(cygpath -w "$1")" "$2"
+    fi
+}
+
 part() { # NAME VERSION SHA256 URL
     fetch "$1.zip" "$4"
-    unzip -qp "$work/$1.zip" "*/bin/amd64/$1.dll" >"$work/$1.dll"
-    unzip -qp "$work/$1.zip" "*/LICENSE.txt" >"$work/$1-LICENSE.txt"
+    unpack "$work/$1.zip" "*/bin/amd64/$1.dll" >"$work/$1.dll"
+    unpack "$work/$1.zip" "*/LICENSE.txt" >"$work/$1-LICENSE.txt"
     check "$1.dll" "$3"
     mkdir -p "$dir"
     cp "$work/$1.dll" "$work/$1-LICENSE.txt" "$dir/"

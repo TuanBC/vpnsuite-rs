@@ -48,10 +48,21 @@ jobs:
               -DPKG_CONFIG_EXECUTABLE="$PWD/engine/build/windows/vcpkg_installed/x64-windows/tools/pkgconf/pkgconf.exe"
           cmake --build engine/build/windows --config Release
           engine/build/windows/Release/ovpn3-engine.exe --version
+      # The next steps do not depend on each other. One run should show every problem.
       - run: cargo clippy --locked --workspace --all-targets --target "$TARGET" -- -D warnings
+        if: ${{ !cancelled() }}
       - run: cargo test --locked --workspace --target "$TARGET"
+        if: ${{ !cancelled() }}
+      # Not full_tunnel_on_a_spare_adapter: it needs an adapter that nothing uses, and
+      # blocks the connection that this job depends on. Run it by hand.
+      - name: Test routes, DNS and the firewall on this machine
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vpnsuite-core-net --test windows_live --target "$TARGET" -- --ignored --test-threads=1 --nocapture --skip full_tunnel_on_a_spare_adapter
       - run: cargo build --locked --release --workspace --target "$TARGET"
+        if: ${{ !cancelled() }}
       - name: Build the installer
+        id: installer
+        if: ${{ !cancelled() }}
         run: |
           curl -fsSL --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/inno.exe" "$INNO_SETUP"
           echo "$INNO_SETUP_SHA256 *$RUNNER_TEMP/inno.exe" | sha256sum -c -
@@ -59,4 +70,5 @@ jobs:
           MSYS_NO_PATHCONV=1 "$RUNNER_TEMP/inno/ISCC.exe" "/DVersion=$(scripts/version.sh)" \
               "/DEngine=engine\\build\\windows\\Release\\ovpn3-engine.exe" packaging/windows/vpnsuite.iss
       - name: Install, use and remove it
+        if: ${{ !cancelled() && steps.installer.outcome == 'success' }}
         run: pwsh -File tests/windows-package.ps1 "$(cygpath -wa dist/vpnsuite-*-setup.exe)"
