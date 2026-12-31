@@ -253,6 +253,14 @@ pub trait Backend: Send {
     fn egress(&self, ip: IpAddr) -> Result<Egress>;
     /// Kill the process if it is still the one recorded.
     fn kill(&mut self, process: &ProcessRef) -> Result<()>;
+    /// What the computer's own hosts file says about `host`.
+    fn hosts(&self, _host: &str) -> Vec<IpAddr> {
+        Vec::new()
+    }
+    /// The domains that single words are completed with now.
+    fn search_domains(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Ask these name servers for the addresses of `host`. The filter must be
     /// able to tell the question from everybody else's.
     fn resolve(&self, host: &str, servers: &[IpAddr]) -> Result<Vec<IpAddr>> {

@@ -168,6 +168,16 @@ struct Session {
     current: (u64, u64),
 }
 
+/// The daemon's answer to a lookup, or the system's. The system is also asked
+/// when the daemon found nothing: it knows names that no name server does, and
+/// the packet filter decides what it may send for that.
+fn addresses(answer: Option<Vec<IpAddr>>, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    match answer {
+        Some(found) if !found.is_empty() => Ok(found.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()),
+        _ => (host, port).to_socket_addrs().map(Iterator::collect),
+    }
+}
+
 /// Whether a process has given up every identity but `uid`.
 #[cfg(unix)]
 fn runs_as(pid: u32, uid: u32) -> bool {
@@ -324,11 +334,7 @@ impl Session {
                 Ok(other) => self.pending.push_back(other),
             }
         };
-        Ok(match answer {
-            None => (host, port).to_socket_addrs().map(Iterator::collect),
-            Some(found) if found.is_empty() => Err(std::io::Error::other("no address found")),
-            Some(found) => Ok(found.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()),
-        })
+        Ok(addresses(answer, host, port))
     }
 
     /// Look up every endpoint and have its address kept outside the tunnel.
@@ -432,5 +438,21 @@ impl Session {
             tx_bytes: self.earlier.1 + self.current.1,
             last_handshake_secs: reading.handshake_age,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_system_is_asked_when_the_daemon_finds_nothing() {
+        let found = addresses(Some(vec![IpAddr::from([192, 0, 2, 1])]), "localhost", 5).unwrap();
+        assert_eq!(found, [SocketAddr::from(([192, 0, 2, 1], 5))]);
+        for answer in [None, Some(Vec::new())] {
+            let found = addresses(answer, "localhost", 5).unwrap();
+            assert!(found.iter().all(|a| a.ip().is_loopback() && a.port() == 5) && !found.is_empty());
+        }
+        assert!(addresses(Some(Vec::new()), "nowhere.invalid", 5).is_err());
     }
 }

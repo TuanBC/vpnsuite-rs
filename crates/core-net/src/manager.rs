@@ -1,3 +1,4 @@
+use crate::dns::candidates;
 use crate::journal::{Journal, ProcessRef};
 use crate::path::direct_route;
 use crate::{Backend, DnsConfig, Egress, Firewall, Helper, KernelRoute, Route, Server, Target, TunnelConfig, is_local};
@@ -51,6 +52,8 @@ pub struct NetManager<B: Backend> {
     installed: Option<Firewall>,
     /// The name servers in use before the tunnel changed them.
     resolvers: Vec<IpAddr>,
+    /// The search domains of that time.
+    search: Vec<String>,
     /// Those being asked right now.
     lookups: Vec<IpAddr>,
     /// Those among them that are pinned for the question only: no VPN server.
@@ -69,6 +72,7 @@ impl<B: Backend> NetManager<B> {
             ports: Vec::new(),
             installed: None,
             resolvers: Vec::new(),
+            search: Vec::new(),
             lookups: Vec::new(),
             asked_only: HashSet::new(),
         })
@@ -391,6 +395,7 @@ impl<B: Backend> NetManager<B> {
             let servers = self.backend.dns_servers();
             self.resolvers = servers.into_iter().map(|s| s.address).filter(|ip| !ip.is_unspecified()).collect();
             self.resolvers.truncate(MAX_RESOLVERS);
+            self.search = self.backend.search_domains();
         }
         // Before the stale routes go: should this fail, more stays refused.
         self.apply_dns(&config.dns, config.full_ipv4)?;
@@ -633,10 +638,18 @@ impl<B: Backend> NetManager<B> {
         Ok(self.journal.entries.tunnel.iter().all(|t| ours.contains(&(t.dest, t.target == Target::Unreachable))))
     }
 
-    /// Look up a VPN server's name while traffic is protected, past the
-    /// tunnel, at the name servers that were in use before it. They are open to
-    /// this question only, and closed again afterwards.
+    /// Look up a VPN server's name while traffic is protected: in the hosts
+    /// file, or past the tunnel at the name servers that were in use before it.
+    /// They are open to this question only, and closed again afterwards.
     pub fn lookup(&mut self, host: &str) -> Result<Vec<IpAddr>> {
+        let listed = self.backend.hosts(host);
+        if !listed.is_empty() {
+            return Ok(listed);
+        }
+        let names = candidates(host, &self.search);
+        if names.is_empty() {
+            bail!("{host} is not a name that name servers know");
+        }
         let resolvers = self.resolvers.clone();
         if resolvers.is_empty() {
             bail!("no name server is known from before the VPN");
@@ -649,7 +662,13 @@ impl<B: Backend> NetManager<B> {
             let _ = self.protect(server);
         }
         self.lookups = resolvers.clone();
-        let found = self.sync_firewall().and_then(|()| self.backend.resolve(host, &resolvers));
+        let found = self.sync_firewall().and_then(|()| {
+            let mut answer = self.backend.resolve(&names[0], &resolvers);
+            for name in &names[1..] {
+                answer = answer.or_else(|_| self.backend.resolve(name, &resolvers));
+            }
+            answer
+        });
         self.lookups.clear();
         let pins = self.journal.entries.pins.iter().map(|p| p.dest);
         let servers: Vec<IpAddr> = pins.filter(|net| !self.asked_only.contains(net)).map(|net| net.addr()).collect();
@@ -767,6 +786,8 @@ mod tests {
         firewall: Option<Firewall>,
         local: Vec<(IpNet, String)>,
         neighbors: Neighbors,
+        hosts: Vec<(String, IpAddr)>,
+        search: Vec<String>,
         /// Installing and removing the filter fail, as without nftables.
         no_filter: bool,
         /// What name lookups were asked, with the filter of that moment.
@@ -852,10 +873,19 @@ mod tests {
             let w = self.0.lock().unwrap();
             w.dns.iter().map(|&address| DnsServer { address, link: None }).collect()
         }
+        fn hosts(&self, host: &str) -> Vec<IpAddr> {
+            self.0.lock().unwrap().hosts.iter().filter(|(name, _)| name == host).map(|(_, ip)| *ip).collect()
+        }
+        fn search_domains(&self) -> Vec<String> {
+            self.0.lock().unwrap().search.clone()
+        }
         fn resolve(&self, host: &str, servers: &[IpAddr]) -> Result<Vec<IpAddr>> {
             let mut w = self.0.lock().unwrap();
             let filter = w.firewall.clone();
             w.asked.push((host.to_owned(), servers.to_vec(), filter));
+            if host == "vpn" {
+                bail!("no such name");
+            }
             Ok(vec!["198.51.100.9".parse()?])
         }
         fn egress(&self, _: IpAddr) -> Result<Egress> {
@@ -1286,6 +1316,25 @@ mod tests {
         assert!(s.ours().contains(&"10.0.0.1/32 eth0".to_owned()));
         m.teardown().unwrap();
         assert!(s.ours().is_empty());
+    }
+
+    #[test]
+    fn names_are_looked_up_as_the_system_would_have() {
+        let s = Setup::new();
+        s.fake.0.lock().unwrap().hosts = vec![("box".into(), ip("192.0.2.77"))];
+        s.fake.0.lock().unwrap().search = vec!["lan".into()];
+        let mut m = s.manager();
+        // From the hosts file, without asking anybody.
+        assert_eq!(m.lookup("box").unwrap(), [ip("192.0.2.77")]);
+        m.activate(&full()).unwrap();
+        m.hold().unwrap();
+        assert!(s.world().asked.is_empty());
+        // A single word, with the search domain from before the VPN.
+        m.lookup("vpn").unwrap();
+        // Multicast names are not for name servers.
+        assert!(m.lookup("box.local").is_err());
+        let asked: Vec<String> = s.world().asked.iter().map(|(name, ..)| name.clone()).collect();
+        assert_eq!(asked, ["vpn.lan"]);
     }
 
     fn world_with_local(s: &Setup) -> World {

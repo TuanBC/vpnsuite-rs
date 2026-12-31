@@ -1,7 +1,8 @@
 //! A small DNS client, for looking up a VPN server's name while the system's own
 //! lookups cannot reach anybody: they would go into a tunnel that is down.
 //!
-//! It asks for A and AAAA records over UDP and nothing else. Whoever answers can
+//! What the hosts file names needs no question. Otherwise
+//! it asks for A and AAAA records over UDP and nothing else. Whoever answers can
 //! only choose an address, and only the VPN's programs may reach that one, on the
 //! profile's ports.
 
@@ -17,6 +18,41 @@ const WAIT: Duration = Duration::from_millis(1500);
 const TOTAL: Duration = Duration::from_secs(3);
 /// More than a server name usually has.
 const MAX_ADDRESSES: usize = 16;
+
+/// What the hosts file at `path` says about `host`, IPv4 first.
+pub fn from_hosts_file(path: &std::path::Path, host: &str) -> Vec<IpAddr> {
+    hosts(&std::fs::read_to_string(path).unwrap_or_default(), host)
+}
+
+fn hosts(text: &str, host: &str) -> Vec<IpAddr> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let named = |line: &str| {
+        let mut words = line.split('#').next()?.split_whitespace();
+        let address = words.next()?.parse::<IpAddr>().ok()?;
+        words.any(|name| name.eq_ignore_ascii_case(host)).then_some(address)
+    };
+    let mut found: Vec<IpAddr> = text.lines().filter_map(named).collect();
+    found.sort_by_key(IpAddr::is_ipv6);
+    found.dedup();
+    found.truncate(MAX_ADDRESSES);
+    found
+}
+
+/// The names to ask name servers about for `host`: a single word is completed
+/// with the search domains. None for names that only multicast knows.
+pub fn candidates(host: &str, search: &[String]) -> Vec<String> {
+    /// Each name can take a few seconds, during which nothing else happens.
+    const MOST: usize = 3;
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.rsplit('.').next().is_some_and(|last| last.eq_ignore_ascii_case("local")) {
+        return Vec::new();
+    }
+    if host.contains('.') {
+        return vec![host.to_owned()];
+    }
+    let completed = search.iter().take(MOST - 1).map(|domain| format!("{name}.{}", domain.trim_matches('.')));
+    completed.chain([name.to_owned()]).collect()
+}
 
 /// The addresses of `host`, IPv4 first, from the first of `servers` that has any.
 /// `prepare` is applied to each socket before it sends.
@@ -204,6 +240,23 @@ mod tests {
         for length in 0..good.len() {
             let _ = answers(&good[..length], 7, &name, A);
         }
+    }
+
+    #[test]
+    fn reads_the_hosts_file() {
+        let text = "127.0.0.1 localhost\n::1 VPN.example # v6\n192.0.2.7\tbox vpn.example\n# 1.2.3.4 vpn.example\nx vpn.example\n";
+        let found = |name| hosts(text, name).iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(found("vpn.example."), ["192.0.2.7", "::1"]);
+        assert_eq!(found("box"), ["192.0.2.7"]);
+        assert!(found("example").is_empty() && found("v6").is_empty());
+    }
+
+    #[test]
+    fn completes_single_words_and_leaves_multicast_names_to_the_system() {
+        let search = ["lan".to_owned(), "corp.example.".to_owned(), "third".to_owned()];
+        assert_eq!(candidates("vpn", &search), ["vpn.lan", "vpn.corp.example", "vpn"]);
+        assert_eq!(candidates("vpn.example", &search), ["vpn.example"]);
+        assert!(candidates("box.local", &search).is_empty() && candidates("Box.LOCAL.", &search).is_empty());
     }
 
     #[test]

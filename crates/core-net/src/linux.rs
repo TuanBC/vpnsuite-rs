@@ -408,6 +408,15 @@ fn parse_nameservers(text: &str) -> Vec<IpAddr> {
         .collect()
 }
 
+/// The last "search" or "domain" line counts.
+fn parse_search(text: &str) -> Vec<String> {
+    let line = text.lines().rev().find_map(|l| {
+        let mut words = l.split_whitespace();
+        matches!(words.next(), Some("search" | "domain")).then(|| words.map(str::to_owned).collect())
+    });
+    line.unwrap_or_default()
+}
+
 /// Interfaces with a "~." entry in the output of `resolvectl domain`.
 fn links_for_all_domains(output: &str) -> Vec<String> {
     let link = |line: &str| {
@@ -667,6 +676,17 @@ impl Backend for LinuxBackend {
         }
     }
 
+    fn hosts(&self, host: &str) -> Vec<IpAddr> {
+        crate::dns::from_hosts_file(Path::new("/etc/hosts"), host)
+    }
+
+    fn search_domains(&self) -> Vec<String> {
+        let text = fs::read_to_string(&self.resolv_conf).unwrap_or_default();
+        // systemd-resolved's own file only names itself.
+        let stub = parse_nameservers(&text).contains(&IpAddr::from([127, 0, 0, 53]));
+        parse_search(&if stub { fs::read_to_string(RESOLVED_UPSTREAMS).unwrap_or_default() } else { text })
+    }
+
     fn resolve(&self, host: &str, servers: &[IpAddr]) -> Result<Vec<IpAddr>> {
         crate::dns::lookup(host, servers, mark)
     }
@@ -863,6 +883,12 @@ mod tests {
     fn nameserver_parsing() {
         let v = parse_nameservers("# nameserver 9.9.9.9\nnameserver 1.1.1.1\n nameserver fe80::1%eth0 # x\nsearch a\n");
         assert_eq!(v, ["1.1.1.1".parse::<IpAddr>().unwrap(), "fe80::1".parse().unwrap()]);
+    }
+
+    #[test]
+    fn search_domain_parsing() {
+        assert_eq!(parse_search("domain a\n# search no\nsearch lan corp.example\n"), ["lan", "corp.example"]);
+        assert!(parse_search("nameserver 1.1.1.1\n").is_empty());
     }
 
     #[test]

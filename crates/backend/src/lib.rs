@@ -98,7 +98,8 @@ pub trait TunnelSession: Send {
     /// Answer an event that waits.
     fn ack(&mut self, id: u64, ok: bool);
     /// Answer [`BackendEvent::Resolve`]. `None`: the system can look the name
-    /// up itself. Otherwise these are all the addresses there are.
+    /// up itself. Otherwise what was found past the tunnel. If that is nothing,
+    /// the system may still know the name, as one only multicast answers.
     fn resolved(&mut self, _id: u64, _addresses: Option<Vec<IpAddr>>) {}
     /// The network changed: contact the server again.
     fn reconnect(&mut self);

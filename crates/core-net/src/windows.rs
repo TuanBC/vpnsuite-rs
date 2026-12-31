@@ -1017,6 +1017,11 @@ impl Backend for WindowsBackend {
         Ok(Vec::new())
     }
 
+    fn hosts(&self, host: &str) -> Vec<IpAddr> {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        crate::dns::from_hosts_file(&PathBuf::from(root).join(r"System32\drivers\etc\hosts"), host)
+    }
+
     fn set_firewall(&mut self, firewall: &Firewall) -> Result<()> {
         let previous = self.firewall.replace(firewall.clone());
         let system = System::read();
