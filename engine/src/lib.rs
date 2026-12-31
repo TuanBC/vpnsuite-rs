@@ -273,7 +273,8 @@ impl Engine {
         let Helper { mut stdin, output, pid, process } = platform::start(options)?;
 
         // Bounded, so that a flood of output waits in the engine, not in our memory.
-        let (lines_tx, mut lines) = mpsc::channel(256);
+        // Few, because each may be `MAX_LINE` long; the engine waits meanwhile.
+        let (lines_tx, mut lines) = mpsc::channel(16);
         for stream in output {
             let tx = lines_tx.clone();
             tokio::spawn(async move {
