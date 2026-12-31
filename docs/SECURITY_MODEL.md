@@ -13,12 +13,15 @@ traffic; a "split tunnel" takes only some networks, and everything else is alway
 | Connecting | Normal network | Normal | Normal | `wireguard` (wrong key leaves traffic alone) |
 | Connected, full tunnel | Into the VPN | The VPN's servers, if it supplies any | Refused | `basics`, `ipv6`, `wireguard` |
 | Connected, split tunnel | Its networks into the VPN | Depends on the VPN's settings | Untouched | `basics`, `ipv6` |
-| Reconnecting | Held: not sent any other way | Still set to the VPN's | Still refused | `network` |
+| Reconnecting | Held: not sent any other way | Still set to the VPN's | Full tunnel: still refused. Split tunnel: untouched | `network` |
 | Paused | Normal network | Normal | Normal | `pause`, `ipv6`, `wireguard` |
 | Disconnecting | As before, until the engine has ended | As before | As before | only the result is checked |
-| Blocked | Refused | See below | Refused | `network`, `crash`, `attacks` |
+| Blocked | Refused | See below | Full tunnel: refused. Split tunnel: untouched | `network`, `crash`, `attacks` |
 | "Connect again" from Blocked | **Normal network until the new tunnel is up** | Normal | Normal | not tested |
-| Service killed or crashed | Refused until the service is back, which then restores the normal network | Restored on restart | Same as traffic | `crash` |
+| Service killed while Blocked | Still refused, until the service is back and restores the normal network | See below | As while Blocked | `crash` |
+| Service killed while Connected or Reconnecting: OpenVPN, or WireGuard in user space | Refused until the service is back, which then restores the normal network | See below | As while Connected | only that the engine ends and a restart restores (`crash`, `wireguard`), **not the refusal** |
+| Service killed while Connected or Reconnecting: WireGuard in the kernel | **Still into the VPN**: the interface and routes stay until the service is back | Still set to the VPN's | As while Connected | only that a restart restores (`wireguard`) |
+| Service killed while Disconnected, Connecting or Paused | Normal network | Normal | Normal | only that a restart after Paused restores (`crash`) |
 | After a reboot | Normal network; nothing connects by itself | Restored from the journal if needed | Normal | not tested |
 
 Only Linux has end-to-end tests of these states. On Windows, `crates/core-net/tests/windows_live.rs` (run by CI, except the
@@ -31,9 +34,9 @@ Details that matter:
   before that, or ends while paused, ends Disconnected.
 - **Connecting again** from Blocked first undoes everything, then starts the new session. An attempt that fails leaves the
   network open.
-- **DNS while Blocked.** Windows keeps its DNS rules, so lookups fail. Linux with a plain `resolv.conf` keeps the VPN's
-  servers, so lookups fail. With systemd-resolved the settings belong to the tunnel interface and go away with it, so a DNS
-  server on your local network may be asked again. This last case is not tested.
+- **DNS while Blocked, or after the service was killed.** Windows keeps its DNS rules, so lookups fail. Linux with a plain
+  `resolv.conf` keeps the VPN's servers, so lookups fail. With systemd-resolved the settings belong to the tunnel interface
+  and go away with it, so a DNS server on your local network may be asked again. This last case is not tested.
 
 ## What stays outside the tunnel on purpose
 
