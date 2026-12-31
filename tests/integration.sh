@@ -353,6 +353,31 @@ test_blocked() {
     check "  directly" equal "$(web)" 10.80.1.2
     check "  and restores everything" clean
     "$lab" start-server full >/dev/null 2>&1
+
+    # A timed pause ends in protection, whatever happens to the session meanwhile.
+    connect full
+    ctl pause 10m >/dev/null
+    check "a session that ends during a timed pause blocks" crash_engine
+    check "  nothing leaks" equal "$(web)" ""
+    check "  and says why" bash -c "ip netns exec ovl-client '$bin/vpnctl' status | grep -q 'Error'"
+    ctl disconnect >/dev/null
+    check "  until the user disconnects" clean
+
+    connect full
+    ctl pause 3s >/dev/null
+    client ip link set vpnsuite0 down
+    client ip link set vpnsuite0 name vpnsuite9 # resuming cannot work now
+    check "a pause that cannot resume blocks" until_true 10 is state blocked
+    check "  nothing leaks" equal "$(web)" ""
+    ctl disconnect >/dev/null
+    check "  until the user disconnects" clean
+
+    connect full
+    ctl pause >/dev/null
+    pkill -KILL -x ovpn3-engine
+    check "a session that ends during an open-ended pause" until_true 5 is state disconnected
+    check "  leaves traffic direct, as asked" equal "$(web)" 10.80.1.2
+    check "  and restores everything" clean
 }
 
 # A server that somebody hostile runs: evil NAME PORT CONFIG-LINE...

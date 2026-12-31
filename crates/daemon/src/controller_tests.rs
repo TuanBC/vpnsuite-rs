@@ -16,6 +16,7 @@ struct World {
     interface: Option<String>,
     fail_configure: bool,
     fail_dns: bool,
+    fail_revert: bool,
 }
 
 #[derive(Clone)]
@@ -110,6 +111,9 @@ impl Backend for Net {
         true
     }
     fn dns_revert(&mut self, _: &DnsBackup) -> Result<()> {
+        if self.world().fail_revert {
+            bail!("cannot restore DNS");
+        }
         self.world().dns = vec![Ipv4Addr::new(192, 168, 1, 1).into()];
         Ok(())
     }
@@ -436,4 +440,74 @@ fn disconnecting_a_connect_from_blocked_opens_traffic() {
     lab.exit(None);
     assert!(lab.open() && lab.state() == State::Disconnected);
     assert!(lab.net.ours().is_empty());
+}
+
+// A timed pause is a promise of protection afterwards.
+
+#[test]
+fn a_session_that_ends_during_a_timed_pause_blocks() {
+    for reason in [Some("the server ended the session"), None] {
+        let mut lab = Lab::new();
+        lab.connected();
+        lab.command(pause(Some(600))).unwrap();
+        assert!(lab.open());
+        if reason.is_none() {
+            lab.event(BackendEvent::Fatal(Failure { message: "certificate".into(), credentials: false }));
+        }
+        lab.exit(reason);
+        assert!(!lab.open(), "left open after {reason:?}");
+        assert_eq!(lab.state(), State::Blocked);
+        assert!(lab.c.status().last_error.is_some());
+        lab.command(Command::Disconnect).unwrap();
+        assert!(lab.open() && lab.net.ours().is_empty());
+    }
+}
+
+#[test]
+fn a_pause_that_cannot_resume_blocks() {
+    let mut lab = Lab::new();
+    lab.connected();
+    lab.command(pause(Some(600))).unwrap();
+    lab.net.world().fail_configure = true;
+    lab.expire_pause();
+    assert!(!lab.open(), "open after a failed resume");
+    // The session is stopped, and resume is not tried again while it stops.
+    assert_eq!(lab.fakes.get().stopped, 1);
+    lab.tick();
+    lab.tick();
+    assert_eq!(lab.fakes.get().stopped, 1);
+    lab.exit(None);
+    assert!(!lab.open() && lab.state() == State::Blocked);
+}
+
+#[test]
+fn a_resume_that_fails_while_asked_for_blocks() {
+    let mut lab = Lab::new();
+    lab.connected();
+    lab.command(pause(None)).unwrap();
+    lab.net.world().fail_dns = true;
+    assert!(lab.command(Command::Resume).is_err());
+    assert!(!lab.open(), "open although the user asked to be protected");
+    lab.exit(None);
+    assert!(!lab.open() && lab.state() == State::Blocked);
+}
+
+#[test]
+fn disconnecting_during_a_timed_pause_opens_traffic() {
+    let mut lab = Lab::new();
+    lab.connected();
+    lab.command(pause(Some(600))).unwrap();
+    lab.command(Command::Disconnect).unwrap();
+    lab.exit(None);
+    assert!(lab.open() && lab.state() == State::Disconnected);
+    assert!(lab.net.ours().is_empty());
+}
+
+#[test]
+fn a_pause_that_fails_leaves_the_tunnel_in_place() {
+    let mut lab = Lab::new();
+    lab.connected();
+    lab.net.world().fail_revert = true;
+    assert!(lab.command(pause(None)).is_err());
+    assert!(!lab.open() && lab.state() == State::Connected);
 }

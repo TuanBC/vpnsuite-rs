@@ -240,11 +240,10 @@ impl<B: Backend> Controller<B> {
             let sample = self.telemetry.sample(now, unix_ms());
             let _ = self.events.send(Event::Telemetry(sample));
         }
-        if s.pause.as_ref().and_then(|p| p.until).is_some_and(|until| boot_clock() >= until) {
+        let expired = s.pause.as_ref().and_then(|p| p.until).is_some_and(|until| boot_clock() >= until);
+        if expired && s.stopping.is_none() {
             self.log(Severity::Info, "Pause is over");
-            if let Err(e) = self.resume() {
-                self.fail(&format!("Cannot resume: {e:#}"));
-            }
+            let _ = self.resume(); // it says why, and blocks if it cannot
         }
         self.check_network(now);
     }
@@ -420,7 +419,17 @@ impl<B: Backend> Controller<B> {
         if dormant && !s.backend.supports_dormant() {
             bail!("only WireGuard connections can stop all traffic while paused");
         }
-        self.net.deactivate().context("cannot restore the normal network")?;
+        if let Err(e) = self.net.deactivate() {
+            // Half paused is neither: put the tunnel back.
+            if s.pause.is_none()
+                && let Some(tunnel) = &s.tunnel
+                && let Err(e) = self.net.reactivate(tunnel)
+            {
+                s.held = true;
+                self.fail(&format!("Cannot restore the tunnel: {e:#}"));
+            }
+            return Err(e.context("cannot restore the normal network"));
+        }
         if dormant != s.pause.as_ref().is_some_and(|p| p.dormant) {
             s.backend.set_dormant(dormant);
         }
@@ -435,12 +444,19 @@ impl<B: Backend> Controller<B> {
         Ok(())
     }
 
+    /// Protect traffic again. If that does not work, the session ends and
+    /// traffic stays blocked.
     fn resume(&mut self) -> Result<()> {
         let Some(s) = &mut self.session else { return Ok(()) };
-        if let Some(tunnel) = &s.tunnel {
-            self.net.activate(tunnel)?;
+        let Some(pause) = s.pause.take() else { return Ok(()) };
+        s.held = true; // whatever happens now
+        if let Some(tunnel) = &s.tunnel
+            && let Err(e) = self.net.reactivate(tunnel)
+        {
+            self.fail(&format!("Cannot resume, traffic is blocked: {e:#}"));
+            return Err(e.context("cannot resume, traffic is blocked"));
         }
-        if s.pause.take().is_some_and(|p| p.dormant) {
+        if pause.dormant {
             s.backend.set_dormant(false);
         }
         self.log(Severity::Info, "Resumed: traffic uses the VPN");
@@ -541,11 +557,26 @@ impl<B: Backend> Controller<B> {
         }
         // Anyone on the way to the server can end a session, for example with a
         // wrong certificate. That must not turn protected traffic into open traffic.
-        if !s.wanted && s.pause.is_none() && (s.held || s.connected.is_some() && self.net.is_protecting()) {
+        let keep_blocked = !s.wanted
+            && match &s.pause {
+                // The user opened traffic until further notice.
+                Some(Pause { until: None, .. }) => false,
+                // A timed pause ends in protection, which this session can no longer give.
+                Some(_) => true,
+                None => s.held || s.connected.is_some() && self.net.is_protecting(),
+            };
+        if keep_blocked {
             self.last_error.get_or_insert_with(|| "The VPN connection ended".into());
+            if s.pause.is_some() {
+                self.log(Severity::Error, "The VPN ended during a timed pause: traffic is blocked from now on");
+            }
             self.blocked = Some(s.profile);
+            let blocked = match &s.tunnel {
+                Some(tunnel) if !self.net.is_protecting() => self.net.block(tunnel),
+                _ => self.net.hold(),
+            };
             // The server's exception closes too; nothing needs it any more.
-            match self.net.hold().and_then(|()| self.net.keep_protected(&[])) {
+            match blocked.and_then(|()| self.net.keep_protected(&[])) {
                 Ok(()) => self.log(Severity::Warning, "Traffic is blocked until you connect again or disconnect"),
                 Err(e) => self.log(Severity::Error, &format!("Traffic is blocked, with errors: {e:#}")),
             }

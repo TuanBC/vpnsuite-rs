@@ -119,6 +119,30 @@ impl<B: Backend> NetManager<B> {
         })
     }
 
+    /// Like [`Self::activate`], for when the user asks to be protected again: if
+    /// it does not work, traffic is refused rather than left open.
+    pub fn reactivate(&mut self, config: &TunnelConfig) -> Result<()> {
+        let Err(error) = self.try_activate(config) else { return Ok(()) };
+        Err(match self.block(config) {
+            Ok(()) => error,
+            Err(e) => error.context(format!("blocking also failed: {e:#}")),
+        })
+    }
+
+    /// Refuse what `config` sends into the tunnel, although there is no tunnel.
+    /// Ends with [`Self::teardown`].
+    pub fn block(&mut self, config: &TunnelConfig) -> Result<()> {
+        let mut plan = self.plan(config)?;
+        // The interface may be gone, so only what does not need it.
+        plan.retain(|r| !matches!(&r.target, Target::Dev { dev, .. } if *dev == config.dev));
+        let previous = self.journal.entries.tunnel.clone();
+        self.journal.entries.tunnel = plan.clone();
+        self.journal.entries.tunnel.extend(previous.into_iter().filter(|r| !plan.contains(r)));
+        self.journal.save()?;
+        self.backend.put_routes(&plan)?;
+        self.hold()
+    }
+
     /// Whether traffic is kept off the normal network, by a tunnel or by
     /// [`Self::hold`].
     pub fn is_protecting(&self) -> bool {
