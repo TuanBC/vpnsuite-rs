@@ -3,6 +3,8 @@ use crate::path::direct_route;
 use crate::{Backend, DnsConfig, Egress, Firewall, Helper, KernelRoute, Route, Server, Target, TunnelConfig, is_local};
 use anyhow::{Context, Result, anyhow, bail};
 use ipnet::IpNet;
+use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -266,9 +268,10 @@ impl<B: Backend> NetManager<B> {
         let mut plan = self.plan(config)?;
         // The interface may be gone, so only what does not need it.
         plan.retain(|r| !matches!(&r.target, Target::Dev { dev, .. } if *dev == config.dev));
-        let previous = self.journal.entries.tunnel.clone();
+        let previous = std::mem::take(&mut self.journal.entries.tunnel);
+        let listed: HashSet<&Route> = plan.iter().collect();
         self.journal.entries.tunnel = plan.clone();
-        self.journal.entries.tunnel.extend(previous.into_iter().filter(|r| !plan.contains(r)));
+        self.journal.entries.tunnel.extend(previous.into_iter().filter(|r| !listed.contains(r)));
         self.journal.save()?;
         self.backend.put_routes(&plan)?;
         self.hold()
@@ -330,15 +333,16 @@ impl<B: Backend> NetManager<B> {
         let wanted = self.plan(config)?;
         let previous = self.journal.entries.tunnel.clone();
         let mut both = wanted.clone();
-        both.extend(previous.iter().filter(|r| !wanted.contains(r)).cloned());
+        let listed: HashSet<&Route> = wanted.iter().collect();
+        both.extend(previous.iter().filter(|r| !listed.contains(r)).cloned());
         self.journal.entries.tunnel = both;
         self.journal.save()?;
         self.backend.put_routes(&wanted)?;
         // Before the stale routes go: should this fail, more stays refused.
         self.apply_dns(&config.dns, config.full_ipv4)?;
         let kind = |r: &Route| (r.dest, r.target == Target::Unreachable);
-        let stale: Vec<Route> =
-            previous.iter().filter(|old| !wanted.iter().any(|new| kind(new) == kind(old))).cloned().collect();
+        let kept: HashSet<_> = wanted.iter().map(kind).collect();
+        let stale: Vec<Route> = previous.iter().filter(|old| !kept.contains(&kind(old))).cloned().collect();
         self.backend.del_routes(&stale)?;
         self.journal.entries.tunnel = wanted;
         self.journal.save()?;
@@ -348,6 +352,23 @@ impl<B: Backend> NetManager<B> {
     }
 
     fn plan(&self, config: &TunnelConfig) -> Result<Vec<Route>> {
+        // Counted first: a server must not make us do work without bound.
+        let asked = config.addresses.len() + config.routes.len() + config.excluded.len();
+        if asked > MAX_ROUTES {
+            bail!("the server sent {asked} routes; at most {MAX_ROUTES} are supported");
+        }
+        // Each family's table is read once, and only if needed.
+        let tables: [OnceCell<Vec<KernelRoute>>; 2] = Default::default();
+        let table = |v6: bool| -> Result<&Vec<KernelRoute>> {
+            let cell = &tables[usize::from(v6)];
+            Ok(match cell.get() {
+                Some(routes) => routes,
+                None => {
+                    let routes = self.backend.routes(v6)?;
+                    cell.get_or_init(|| routes)
+                }
+            })
+        };
         let into_tunnel = |dest: IpNet| Route {
             dest,
             target: Target::Dev {
@@ -384,7 +405,7 @@ impl<B: Backend> NetManager<B> {
             if !tunneled && !refused {
                 continue;
             }
-            for net in self.public_links(&self.backend.routes(v6)?) {
+            for net in self.public_links(table(v6)?) {
                 for half in net.subnets(net.prefix_len() + 1).into_iter().flatten() {
                     plan.push(match tunneled {
                         true => into_tunnel(half),
@@ -403,20 +424,17 @@ impl<B: Backend> NetManager<B> {
             }
         }
         for dest in &config.excluded {
-            let routes = self.backend.routes(dest.addr().is_ipv6())?;
-            if let Some(direct) = direct_route(&routes, &self.dev, dest.network()) {
+            if let Some(direct) = direct_route(table(dest.addr().is_ipv6())?, &self.dev, dest.network()) {
                 plan.push(Route { dest: dest.trunc(), ..direct });
             }
         }
-        // Later entries win: exclusions over pushed routes over the halves.
-        let mut unique: Vec<Route> = Vec::new();
-        for route in plan {
-            unique.retain(|r| r.dest != route.dest);
-            // A pushed route must never capture the VPN server's own address.
-            if !self.journal.entries.pins.iter().any(|p| p.dest == route.dest) {
-                unique.push(route);
-            }
-        }
+        // Later entries win: exclusions over pushed routes over the halves. And
+        // a pushed route must never capture the VPN server's own address.
+        let pins: HashSet<IpNet> = self.journal.entries.pins.iter().map(|p| p.dest).collect();
+        let mut seen = HashSet::new();
+        let mut unique: Vec<Route> =
+            plan.into_iter().rev().filter(|r| !pins.contains(&r.dest) && seen.insert(r.dest)).collect();
+        unique.reverse();
         if unique.len() > MAX_ROUTES {
             bail!("the server sent {} routes; at most {MAX_ROUTES} are supported", unique.len());
         }
@@ -553,23 +571,22 @@ impl<B: Backend> NetManager<B> {
     /// public addresses appears.
     fn plan_changed(&self, config: &TunnelConfig) -> Result<bool> {
         let now = self.plan(config)?;
-        let routed = &self.journal.entries.tunnel;
+        let routed: HashSet<&Route> = self.journal.entries.tunnel.iter().collect();
         Ok(now.len() != routed.len() || now.iter().any(|r| !routed.contains(r)))
     }
 
     fn routes_present(&self) -> Result<bool> {
         let mut kernel = self.backend.routes(false)?;
         kernel.extend(self.backend.routes(true)?);
-        Ok(self.journal.entries.tunnel.iter().all(|t| {
-            kernel.iter().any(|k| k.ours && k.dest == t.dest && k.unreachable == (t.target == Target::Unreachable))
-        }))
+        let ours: HashSet<_> = kernel.iter().filter(|k| k.ours).map(|k| (k.dest, k.unreachable)).collect();
+        Ok(self.journal.entries.tunnel.iter().all(|t| ours.contains(&(t.dest, t.target == Target::Unreachable))))
     }
 
     /// Signs that a network or a program tries to get traffic past the tunnel:
     /// routes that are more specific than ours (as in "TunnelVision"), and
     /// public addresses claimed to be on the local link.
     pub fn intrusions(&self) -> Result<Vec<Intrusion>> {
-        let Some(filter) = self.firewall()? else { return Ok(Vec::new()) };
+        let Some(filter) = &self.installed else { return Ok(Vec::new()) };
         let pins = &self.journal.entries.pins;
         let mut found = Vec::new();
         for v6 in [false, true] {
@@ -1241,6 +1258,34 @@ mod tests {
 
         m.deactivate().unwrap();
         assert!(m.intrusions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_number_of_routes_is_bounded_and_checked_before_any_work() {
+        let s = Setup::new();
+        let mut m = s.manager();
+        let many = |n: u32| (0..n).map(|i| IpNet::from(IpAddr::from((0x1400_0000 + i).to_be_bytes()))).collect();
+        let started = std::time::Instant::now();
+        for too_many in [
+            TunnelConfig { routes: many(200_000), ..full() },
+            TunnelConfig { excluded: many(200_000), ..full() },
+            // Duplicates count as well.
+            TunnelConfig { routes: vec!["20.0.0.0/8".parse().unwrap(); MAX_ROUTES + 1], ..full() },
+        ] {
+            let error = m.activate(&too_many).unwrap_err();
+            assert!(format!("{error:#}").contains("at most 1000"), "{error:#}");
+            assert!(s.ours().is_empty());
+        }
+        assert!(started.elapsed().as_secs() < 2, "{:?}", started.elapsed());
+
+        // As many as are allowed apply quickly, also with many excluded ones.
+        let started = std::time::Instant::now();
+        let large = TunnelConfig { routes: many(500), excluded: many(490), ..full() };
+        m.activate(&large).unwrap();
+        m.check_network().unwrap();
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        m.teardown().unwrap();
+        assert!(s.ours().is_empty());
     }
 
     #[test]

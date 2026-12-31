@@ -17,7 +17,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use vpnsuite_backend::{BackendEvent, EventSink, Progress, TunnelSession};
 use vpnsuite_backend_openvpn::{OpenVpn, Options as OpenVpnOptions};
 use vpnsuite_backend_wireguard::{Options as WireGuardOptions, WireGuard};
-use vpnsuite_core_net::{Backend, Helper, Intrusion, NetManager, NetworkChange, TunnelConfig, is_local};
+use vpnsuite_core_net::{Backend, Helper, Intrusion, IpNet, NetManager, NetworkChange, TunnelConfig, is_local};
 use vpnsuite_protocol::{
     Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_PAUSE_SECS, PROTOCOL_VERSION,
     ProfileInfo, Reply, SessionDetails, Severity, State, Status, printable,
@@ -762,6 +762,16 @@ impl<B: Backend> Controller<B> {
     }
 }
 
+/// Enough to read, and small enough to send with every status.
+fn shown(nets: &[IpNet]) -> Vec<String> {
+    const MOST: usize = 64;
+    let mut list: Vec<String> = nets.iter().take(MOST).map(ToString::to_string).collect();
+    if nets.len() > MOST {
+        list.push(format!("and {} more", nets.len() - MOST));
+    }
+    list
+}
+
 fn intrusion(found: &Intrusion) -> String {
     let Intrusion { net, dev, claimed } = found;
     let dev = printable(dev);
@@ -794,7 +804,7 @@ const NO_NAME_SERVER: &str = "The VPN sent no name server. Name servers on the l
 
 fn describe(details: &mut SessionDetails, config: &TunnelConfig) {
     let address = |v6: bool| config.addresses.iter().find(|a| a.addr().is_ipv6() == v6).map(ToString::to_string);
-    let mut routes: Vec<String> = config.routes.iter().map(ToString::to_string).collect();
+    let mut routes = shown(&config.routes);
     if config.full_ipv6 {
         routes.insert(0, "::/0".into());
     }
@@ -809,7 +819,7 @@ fn describe(details: &mut SessionDetails, config: &TunnelConfig) {
         dns: config.dns.servers.iter().map(ToString::to_string).collect(),
         search_domains: config.dns.search.iter().chain(&config.dns.split_domains).cloned().collect(),
         mtu: config.mtu,
-        excluded: config.excluded.iter().map(ToString::to_string).collect(),
+        excluded: shown(&config.excluded),
         warnings: (config.full_ipv4 && config.dns.servers.is_empty())
             .then(|| NO_NAME_SERVER.into())
             .into_iter()
