@@ -1,0 +1,577 @@
+//! Run OpenVPN 3 Core from Rust, in a process of its own and without privileges.
+//!
+//! OpenVPN usually changes routes and DNS by itself. Here your program stays in
+//! charge: the engine *reports* what the server wants and waits for your answer.
+//!
+//! - **You decide about the system.** [`Event::Tunnel`] carries addresses, routes
+//!   and DNS servers. Apply them, change them or refuse them.
+//! - **You hear about a server before it is contacted.** On [`Event::Protect`], make
+//!   sure that its address stays reachable outside the tunnel.
+//! - **OpenVPN is kept apart.** It runs in the program `ovpn3-engine`, which gives up
+//!   its privileges before it reads the profile or anything from the network. If it
+//!   crashes, you get [`Event::Exit`].
+//!
+//! ```no_run
+//! # async fn example() -> std::io::Result<()> {
+//! use ovpn_engine::{Config, Engine, Event, Options};
+//! use std::sync::{Arc, mpsc};
+//!
+//! let options = Options::new("/usr/libexec/ovpn3-engine", "tun0");
+//! let config = Config { profile: std::fs::read_to_string("office.ovpn")?.into(), ..Config::default() };
+//! let (events, inbox) = mpsc::channel();
+//! let mut engine = Engine::start(&options, config, Arc::new(move |e| drop(events.send(e))))?;
+//! # tokio::task::spawn_blocking(move || {
+//! for event in inbox {
+//!     match event {
+//!         Event::Protect { id, .. } => engine.ack(id, true),
+//!         Event::Tunnel { id, settings } => {
+//!             println!("{settings:?}"); // set up the interface here
+//!             engine.ack(id, true);
+//!         }
+//!         Event::Exit(reason) => return println!("ended: {reason:?}"),
+//!         other => println!("{other:?}"),
+//!     }
+//! }
+//! # });
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The profile goes to OpenVPN as it is. OpenVPN 3 runs no commands from profiles,
+//! but settings in a profile from somebody else can still weaken the connection.
+//!
+//! The program itself is built with CMake; see the README. A Tokio runtime is needed.
+
+use ipnet::IpNet;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
+
+#[cfg_attr(unix, path = "unix.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+mod platform;
+pub use platform::Options;
+
+/// What to connect to, and as whom. The texts are wiped from memory on drop; make
+/// them with `.into()`.
+#[derive(Clone, Default)]
+pub struct Config {
+    /// The profile's text. Keys and certificates must be inline.
+    pub profile: Zeroizing<String>,
+    pub username: String,
+    pub password: Zeroizing<String>,
+    /// For an encrypted private key.
+    pub key_passphrase: Zeroizing<String>,
+    /// How to introduce your program to the server: "name version". By default the
+    /// name of this package.
+    pub client: Option<String>,
+    /// Also allow ciphers such as AES-CBC, which OpenVPN 3 no longer offers by
+    /// itself, and certificates signed with SHA-1.
+    pub allow_legacy_ciphers: bool,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Config { .. }") // everything in it is, or may contain, a secret
+    }
+}
+
+/// Reported by a running engine, in order.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Event {
+    /// A message from OpenVPN. Servers influence its text.
+    Log(String),
+    Step(Step),
+    /// The session ends soon, for this reason.
+    Fatal(Failure),
+    /// About to contact this server. Waits for [`Engine::ack`]; `false` refuses.
+    Protect {
+        id: u64,
+        ip: IpAddr,
+    },
+    /// The tunnel is negotiated. Waits for [`Engine::ack`]; `false` ends the session.
+    Tunnel {
+        id: u64,
+        settings: Box<TunnelSettings>,
+    },
+    Connected {
+        /// `address:port`
+        endpoint: String,
+        /// The server's address, if it could be read.
+        server: Option<IpAddr>,
+        transport: String,
+    },
+    Cipher {
+        data: Option<String>,
+        control: Option<String>,
+    },
+    /// Bytes since the session began.
+    Stats {
+        received: u64,
+        sent: u64,
+    },
+    /// The last event. `Some` if the session ended by itself with an error.
+    Exit(Option<String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Step {
+    Resolving,
+    Contacting,
+    Securing,
+    Authenticating,
+    SettingUp,
+    /// The connection was lost and is being established again.
+    Retrying,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub message: String,
+    /// Other credentials can fix it.
+    pub credentials: bool,
+}
+
+/// What the server and the profile ask for.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TunnelSettings {
+    /// The network interface. It exists as long as the engine runs.
+    pub interface: String,
+    pub addresses: Vec<IpNet>,
+    pub gateways: Vec<IpAddr>,
+    pub mtu: Option<u32>,
+    pub routes: Vec<IpNet>,
+    /// Networks that stay outside the tunnel.
+    pub excluded: Vec<IpNet>,
+    /// All IPv4 traffic goes through the tunnel; then `routes` does not repeat it.
+    pub all_ipv4: bool,
+    pub all_ipv6: bool,
+    pub dns_servers: Vec<IpAddr>,
+    pub search_domains: Vec<String>,
+    /// Only these domains belong to `dns_servers`, if there are any.
+    pub split_domains: Vec<String>,
+}
+
+/// Receives the events of one engine. Must not block for long.
+pub type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// A running engine program.
+struct Helper {
+    stdin: Box<dyn AsyncWrite + Send + Unpin>,
+    /// Standard output and standard error.
+    output: Vec<Box<dyn AsyncRead + Send + Unpin>>,
+    pid: Option<u32>,
+    process: platform::Process,
+}
+
+/// Handle to a session. Methods only send a request and return at once; after the
+/// session has ended they do nothing. Dropping it ends the engine.
+pub struct Engine {
+    requests: mpsc::UnboundedSender<Zeroizing<Vec<u8>>>,
+    process: platform::Process,
+    pid: Option<u32>,
+}
+
+impl Engine {
+    /// Start a session. Must be called within a Tokio runtime.
+    pub fn start(options: &Options, config: Config, events: EventSink) -> io::Result<Self> {
+        let Helper { mut stdin, output, pid, process } = platform::start(options)?;
+
+        // Bounded, so that a flood of output waits in the engine, not in our memory.
+        let (lines_tx, mut lines) = mpsc::channel(256);
+        for stream in output {
+            let tx = lines_tx.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let _ = tx.send(line).await;
+                }
+            });
+        }
+        drop(lines_tx);
+        tokio::spawn(async move {
+            let mut exit = Some("the VPN engine stopped unexpectedly".to_owned());
+            // The core ends such sessions without repeating why.
+            let mut fatal = None;
+            while let Some(line) = lines.recv().await {
+                for event in parse(&line) {
+                    match event {
+                        Event::Exit(reason) => exit = reason.or(fatal.take()),
+                        Event::Fatal(failure) => {
+                            fatal = Some(failure.message.clone());
+                            events(Event::Fatal(failure));
+                        }
+                        event => events(event),
+                    }
+                }
+            }
+            events(Event::Exit(exit));
+        });
+
+        let (requests, mut queue) = mpsc::unbounded_channel::<Zeroizing<Vec<u8>>>();
+        tokio::spawn(async move {
+            while let Some(line) = queue.recv().await {
+                if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let session = Self { requests, process, pid };
+        let mut profile = config.profile.clone();
+        let has = |tag: &str| profile.lines().any(|l| l.trim_start().starts_with(tag));
+        if !has("<cert>") && !has("<key>") {
+            // Otherwise the core expects an external certificate store.
+            profile.push_str("\nsetenv CLIENT_CERT 0\n");
+        }
+        let client = config.client.as_deref().unwrap_or(concat!("ovpn-engine ", env!("CARGO_PKG_VERSION")));
+        session.send(&serde_json::json!({
+            "cmd": "start",
+            "client": client,
+            "config": *profile,
+            "username": config.username,
+            "password": *config.password,
+            "key_passphrase": *config.key_passphrase,
+            "allow_legacy_ciphers": config.allow_legacy_ciphers,
+        }));
+        Ok(session)
+    }
+
+    fn send(&self, message: &serde_json::Value) {
+        let _ = self.requests.send(Zeroizing::new(format!("{message}\n").into_bytes()));
+    }
+
+    /// Answer an event that waits.
+    pub fn ack(&self, id: u64, ok: bool) {
+        self.send(&serde_json::json!({"cmd": "ack", "id": id, "ok": ok}));
+    }
+
+    /// The network changed: contact the server again.
+    pub fn reconnect(&self) {
+        self.send(&serde_json::json!({"cmd": "reconnect"}));
+    }
+
+    /// End the session; [`Event::Exit`] follows.
+    pub fn stop(&self) {
+        self.send(&serde_json::json!({"cmd": "stop"}));
+    }
+
+    /// End it by force, after `stop` had no effect.
+    pub fn kill(&mut self) {
+        self.process.kill();
+    }
+
+    /// Process id of the engine program.
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+enum Wire {
+    Log { text: String },
+    Event { name: String, info: String, fatal: bool },
+    Protect { id: u64, ip: IpAddr },
+    Tun { id: u64, dev: String, config: Box<Capture> },
+    Connected { endpoint: String, proto: String },
+    Stats { rx: u64, tx: u64 },
+    Exit { error: bool, message: String },
+}
+
+/// OpenVPN 3 Core's `TunBuilderCapture`, as far as we use it.
+#[derive(Deserialize)]
+struct Capture {
+    #[serde(default)]
+    mtu: u32,
+    #[serde(default)]
+    tunnel_addresses: Vec<CapturedRoute>,
+    #[serde(default)]
+    add_routes: Vec<CapturedRoute>,
+    #[serde(default)]
+    exclude_routes: Vec<CapturedRoute>,
+    reroute_gw: Reroute,
+    #[serde(default)]
+    dns_options: CapturedDns,
+}
+
+#[derive(Deserialize)]
+struct CapturedRoute {
+    address: IpAddr,
+    prefix_length: u8,
+    #[serde(default)]
+    gateway: String,
+}
+
+#[derive(Deserialize)]
+struct Reroute {
+    ipv4: bool,
+    ipv6: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CapturedDns {
+    servers: BTreeMap<String, CapturedServer>,
+    search_domains: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CapturedServer {
+    addresses: Vec<CapturedAddress>,
+    domains: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct CapturedAddress {
+    address: IpAddr,
+}
+
+/// Domain names come from the server and end up in `resolv.conf` and on command
+/// lines, so accept nothing but host name characters.
+fn valid_domain(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && !name.starts_with('-')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+}
+
+/// Whether the machine keeps such addresses for itself. Traffic to them must never
+/// go to a server, whatever it says.
+fn is_local(ip: IpAddr) -> bool {
+    let special = match ip {
+        IpAddr::V4(ip) => ip.is_broadcast(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local() || ip.to_ipv4_mapped().is_some(),
+    };
+    special || ip.is_loopback() || ip.is_multicast()
+}
+
+/// Remove "everything" from the routes and return whether it was there. Some
+/// servers push it as an ordinary route, or as two halves. It must still count as a
+/// full tunnel, or IPv6 would be left open.
+fn take_default(routes: &mut Vec<IpNet>, v6: bool) -> bool {
+    let halves = if v6 { ["::/1", "8000::/1"] } else { ["0.0.0.0/1", "128.0.0.0/1"] };
+    let halves = halves.map(|n| n.parse::<IpNet>().expect("constant"));
+    let is_default = |r: &IpNet| r.prefix_len() == 0 && r.addr().is_ipv6() == v6;
+    let full = routes.iter().any(is_default) || halves.iter().all(|h| routes.contains(h));
+    if full {
+        routes.retain(|r| !is_default(r) && !halves.contains(r));
+    }
+    full
+}
+
+fn tunnel_settings(interface: String, c: Capture) -> TunnelSettings {
+    let nets = |routes: &[CapturedRoute]| {
+        routes.iter().filter_map(|r| IpNet::new(r.address, r.prefix_length).ok()).collect::<Vec<_>>()
+    };
+    let mut servers: Vec<(i64, CapturedServer)> =
+        c.dns_options.servers.into_iter().map(|(p, s)| (p.parse().unwrap_or(i64::MAX), s)).collect();
+    servers.sort_by_key(|(priority, _)| *priority);
+    let search_domains = c.dns_options.search_domains.into_iter().filter(|d| valid_domain(d)).collect();
+    let (mut dns_servers, mut split_domains) = (Vec::new(), Vec::new());
+    for (_, server) in servers {
+        let usable = |ip: &IpAddr| !is_local(*ip) && !ip.is_unspecified();
+        dns_servers.extend(server.addresses.iter().map(|a| a.address).filter(usable));
+        split_domains.extend(server.domains.into_iter().filter(|d| valid_domain(d)));
+    }
+    let mut routes = nets(&c.add_routes);
+    routes.retain(|r| r.prefix_len() == 0 || !is_local(r.addr()));
+    let (all_ipv4, all_ipv6) = (take_default(&mut routes, false), take_default(&mut routes, true));
+    TunnelSettings {
+        interface,
+        addresses: nets(&c.tunnel_addresses),
+        gateways: c.tunnel_addresses.iter().filter_map(|a| a.gateway.parse().ok()).collect(),
+        mtu: (c.mtu > 0).then_some(c.mtu),
+        routes,
+        excluded: nets(&c.exclude_routes),
+        all_ipv4: c.reroute_gw.ipv4 || all_ipv4,
+        all_ipv6: c.reroute_gw.ipv6 || all_ipv6,
+        dns_servers,
+        search_domains,
+        split_domains,
+    }
+}
+
+fn parse(line: &str) -> Vec<Event> {
+    match serde_json::from_str(line) {
+        Ok(Wire::Log { text }) => log(text),
+        Ok(Wire::Event { name, info, fatal }) => progress(&name, &info, fatal),
+        Ok(Wire::Protect { id, ip }) => vec![Event::Protect { id, ip }],
+        Ok(Wire::Tun { id, dev, config }) => {
+            vec![Event::Tunnel { id, settings: Box::new(tunnel_settings(dev, *config)) }]
+        }
+        Ok(Wire::Connected { endpoint, proto }) => {
+            let server = endpoint.parse::<SocketAddr>().map(|a| a.ip()).ok();
+            vec![Event::Connected { endpoint, server, transport: proto }]
+        }
+        Ok(Wire::Stats { rx, tx }) => {
+            vec![Event::Stats { received: rx, sent: tx }]
+        }
+        Ok(Wire::Exit { error, message }) => vec![Event::Exit(error.then_some(message))],
+        Err(_) if line.trim().is_empty() => vec![],
+        Err(_) => vec![Event::Log(line.to_owned())],
+    }
+}
+
+/// The core reports ciphers only in its log. Servers influence other log lines,
+/// so only accept the exact form and position in which the core writes them.
+fn log(text: String) -> Vec<Event> {
+    let mut events = Vec::new();
+    let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    if text.starts_with("PROTOCOL OPTIONS:") {
+        let line = text.lines().find_map(|l| l.strip_prefix("  data channel: cipher "));
+        let cipher = line.and_then(|l| l.split(',').next()).filter(|c| c.chars().all(name));
+        events.extend(cipher.map(|c| Event::Cipher { data: Some(c.to_owned()), control: None }));
+    }
+    if text.starts_with("SSL Handshake: ") {
+        // "..., cipher: TLS_AES_256_GCM_SHA384   TLSv1.3 Kx=any ...". The last one,
+        // because the name in the certificate comes before it.
+        let words = text.rsplit_once(", cipher: ").map(|(_, c)| c.split_whitespace().take(2).collect::<Vec<_>>());
+        let words = words.filter(|w| w.iter().all(|w| w.chars().all(name)));
+        events.extend(words.map(|w| Event::Cipher { data: None, control: Some(w.join(" ")) }));
+    }
+    events.push(Event::Log(text));
+    events
+}
+
+fn progress(name: &str, info: &str, fatal: bool) -> Vec<Event> {
+    let step = match name {
+        "RESOLVE" => Some(Step::Resolving),
+        "WAIT" => Some(Step::Contacting),
+        "CONNECTING" => Some(Step::Securing),
+        "GET_CONFIG" => Some(Step::Authenticating),
+        "ASSIGN_IP" | "ADD_ROUTES" => Some(Step::SettingUp),
+        "RECONNECTING" => Some(Step::Retrying),
+        _ => None,
+    };
+    let text = if info.is_empty() { name.to_owned() } else { format!("{name}: {info}") };
+    let mut events = vec![Event::Log(text)];
+    events.extend(step.map(Event::Step));
+    if name == "INFO" && (info.starts_with("OPEN_URL") || info.starts_with("WEB_AUTH")) {
+        let message = "This server requires signing in with a browser, which is not supported yet".into();
+        events.push(Event::Fatal(Failure { message, credentials: false }));
+    }
+    if fatal {
+        let readable = name.replace('_', " ").to_lowercase();
+        let (message, credentials) = match name {
+            // The server's words, for example "Data channel cipher negotiation
+            // failed (no shared cipher)". Only selects between our own texts.
+            "AUTH_FAILED" if info.to_ascii_lowercase().contains("cipher") => (
+                "This VPN uses outdated encryption that is not supported. Ask its administrator to update the server"
+                    .to_owned(),
+                false,
+            ),
+            "AUTH_FAILED" => ("The server rejected the username or password".to_owned(), true),
+            // Only happens with `auth-nocache`, set by the profile or the server.
+            "NEED_CREDS" => (
+                "The connection was lost, and this VPN does not allow keeping the password. Sign in again.".to_owned(),
+                true,
+            ),
+            "DYNAMIC_CHALLENGE" => {
+                ("This server asks for a one-time code, which is not supported yet".to_owned(), false)
+            }
+            _ if info.is_empty() => (readable, false),
+            _ => (format!("{readable}: {info}"), false),
+        };
+        events.push(Event::Fatal(Failure { message, credentials }));
+    }
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn understands_the_captured_tunnel_configuration() {
+        let line = r#"{"t":"tun","id":2,"dev":"tun0","config":{"mtu":1500,"layer":3,
+            "tunnel_addresses":[{"address":"10.8.0.2","prefix_length":24,"gateway":"10.8.0.1","metric":-1,"ipv6":false,"net30":false}],
+            "reroute_gw":{"ipv4":true,"ipv6":false,"flags":3},
+            "add_routes":[{"address":"172.16.0.0","prefix_length":12,"gateway":"","metric":-1,"ipv6":false,"net30":false}],
+            "exclude_routes":[],
+            "dns_options":{"servers":{"10":{"addresses":[{"address":"10.8.0.3"}]},"2":{"addresses":[{"address":"10.8.0.1"}]}},
+            "search_domains":["corp.example","x\nnameserver 6.6.6.6","-evil"]}}}"#
+            .replace('\n', " ");
+        let [Event::Tunnel { id: 2, settings }] = &parse(&line)[..] else { panic!() };
+        assert_eq!(settings.addresses, ["10.8.0.2/24".parse().unwrap()]);
+        assert!(settings.all_ipv4 && !settings.all_ipv6);
+        let want: Vec<IpAddr> = vec!["10.8.0.1".parse().unwrap(), "10.8.0.3".parse().unwrap()];
+        assert_eq!(settings.dns_servers, want);
+        assert_eq!(settings.search_domains, ["corp.example"]);
+    }
+
+    #[test]
+    fn everything_as_an_ordinary_route_is_a_full_tunnel() {
+        let tunnel = |routes: &[(&str, u8)]| {
+            let route = |(address, prefix_length): &(&str, u8)| CapturedRoute {
+                address: address.parse().unwrap(),
+                prefix_length: *prefix_length,
+                gateway: String::new(),
+            };
+            let capture = Capture {
+                mtu: 0,
+                tunnel_addresses: vec![route(&("10.8.0.2", 24))],
+                add_routes: routes.iter().map(route).collect(),
+                exclude_routes: vec![],
+                reroute_gw: Reroute { ipv4: false, ipv6: false },
+                dns_options: CapturedDns::default(),
+            };
+            tunnel_settings("tun".into(), capture)
+        };
+        for all in [&[("0.0.0.0", 0)][..], &[("0.0.0.0", 1), ("128.0.0.0", 1)]] {
+            let t = tunnel(all);
+            assert!(t.all_ipv4 && !t.all_ipv6 && t.routes.is_empty());
+        }
+        assert!(tunnel(&[("0.0.0.0", 0), ("::", 0)]).all_ipv6);
+        // Never the machine's own addresses.
+        let t = tunnel(&[("127.0.0.0", 8), ("224.0.0.0", 4), ("fe80::", 10), ("::1", 128), ("10.0.0.0", 8)]);
+        assert_eq!(t.routes, ["10.0.0.0/8".parse().unwrap()]);
+        assert!(!t.all_ipv4 && !t.all_ipv6);
+    }
+
+    #[test]
+    fn a_server_cannot_forge_the_cipher() {
+        let ciphers = |text: &str| {
+            let find = |e| match e {
+                Event::Cipher { data, control } => data.or(control),
+                _ => None,
+            };
+            log(text.to_owned()).into_iter().find_map(find)
+        };
+        let real = "SSL Handshake: peer certificate: CN=x, cipher: FAKE TLSv9, 256 bit EC, cipher: TLS_AES_256_GCM_SHA384   TLSv1.3 Kx=any";
+        assert_eq!(ciphers(real).unwrap(), "TLS_AES_256_GCM_SHA384 TLSv1.3");
+        assert_eq!(ciphers("PROTOCOL OPTIONS:\n  data channel: cipher AES-256-GCM, peer-id 0").unwrap(), "AES-256-GCM");
+        assert_eq!(ciphers("OPTIONS:\n0 [setenv-safe] [SSL Handshake: , cipher: FAKE TLSv9]"), None);
+        assert_eq!(ciphers("OPTIONS:\n  data channel: cipher FAKE, x"), None);
+    }
+
+    #[test]
+    fn unstructured_output_becomes_a_log_line() {
+        assert!(matches!(&parse("terminate called")[..], [Event::Log(l)] if l == "terminate called"));
+        assert!(parse("").is_empty());
+    }
+
+    #[test]
+    fn rejected_passwords_are_told_apart_from_other_failures() {
+        let failure = |name| {
+            progress(name, "", true).into_iter().find_map(|e| match e {
+                Event::Fatal(f) => Some(f),
+                _ => None,
+            })
+        };
+        assert!(failure("AUTH_FAILED").unwrap().credentials);
+        let cipher = progress("AUTH_FAILED", "Data channel cipher negotiation failed (no shared cipher)", true);
+        assert!(
+            cipher.iter().any(|e| matches!(e, Event::Fatal(f) if !f.credentials && f.message.contains("outdated")))
+        );
+        assert_eq!(failure("TLS_VERSION_MIN").unwrap().message, "tls version min");
+    }
+}

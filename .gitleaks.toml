@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Build output and downloaded sources, which are not part of the repository"
+paths = ['''^target/''', '''^dist/''', '''^engine/(build|third_party)/''']

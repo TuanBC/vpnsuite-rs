@@ -1,0 +1,41 @@
+# Rules from CLAUDE.md that a machine can check.
+rules:
+  - id: programs-start-only-where-reviewed
+    languages: [rust]
+    severity: ERROR
+    message: The daemon runs as root. New programs may only be started from core-net's system backend and the two tunnel backends.
+    pattern-either:
+      - pattern: Command::new(...)
+      - pattern: std::process::Command::new(...)
+      - pattern: tokio::process::Command::new(...)
+      - pattern: CreateProcessW(...)
+      - pattern: CreateProcessAsUserW(...)
+    paths:
+      include: [/crates, /engine]
+      exclude:
+        - /crates/core-net/src/linux.rs
+        - /crates/core-net/src/windows.rs
+        - /crates/core-net/tests/windows_live.rs
+        - /engine/src/unix.rs
+        - /engine/src/windows.rs
+        - /crates/backend-wireguard/src/session.rs
+
+  - id: no-shell
+    languages: [rust]
+    severity: ERROR
+    message: Never go through a shell; pass arguments directly.
+    pattern-regex: Command::new\(\s*"(/bin/|/usr/bin/)?(ba|da|z)?sh"
+
+  - id: secrets-are-not-printed
+    languages: [rust]
+    severity: ERROR
+    message: Credentials and keys must not reach logs or output.
+    pattern-regex: (println|eprintln|format|write|writeln|print|bail|anyhow|dbg)!\([^;]*\b(password|passphrase|private_key|preshared_key)\.(0|expose\(\))
+
+  - id: engine-does-not-change-the-system
+    languages: [cpp]
+    severity: ERROR
+    message: The engine hands configuration to the daemon, whose journal covers every change.
+    pattern-regex: \b(system|popen|execl|execv|execve|execvp|posix_spawn)\s*\(
+    paths:
+      include: [/engine/cpp]

@@ -1,0 +1,142 @@
+import { Theme, Icons, Icon, Card } from "theme.slint";
+import { AppState } from "state.slint";
+
+component SpeedCard inherits Card {
+    in property <image> icon;
+    in property <color> tint;
+    in property <string> label;
+    in property <string> rate;
+    in property <string> total;
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    min-width: 0px;
+    accessible-role: text;
+    accessible-label: root.label + " " + root.rate + ", total " + root.total;
+    VerticalLayout {
+        padding: 14px;
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 6px;
+            Icon { source: root.icon; colorize: root.tint; size: 16px; }
+            Text { text: root.label; color: Theme.text-soft; font-size: 13px; horizontal-stretch: 1; }
+        }
+        Text { text: root.rate; color: Theme.text; font-size: 21px; font-weight: 600; overflow: elide; }
+        Text { text: root.total + " total"; color: Theme.text-soft; font-size: 12px; }
+    }
+}
+
+component RangeButton inherits Rectangle {
+    in property <string> text;
+    in property <int> secs;
+    property <bool> selected: AppState.window-secs == root.secs;
+    width: 62px;
+    height: 28px;
+    border-radius: 14px;
+    background: selected ? Theme.text : (touch.has-hover ? Theme.hover : transparent);
+    accessible-role: button;
+    accessible-label: "Show the last " + root.text;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-action-default => { touch.clicked(); }
+    Text { text: root.text; font-size: 12px; font-weight: 600; color: root.selected ? Theme.card : Theme.text-soft; }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { AppState.window-secs = root.secs; AppState.window-changed(); }
+    }
+}
+
+export component TelemetryView inherits VerticalLayout {
+    padding: 16px;
+    spacing: Theme.gap;
+
+    HorizontalLayout {
+        spacing: Theme.gap;
+        SpeedCard { icon: Icons.down; tint: Theme.download; label: "Download"; rate: AppState.download-rate; total: AppState.download-total; }
+        SpeedCard { icon: Icons.up; tint: Theme.upload; label: "Upload"; rate: AppState.upload-rate; total: AppState.upload-total; }
+    }
+
+    Card {
+        vertical-stretch: 1;
+        min-height: 200px;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            HorizontalLayout {
+                Text { text: "Speed"; color: Theme.text; font-size: 15px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                RangeButton { text: "1 min"; secs: 60; }
+                RangeButton { text: "5 min"; secs: 300; }
+            }
+
+            plot := Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+                accessible-role: image;
+                accessible-label: "Speed over time. Download " + AppState.download-rate + ", upload " + AppState.upload-rate;
+
+                for y in [0, 0.5, 1]: Rectangle {
+                    y: y * (plot.height - 1px);
+                    height: 1px;
+                    background: Theme.grid;
+                }
+                for path in [
+                    { data: AppState.download-path, tint: Theme.download },
+                    { data: AppState.upload-path, tint: Theme.upload },
+                ]: Path {
+                    width: 100%;
+                    height: 100%;
+                    viewbox-width: 1000;
+                    viewbox-height: 1000;
+                    fit: fill;
+                    commands: path.data;
+                    stroke: path.tint;
+                    stroke-width: 2px;
+                }
+                Text { x: 2px; y: 3px; text: AppState.scale-top; color: Theme.text-soft; font-size: 11px; }
+                Text { x: 2px; y: plot.height / 2 + 3px; text: AppState.scale-middle; color: Theme.text-soft; font-size: 11px; }
+
+                hover := TouchArea { }
+                if hover.has-hover: Rectangle {
+                    property <float> position: clamp(hover.mouse-x / plot.width, 0, 1);
+                    // The unused argument re-evaluates this whenever new data arrives.
+                    property <[string]> values: AppState.sample-at(position, AppState.download-path);
+                    if values.length == 3: Rectangle {
+                        x: hover.mouse-x;
+                        width: 1px;
+                        background: Theme.text-soft;
+                    }
+                    if values.length == 3: Rectangle {
+                        x: clamp(hover.mouse-x + 10px, 0px, plot.width - self.width);
+                        y: 24px;
+                        width: tip.preferred-width;
+                        height: tip.preferred-height;
+                        background: Theme.card;
+                        border-width: 1px;
+                        border-color: Theme.card-border;
+                        border-radius: 6px;
+                        tip := VerticalLayout {
+                            padding: 8px;
+                            spacing: 3px;
+                            Text { text: values[0]; color: Theme.text-soft; font-size: 11px; }
+                            for row in [{ i: 1, tint: Theme.download, name: "Download" }, { i: 2, tint: Theme.upload, name: "Upload" }]: HorizontalLayout {
+                                spacing: 6px;
+                                VerticalLayout { alignment: center; Rectangle { width: 10px; height: 3px; border-radius: 1.5px; background: row.tint; } }
+                                Text { text: row.name + "  " + values[row.i]; color: Theme.text; font-size: 12px; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                Text { text: AppState.window-secs == 60 ? "1 min ago" : "5 min ago"; color: Theme.text-soft; font-size: 11px; horizontal-stretch: 1; }
+                for key in [{ tint: Theme.download, name: "Download" }, { tint: Theme.upload, name: "Upload" }]: HorizontalLayout {
+                    spacing: 6px;
+                    padding-right: 14px;
+                    VerticalLayout { alignment: center; Rectangle { width: 14px; height: 3px; border-radius: 1.5px; background: key.tint; } }
+                    Text { text: key.name; color: Theme.text; font-size: 12px; }
+                }
+                Text { text: "now"; color: Theme.text-soft; font-size: 11px; horizontal-stretch: 1; horizontal-alignment: right; }
+            }
+        }
+    }
+}

@@ -1,0 +1,42 @@
+# ovpn-engine
+
+Run [OpenVPN 3 Core](https://github.com/OpenVPN/openvpn3) from Rust, with your program in charge.
+
+- **Your program decides about routes and DNS.** The engine reports what the server wants and waits for your answer. That
+  makes instant pausing, split tunnels and leak protection possible.
+- **OpenVPN runs in a process of its own, without privileges.** It gives them up before it reads the profile or anything
+  from the network. A crash there does not take your program down.
+- **No `unsafe` in your code**, and no C++ in your build: the library only starts the program `ovpn3-engine`.
+
+**Status: not published, name not final.** Tested on Linux against OpenVPN 2.6 and SoftEther servers. The Windows part
+compiles and was partly run under Wine, but never on Windows.
+
+## Use
+
+See the documentation at the top of [src/lib.rs](src/lib.rs), and [examples/connect.rs](examples/connect.rs) for a small
+client:
+
+```bash
+sudo VPN_PASSWORD=... target/debug/examples/connect build/ovpn3-engine office.ovpn alice
+```
+
+## Build the program
+
+It needs a checkout of OpenVPN 3 Core 3.11.9 and, on Ubuntu 24.04: `cmake ninja-build g++ libasio-dev libssl-dev liblz4-dev
+libxxhash-dev libjsoncpp-dev`.
+
+```bash
+git clone --branch release/3.11.9 https://github.com/OpenVPN/openvpn3 third_party/openvpn3-core
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
+```
+
+Install it so that ordinary users cannot change it, because it starts as root.
+
+## Not supported
+
+Bridged (tap) and static-key profiles, `fragment`, one-time codes, signing in with a browser, external certificate stores,
+and data channel offload.
+
+## Licence
+
+MPL-2.0, like OpenVPN 3 Core. OpenVPN is a trademark of OpenVPN Inc. This project is not affiliated with it.

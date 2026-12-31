@@ -1,0 +1,8 @@
+# Skip releases younger than a week: hijacked crates are usually found within days.
+[registry]
+global-min-publish-age = "7 days"
+
+# Without this, the programs need the "Visual C++ Redistributable", which not every
+# Windows has.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

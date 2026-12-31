@@ -1,0 +1,74 @@
+import { ListView, ComboBox, Switch } from "std-widgets.slint";
+import { Theme, Card, ActionButton } from "theme.slint";
+import { AppState } from "state.slint";
+
+export component LogsView inherits VerticalLayout {
+    padding: 16px;
+    spacing: 10px;
+
+    HorizontalLayout {
+        spacing: 8px;
+        ComboBox {
+            horizontal-stretch: 1;
+            accessible-label: "Lowest severity to show";
+            model: ["Everything", "Warnings and errors", "Errors only"];
+            current-index: AppState.log-level - 1;
+            selected => { AppState.log-level = self.current-index + 1; AppState.log-level-changed(); }
+        }
+        ActionButton { text: "Export"; height: 34px; clicked => { AppState.export-logs(); } }
+    }
+
+    Card {
+        vertical-stretch: 1;
+        clip: true;
+        if AppState.logs.length == 0: Text { text: "Nothing logged yet."; color: Theme.text-soft; font-size: 13px; }
+        list := ListView {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            property <int> count: AppState.logs.length;
+            function follow() {
+                if !AppState.log-frozen && self.count > 0 {
+                    self.ensure-row-visible(self.count - 1, ScrollBehavior.instant);
+                }
+            }
+            init => { self.follow(); }
+            changed count => { self.follow(); }
+            changed height => { self.follow(); }
+            for row in AppState.logs: HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 14px;
+                padding-top: 3px;
+                padding-bottom: 3px;
+                spacing: 8px;
+                Text { text: row.time; width: 54px; color: Theme.text-soft; font-size: 12px; }
+                Text {
+                    horizontal-stretch: 1;
+                    text: (row.severity == 3 ? "Error: " : row.severity == 2 ? "Warning: " : "") + row.message;
+                    color: row.severity == 3 ? Theme.critical : row.severity == 2 ? Theme.warning : Theme.text;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 10px;
+        Switch {
+            text: "Freeze the view";
+            checked <=> AppState.log-frozen;
+            toggled => { if !self.checked { list.follow(); } }
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: AppState.notice;
+            color: Theme.text-soft;
+            font-size: 12px;
+            overflow: elide;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}

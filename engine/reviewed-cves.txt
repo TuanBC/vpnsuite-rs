@@ -1,0 +1,4 @@
+# Vulnerabilities of OpenVPN 3 Core that were checked against the pinned version
+# in scripts/fetch-openvpn3-core.sh. One per line: ID, then why it does not apply.
+CVE-2021-3547 affects 3.6 and 3.6.1; later releases are fixed
+CVE-2023-6247 affects versions up to 3.8.3; later releases are fixed

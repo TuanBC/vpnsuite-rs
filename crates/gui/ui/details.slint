@@ -1,0 +1,39 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Card } from "theme.slint";
+import { AppState } from "state.slint";
+
+export component DetailsView inherits VerticalLayout {
+    padding: 16px;
+
+    if AppState.details.length == 0: Text {
+        text: "Connect to see session details.";
+        color: Theme.text-soft;
+        font-size: 14px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if AppState.details.length > 0: ScrollView {
+        horizontal-scrollbar-policy: always-off;
+        VerticalLayout {
+            alignment: start;
+            Card {
+                VerticalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    for row[i] in AppState.details: Rectangle {
+                        if i > 0: Rectangle { y: 0; height: 1px; background: Theme.grid; }
+                        accessible-role: text;
+                        accessible-label: row.label + ": " + row.value;
+                        HorizontalLayout {
+                            padding-top: 11px;
+                            padding-bottom: 11px;
+                            spacing: Theme.gap;
+                            Text { text: row.label; width: 104px; color: Theme.text-soft; font-size: 13px; wrap: word-wrap; }
+                            Text { text: row.value; horizontal-stretch: 1; color: Theme.text; font-size: 13px; wrap: word-wrap; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

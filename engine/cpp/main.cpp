@@ -1,0 +1,294 @@
+// ovpn3-engine: runs one OpenVPN 3 Core session for another program.
+//
+// The engine owns the protocol and the tun device. It never touches
+// addresses, routes or DNS: it hands the pushed configuration to the daemon and
+// waits for an acknowledgement, so the daemon's journal covers every change
+// made to the system.
+//
+// It starts with full rights only to open the tun device, and gives them up before
+// it reads any input. How is up to tun_linux.hpp and tun_windows.hpp:
+//   Linux    ovpn3-engine DEV UID GID
+//   Windows  ovpn3-engine DEV
+//
+// Protocol: one JSON object per line.
+//   stdin   {"cmd":"start","config":..,"username":..,"password":..,
+//            "key_passphrase":..,"allow_legacy_ciphers":bool}
+//           {"cmd":"ack","id":N,"ok":bool}
+//           {"cmd":"reconnect"}   {"cmd":"stop"}   end of file also stops
+//   stdout  {"t":"log","text":..}
+//           {"t":"event","name":..,"info":..,"error":bool,"fatal":bool}
+//           {"t":"protect","id":N,"ip":..}      wants ack before connecting
+//           {"t":"tun","id":N,"dev":..,"config":{..}}  wants ack before use
+//           {"t":"connected","endpoint":..,"proto":..}
+//           {"t":"stats","rx":N,"tx":N}
+//           {"t":"exit","error":bool,"message":..}
+
+// Must come before any other openvpn/ include, as in the core's own client.
+#include <client/ovpncli.cpp> // NOLINT(bugprone-suspicious-include): the core is built this way
+
+#include "protocol.hpp"
+#ifdef _WIN32
+#include "tun_windows.hpp"
+#else
+#include "tun_linux.hpp"
+#endif
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <optional>
+#include <string>
+#include <thread>
+
+namespace {
+
+using namespace std::chrono_literals;
+namespace api = openvpn::ClientAPI;
+
+constexpr auto STATS_INTERVAL = 250ms;
+
+class EngineClient : public platform::Client
+{
+  public:
+    using platform::Client::Client;
+
+    void event(const api::Event &ev) override
+    {
+        if (ev.name == "CONNECTED")
+        {
+            const api::ConnectionInfo info = connection_info();
+            Json::Value m;
+            m["t"] = "connected";
+            const bool v6 = info.serverIp.find(':') != std::string::npos;
+            m["endpoint"] = (v6 ? "[" + info.serverIp + "]" : info.serverIp) + ":" + info.serverPort;
+            m["proto"] = info.serverProto;
+            emit(m);
+            return;
+        }
+        Json::Value m;
+        m["t"] = "event";
+        m["name"] = ev.name;
+        m["info"] = ev.info;
+        m["error"] = ev.error;
+        m["fatal"] = ev.fatal;
+        emit(m);
+    }
+
+    void log(const api::LogInfo &info) override
+    {
+        emit_log(info.text);
+    }
+
+    void acc_event(const api::AppCustomControlMessageEvent &) override
+    {
+    }
+
+    // The daemon enforces its own connect timeout.
+    bool pause_on_connection_timeout() override
+    {
+        return false;
+    }
+
+    void external_pki_cert_request(api::ExternalPKICertRequest &req) override
+    {
+        req.error = true;
+        req.errorText = "external PKI is not supported";
+    }
+
+    void external_pki_sign_request(api::ExternalPKISignRequest &req) override
+    {
+        req.error = true;
+        req.errorText = "external PKI is not supported";
+    }
+
+    // Called with the resolved server address before every connection attempt.
+    bool socket_protect(openvpn_io::detail::socket_type, std::string remote, bool) override
+    {
+        Json::Value m;
+        m["t"] = "protect";
+        m["ip"] = remote;
+        return acks_.request(m);
+    }
+};
+
+bool read_command(Json::Value &out)
+{
+    std::string line;
+    if (!std::getline(std::cin, line))
+        return false;
+    Json::CharReaderBuilder builder;
+    const std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+    std::string errors;
+    if (!reader->parse(line.data(), line.data() + line.size(), &out, &errors) || !out.isObject())
+        out = Json::Value(Json::objectValue);
+    OPENSSL_cleanse(line.data(), line.size());
+    return true;
+}
+
+int run(platform::Device &device)
+{
+    Json::Value start;
+    if (!read_command(start) || start["cmd"] != "start")
+    {
+        emit_exit(true, "expected a start command");
+        return 2;
+    }
+
+    api::Config config;
+    config.content = start["config"].asString();
+    config.guiVersion = start["client"].asString();
+    config.tunPersist = true; // also caches resolved server addresses
+    config.info = true;
+    // Old servers compress, and then nothing would get through. Accept what they
+    // send, but never compress our own data: its size would reveal its content.
+    config.compressionMode = "asym";
+    config.dhcpSearchDomainsAsSplitDomains = false;
+    config.privateKeyPassword = start["key_passphrase"].asString();
+    if (start["allow_legacy_ciphers"].asBool())
+    {
+        // Only for profiles that name such a cipher themselves.
+        config.enableNonPreferredDCAlgorithms = true;
+        config.tlsCertProfileOverride = "legacy-default";
+    }
+
+    Acks acks;
+    EngineClient client(acks, device);
+
+    const api::EvalConfig eval = client.eval_config(config);
+    if (eval.error)
+    {
+        emit_exit(true, eval.message);
+        return 1;
+    }
+    if (!eval.autologin)
+    {
+        api::ProvideCreds creds;
+        creds.username = start["username"].asString();
+        creds.password = start["password"].asString();
+        const api::Status status = client.provide_creds(creds);
+        if (status.error)
+        {
+            emit_exit(true, status.message);
+            return 1;
+        }
+    }
+    start.clear();
+
+    std::atomic<bool> stopping{false};
+    std::thread([&]
+                {
+        Json::Value m;
+        while (read_command(m))
+        {
+            const std::string cmd = m["cmd"].isString() ? m["cmd"].asString() : "";
+            if (cmd == "ack" && m["id"].isInt() && m["ok"].isBool())
+                acks.resolve(m["id"].asInt(), m["ok"].asBool());
+            else if (cmd == "reconnect")
+                client.reconnect(0);
+            else if (cmd == "stop")
+                break;
+        }
+        stopping = true;
+        acks.close();
+        // The core forgets a stop that comes before the session has begun, so
+        // repeat it until the process ends.
+        for (;;)
+        {
+            client.stop();
+            std::this_thread::sleep_for(100ms);
+        } })
+        .detach();
+
+    std::thread([&]
+                {
+        long long rx = -1, tx = -1;
+        for (;;)
+        {
+            const api::TransportStats s = client.transport_stats();
+            if (s.bytesIn != rx || s.bytesOut != tx)
+            {
+                rx = s.bytesIn;
+                tx = s.bytesOut;
+                Json::Value m;
+                m["t"] = "stats";
+                m["rx"] = Json::Int64(rx);
+                m["tx"] = Json::Int64(tx);
+                emit(m);
+            }
+            std::this_thread::sleep_for(STATS_INTERVAL);
+        } })
+        .detach();
+
+    const api::Status status = client.connect(); // blocks for the whole session
+    const bool failed = status.error && !stopping;
+    emit_exit(failed, status.message.empty() ? status.status : status.message);
+    std::cout.flush();
+    // The helper threads still reference this frame.
+    _exit(failed ? 1 : 0);
+}
+
+int start(int argc, char *argv[])
+{
+    platform::set_up_process();
+    if (argc == 2 && std::strcmp(argv[1], "--version") == 0)
+    {
+        std::cout << "ovpn3-engine " << OVPN3_ENGINE_VERSION
+                  << " (OpenVPN 3 Core " << OPENVPN_VERSION << ")\n"
+                  << api::OpenVPNClientHelper::copyright() << '\n';
+        return 0;
+    }
+    int result = 0;
+    if (platform::other_command(argc, argv, result))
+        return result;
+    if (!platform::valid_arguments(argc, argv) || argv[1][0] == '-')
+    {
+        std::cerr << "usage: " << argv[0] << " --version | " << platform::USAGE << '\n'
+                  << "Started by another program; speaks JSON lines on stdin and stdout.\n";
+        return 2;
+    }
+    // Lives until the process ends: routes depend on the interface.
+    static std::optional<platform::Device> device;
+    try
+    {
+        device.emplace(argv);
+    }
+    catch (const std::exception &e)
+    {
+        emit_exit(true, e.what());
+        return 1;
+    }
+    try
+    {
+        platform::drop_privileges(argc, argv);
+    }
+    catch (const std::exception &e)
+    {
+        emit_exit(true, std::string("cannot give up privileges: ") + e.what());
+        return 1;
+    }
+    return run(*device);
+}
+
+} // namespace
+
+int main(int argc, char *argv[])
+{
+    try
+    {
+        return start(argc, argv);
+    }
+    catch (const std::exception &e)
+    {
+        // The daemon expects a last message; without one it can only guess.
+        (void)std::fputs("{\"t\":\"exit\",\"error\":true,\"message\":\"internal error\"}\n", stdout);
+        (void)std::fputs(e.what(), stderr);
+    }
+    catch (...)
+    {
+        (void)std::fputs("unknown exception\n", stderr);
+    }
+    (void)std::fflush(nullptr);
+    _exit(1); // other threads may still use what a normal exit would destroy
+}

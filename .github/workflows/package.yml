@@ -1,0 +1,129 @@
+name: Package
+
+# Tests everything and builds the files of a release. Used by the CI, nightly
+# and release workflows, so what is released is what was tested. No caches: a
+# poisoned cache could otherwise end up in a release.
+on:
+  workflow_call:
+    inputs:
+      nightly:
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # tags decide the version of a nightly
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libxkbcommon-dev pkg-config \
+            cmake ninja-build g++ libasio-dev libssl-dev liblz4-dev libxxhash-dev libjsoncpp-dev \
+            clang-tidy openvpn wireguard-tools iproute2 iperf3 dnsutils jq
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - name: Build the package
+        run: |
+          scripts/fetch-openvpn3-core.sh
+          scripts/security-scan.sh trivy
+          scripts/package.sh $CHANNEL
+        env:
+          CHANNEL: ${{ inputs.nightly && 'nightly' || '' }}
+      # On the very files that were just packaged.
+      - name: Check program hardening and analyze the engine
+        run: scripts/security-scan.sh binaries clang
+      - name: End-to-end tests
+        run: sudo tests/integration.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/release
+          if-no-files-found: error
+          retention-days: 5
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      INNO_SETUP: https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe
+      INNO_SETUP_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # tags decide the version of a nightly
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: packaging/windows/fetch-parts.sh
+      # Early, because it is quick. The directory must not be called like the file
+      # without ".exe": Git's shell takes one for the other.
+      - name: Install Inno Setup
+        run: |
+          curl -fsSL --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/inno.exe" "$INNO_SETUP"
+          echo "$INNO_SETUP_SHA256 *$RUNNER_TEMP/inno.exe" | sha256sum -c -
+          dir="$(cygpath -w "$RUNNER_TEMP")"
+          MSYS_NO_PATHCONV=1 "$RUNNER_TEMP/inno.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER \
+              "/DIR=$dir\\inno-setup" "/LOG=$dir\\inno.log" || { tail -40 "$RUNNER_TEMP/inno.log"; exit 1; }
+          test -f "$RUNNER_TEMP/inno-setup/ISCC.exe"
+      - run: scripts/fetch-openvpn3-core.sh
+      - name: Build the OpenVPN engine with MSVC
+        run: |
+          cmake -S engine -B engine/build/windows -A x64 \
+              -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
+              -DVCPKG_TARGET_TRIPLET=x64-windows-engine \
+              -DVCPKG_OVERLAY_TRIPLETS="$PWD/engine/cmake/triplets" \
+              -DVCPKG_OVERLAY_PORTS="$PWD/engine/third_party/openvpn3-core/deps/vcpkg-ports" \
+              -DPKG_CONFIG_EXECUTABLE="$PWD/engine/build/windows/vcpkg_installed/x64-windows/tools/pkgconf/pkgconf.exe"
+          cmake --build engine/build/windows --config Release
+          engine/build/windows/Release/ovpn3-engine.exe --version
+      # The next steps do not depend on each other. One run should show every problem.
+      - run: cargo clippy --locked --workspace --all-targets --target "$TARGET" -- -D warnings
+        if: ${{ !cancelled() }}
+      - run: cargo test --locked --workspace --target "$TARGET"
+        if: ${{ !cancelled() }}
+      # Not full_tunnel_on_a_spare_adapter: it needs an adapter that nothing uses, and
+      # blocks the connection that this job depends on. Run it by hand.
+      - name: Test routes, DNS and the firewall on this machine
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vpnsuite-core-net --test windows_live --target "$TARGET" -- --ignored --test-threads=1 --nocapture --skip full_tunnel_on_a_spare_adapter
+      - name: Build the installer and the portable version
+        id: files
+        if: ${{ !cancelled() }}
+        run: INNO_SETUP_DIR="$RUNNER_TEMP/inno-setup" scripts/package-windows.sh $CHANNEL
+        env:
+          CHANNEL: ${{ inputs.nightly && 'nightly' || '' }}
+      # The very files that people download.
+      - name: Install, use and remove it
+        if: ${{ !cancelled() && steps.files.outcome == 'success' }}
+        shell: pwsh
+        run: tests/windows-package.ps1 (Get-ChildItem dist/release-windows/*-setup.exe).FullName
+      - name: Use the portable version
+        if: ${{ !cancelled() && steps.files.outcome == 'success' }}
+        shell: pwsh
+        run: tests/windows-portable.ps1 (Get-ChildItem dist/release-windows/*-portable.zip).FullName
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: dist/release-windows
+          if-no-files-found: error
+          retention-days: 5

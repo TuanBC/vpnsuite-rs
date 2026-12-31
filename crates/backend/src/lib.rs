@@ -1,0 +1,110 @@
+//! The contract between the daemon and a tunnel protocol.
+//!
+//! A backend speaks its protocol and reports what happens. It never changes
+//! routes, DNS or addresses: it asks the daemon, which journals every change.
+//! Pausing is therefore the same for every protocol. The daemon takes the routes
+//! away and the session does not notice.
+
+use std::net::IpAddr;
+use vpnsuite_core_net::{ProcessRef, TunnelConfig};
+
+/// Reported by a running session, in order.
+#[derive(Debug)]
+pub enum BackendEvent {
+    Log(String),
+    Progress(Progress),
+    /// The session ends by itself soon, for this reason.
+    Fatal(Failure),
+    /// About to contact this server. Waits for [`TunnelSession::ack`].
+    Protect {
+        id: u64,
+        ip: IpAddr,
+    },
+    /// Needs a kernel WireGuard interface. Waits for [`TunnelSession::ack`].
+    CreateInterface {
+        id: u64,
+    },
+    /// The backend's own interface exists and must be up, without any routes, to
+    /// reach the server. Waits for [`TunnelSession::ack`].
+    BringUp {
+        id: u64,
+        config: Box<TunnelConfig>,
+    },
+    /// A helper process was started; it must not outlive the session.
+    Process(ProcessRef),
+    /// The tunnel is negotiated. Waits for [`TunnelSession::ack`].
+    Tunnel {
+        id: u64,
+        config: Box<TunnelConfig>,
+    },
+    Connected {
+        /// `address:port`
+        endpoint: String,
+        transport: String,
+        /// Every server in use. Others lose their exception from the tunnel.
+        servers: Vec<IpAddr>,
+    },
+    Cipher {
+        data: Option<String>,
+        control: Option<String>,
+    },
+    Stats(Stats),
+    /// The last event. `Some` if the session ended by itself with an error.
+    Exit(Option<String>),
+}
+
+/// Totals since the session began.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    /// Only for protocols with periodic handshakes.
+    pub last_handshake_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    Resolving,
+    Contacting,
+    Securing,
+    Authenticating,
+    SettingUp,
+    /// The connection was lost and is being established again.
+    Retrying,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub message: String,
+    /// Asking the user to sign in again can fix it.
+    pub credentials: bool,
+}
+
+/// The account that helper processes switch to before they read any input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Account {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// Handle to a running session. Methods only send a request and return at once.
+/// After the session has ended they do nothing.
+pub trait TunnelSession: Send {
+    /// Answer an event that waits.
+    fn ack(&mut self, id: u64, ok: bool);
+    /// The network changed: contact the server again.
+    fn reconnect(&mut self);
+    /// End the session; [`BackendEvent::Exit`] follows.
+    fn stop(&mut self);
+    /// End it by force, after `stop` had no effect.
+    fn kill(&mut self);
+    /// Whether [`Self::set_dormant`] works.
+    fn supports_dormant(&self) -> bool {
+        false
+    }
+    /// While dormant, send nothing at all, not even keepalives.
+    fn set_dormant(&mut self, _dormant: bool) {}
+}
+
+/// Receives the events of one session.
+pub type EventSink = std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>;

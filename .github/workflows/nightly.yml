@@ -1,0 +1,84 @@
+name: Nightly
+
+# A pre-release of main every night that something changed. Each has its own
+# tag, because immutable releases do not allow a tag to be used again.
+on:
+  schedule:
+    - cron: "43 1 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+env:
+  KEEP: 7
+
+jobs:
+  check:
+    name: Is there anything new?
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.compare.outputs.build }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - id: compare
+        run: |
+          last="$(gh release list --limit 100 --json tagName -q '[.[].tagName | select(startswith("nightly-"))] | sort | last // ""')"
+          commit=""
+          [[ -z "$last" ]] || commit="$(gh api "repos/$GH_REPO/commits/$last" -q .sha)"
+          if [[ "$commit" == "$GITHUB_SHA" ]]; then
+            echo "$last already has $GITHUB_SHA"
+            echo "build=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "build=true" >>"$GITHUB_OUTPUT"
+          fi
+
+  package:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/package.yml
+    with:
+      nightly: true
+
+  # The only job that may write. It runs no code from the repository.
+  publish:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows
+          path: release
+      - name: Publish
+        run: |
+          (cd release && sha256sum -c SHA256SUMS SHA256SUMS-windows)
+          tag="nightly-$(date -u +%Y%m%d)-${GITHUB_SHA:0:7}"
+          gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
+            --title "Nightly $(date -u +%Y-%m-%d)" \
+            --notes "Automatic build of ${GITHUB_SHA:0:7}. The files passed the automatic tests on Linux and Windows, but nobody has tried them yet." release/*
+          gh release edit "$tag" --draft=false
+      - name: Delete old nightlies
+        run: |
+          gh release list --limit 100 --json tagName \
+            -q "[.[].tagName | select(startswith(\"nightly-\"))] | sort | reverse | .[$KEEP:][]" |
+            while read -r tag; do gh release delete "$tag" --cleanup-tag --yes; done

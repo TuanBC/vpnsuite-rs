@@ -1,0 +1,18 @@
+[package]
+name = "vpnsuite-backend-openvpn"
+description = "OpenVPN sessions through the ovpn-engine package"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ovpn-engine.workspace = true
+vpnsuite-backend.workspace = true
+vpnsuite-core-net.workspace = true
+vpnsuite-protocol.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true

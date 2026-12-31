@@ -1,0 +1,50 @@
+[package]
+name = "vpn-daemon"
+description = "Privileged VPN daemon (Windows Service / Linux systemd unit)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "vpn-daemon"
+path = "src/main.rs"
+
+[dependencies]
+vpnsuite-protocol.workspace = true
+vpnsuite-core-net.workspace = true
+vpnsuite-backend.workspace = true
+vpnsuite-backend-openvpn.workspace = true
+vpnsuite-backend-wireguard.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8.1"
+windows-sys = { workspace = true, features = [
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_EventLog",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
