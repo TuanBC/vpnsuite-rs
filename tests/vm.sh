@@ -9,6 +9,7 @@
 # script to run before that, for example to install packages.
 #
 # Set WG_DRIVER=userspace to test WireGuard without the kernel module.
+# VPNSUITE_STRICT, as for tests/integration.sh, is passed on.
 #
 # KERNEL_DIR holds boot/vmlinuz-* and lib/modules/*, for example Ubuntu's
 # linux-image and linux-modules packages unpacked with `dpkg-deb -x`.
@@ -68,7 +69,8 @@ $b poweroff -f
 INIT
 } >"$work/fs/init"
 # The command travels in the initramfs because the host's files are read-only.
-printf 'export WG_DRIVER=%q; cd %q && exec %s\n' "${WG_DRIVER:-auto}" "$root" "$(printf '%q ' "$@")" >"$work/fs/vm-command"
+printf 'export WG_DRIVER=%q VPNSUITE_STRICT=%q; cd %q && exec %s\n' "${WG_DRIVER:-auto}" "${VPNSUITE_STRICT:-}" \
+    "$root" "$(printf '%q ' "$@")" >"$work/fs/vm-command"
 if ((systemd)); then
     touch "$work/fs/systemd"
     cat >"$work/fs/vm-boot" <<BOOT
