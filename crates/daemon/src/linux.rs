@@ -55,6 +55,10 @@ pub fn main() -> Result<()> {
     if args.recover {
         return crate::recover(&args.state_dir, &args.dev);
     }
+    // It holds passwords: no core dumps, and no debugger of another account.
+    // The unit file says the same for the service and its helpers.
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+        .context("cannot turn off core dumps")?;
     let account = find_account(&args.engine_user)
         .with_context(|| format!("the account \"{}\" does not exist or is root", args.engine_user))?;
     let programs = Programs {

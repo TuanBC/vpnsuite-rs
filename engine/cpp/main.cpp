@@ -146,6 +146,25 @@ class EngineClient : public platform::Client
     bool had_token_ = false;
 };
 
+// Overwrite text that holds a secret. The memory is the string's own.
+void wipe(std::string &text)
+{
+    OPENSSL_cleanse(text.data(), text.size());
+}
+
+// The same for the strings of a parsed message. jsoncpp only hands them out as
+// read-only, but they are its own copies, which nothing else reads afterwards.
+void wipe(Json::Value &message)
+{
+    for (Json::Value &value : message)
+    {
+        const char *begin = nullptr, *end = nullptr;
+        if (value.isString() && value.getString(&begin, &end))
+            OPENSSL_cleanse(const_cast<char *>(begin), static_cast<size_t>(end - begin));
+    }
+    message.clear();
+}
+
 bool read_command(Json::Value &out)
 {
     std::string line;
@@ -156,7 +175,7 @@ bool read_command(Json::Value &out)
     std::string errors;
     if (!reader->parse(line.data(), line.data() + line.size(), &out, &errors) || !out.isObject())
         out = Json::Value(Json::objectValue);
-    OPENSSL_cleanse(line.data(), line.size());
+    wipe(line);
     return true;
 }
 
@@ -226,13 +245,19 @@ int run(platform::Device &device)
         creds.response = start["response"].asString();
         creds.dynamicChallengeCookie = start["cookie"].asString();
         const api::Status status = client.provide_creds(creds);
+        // The core has taken its own copies.
+        wipe(creds.password);
+        wipe(creds.response);
+        wipe(creds.dynamicChallengeCookie);
         if (status.error)
         {
             emit_exit(true, status.message);
             return 1;
         }
     }
-    start.clear();
+    wipe(config.privateKeyPassword);
+    wipe(config.content);
+    wipe(start);
 
     std::atomic<bool> stopping{false};
     std::thread([&]
@@ -244,7 +269,14 @@ int run(platform::Device &device)
             if (cmd == "ack" && m["id"].isInt() && m["ok"].isBool())
                 acks.resolve(m["id"].asInt(), m["ok"].asBool());
             else if (cmd == "respond" && m["text"].isString())
-                client.post_cc_msg("CR_RESPONSE," + openvpn::base64->encode(m["text"].asString()));
+            {
+                std::string answer = m["text"].asString();
+                std::string encoded = openvpn::base64->encode(answer);
+                client.post_cc_msg("CR_RESPONSE," + encoded);
+                wipe(answer);
+                wipe(encoded);
+                wipe(m);
+            }
             else if (cmd == "reconnect")
                 client.reconnect(0);
             else if (cmd == "stop")

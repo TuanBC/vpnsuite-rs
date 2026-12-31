@@ -38,3 +38,5 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - Windows programs are built with Control Flow Guard and marked compatible with CET shadow stacks.
 - What the OpenVPN engine sends the service is limited in line length and in what may wait to be processed, so that an
   engine gone wild cannot use up the service's memory.
+- Passwords and keys are wiped from more of the memory they pass through, the service and its helpers write no core
+  dumps on Linux, and Windows is told to keep the service and the engine out of its error reports.

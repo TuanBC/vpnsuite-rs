@@ -43,7 +43,7 @@
 //! The program itself is built with CMake; see the README. A Tokio runtime is needed.
 
 use ipnet::IpNet;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -319,18 +319,21 @@ impl Engine {
             profile.push_str("\nsetenv CLIENT_CERT 0\n");
         }
         let client = config.client.as_deref().unwrap_or(concat!("ovpn-engine ", env!("CARGO_PKG_VERSION")));
-        session.send(&serde_json::json!({
-            "cmd": "start",
-            "client": client,
-            "config": *profile,
-            "username": config.username,
-            "password": *config.password,
-            "response": *config.response,
-            "password_has_code": config.password_has_code,
-            "cookie": *config.challenge_cookie,
-            "key_passphrase": *config.key_passphrase,
-            "allow_legacy_ciphers": config.allow_legacy_ciphers,
-        }));
+        // Written straight from the borrowed texts into a buffer that is wiped,
+        // so that no other copy of them is made here.
+        let start = Start {
+            cmd: "start",
+            client,
+            config: &profile,
+            username: &config.username,
+            password: &config.password,
+            response: &config.response,
+            password_has_code: config.password_has_code,
+            cookie: &config.challenge_cookie,
+            key_passphrase: &config.key_passphrase,
+            allow_legacy_ciphers: config.allow_legacy_ciphers,
+        };
+        let _ = session.requests.send(start.line()?);
         Ok(session)
     }
 
@@ -345,7 +348,10 @@ impl Engine {
 
     /// Answer an [`Event::Challenge`] that came without a cookie.
     pub fn respond(&self, answer: &str) {
-        self.send(&serde_json::json!({"cmd": "respond", "text": answer}));
+        let respond = Respond { cmd: "respond", text: answer };
+        if let Ok(line) = wiped_line(&respond, answer.len()) {
+            let _ = self.requests.send(line);
+        }
     }
 
     /// The network changed: contact the server again.
@@ -367,6 +373,44 @@ impl Engine {
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }
+}
+
+/// The first line for the engine. It holds every secret of the session.
+#[derive(Serialize)]
+struct Start<'a> {
+    cmd: &'a str,
+    client: &'a str,
+    config: &'a str,
+    username: &'a str,
+    password: &'a str,
+    response: &'a str,
+    password_has_code: bool,
+    cookie: &'a str,
+    key_passphrase: &'a str,
+    allow_legacy_ciphers: bool,
+}
+
+impl Start<'_> {
+    fn line(&self) -> io::Result<Zeroizing<Vec<u8>>> {
+        let texts = [self.client, self.config, self.username, self.password, self.response, self.cookie];
+        wiped_line(self, texts.iter().map(|t| t.len()).sum::<usize>() + self.key_passphrase.len())
+    }
+}
+
+#[derive(Serialize)]
+struct Respond<'a> {
+    cmd: &'a str,
+    text: &'a str,
+}
+
+/// `message` as a line, in a buffer that is wiped on drop. `text` is how many
+/// bytes of text it holds: the buffer is made large enough for all of them
+/// escaped, because a buffer that grows leaves its old content behind.
+fn wiped_line(message: &impl Serialize, text: usize) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut line = Zeroizing::new(Vec::with_capacity(6 * text + 512));
+    serde_json::to_writer(&mut *line, message)?;
+    line.push(b'\n');
+    Ok(line)
 }
 
 #[derive(Deserialize)]
@@ -740,6 +784,28 @@ mod tests {
             _ => 0,
         });
         assert!(texts.max().unwrap() < MAX_TEXT + 100);
+    }
+
+    #[test]
+    fn the_start_line_is_built_without_growing() {
+        // Control characters are the longest when escaped.
+        let secret = "\u{1}\"\\\n".repeat(200);
+        let start = Start {
+            cmd: "start",
+            client: "c",
+            config: &secret,
+            username: &secret,
+            password: &secret,
+            response: &secret,
+            password_has_code: true,
+            cookie: &secret,
+            key_passphrase: &secret,
+            allow_legacy_ciphers: false,
+        };
+        let line = start.line().unwrap();
+        assert!(line.len() <= 6 * (6 * secret.len() + 1) + 512 && line.ends_with(b"}\n"));
+        let value: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!((value["cmd"].as_str(), value["password"].as_str()), (Some("start"), Some(&secret[..])));
     }
 
     #[test]

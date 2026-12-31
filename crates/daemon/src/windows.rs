@@ -29,6 +29,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::NetworkManagement::NetManagement::*;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::ErrorReporting::{
+    WER_FAULT_REPORTING_FLAG_NOHEAP, WerAddExcludedApplication, WerRemoveExcludedApplication, WerSetFlags,
+};
 use windows_sys::Win32::System::EventLog::*;
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
@@ -168,6 +171,10 @@ fn report(status: &ServiceStatusHandle, state: ServiceState, code: u32) -> Resul
 
 fn run(options: &RunOptions, shutdown: impl Future<Output = ()> + Send + 'static, ready: impl FnOnce()) -> Result<()> {
     end_helpers_with_us()?;
+    // Should an error report be made all the same, without the heap, where
+    // passwords and keys live.
+    // SAFETY: a plain call for this process.
+    unsafe { WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP) };
     let state_dir = match &options.state_dir {
         Some(dir) => dir.clone(),
         None => data_directory()?,
@@ -276,6 +283,25 @@ fn report_failure(message: &str) {
     }
 }
 
+/// Windows Error Reporting keeps dumps of crashed programs and may send them
+/// to Microsoft. These two hold passwords and keys.
+fn keep_out_of_error_reports(exclude: bool) {
+    for program in ["vpn-daemon.exe", "ovpn3-engine.exe"] {
+        let name = security::wide(program);
+        // SAFETY: the name ends in zero and outlives the call.
+        let result = unsafe {
+            if exclude {
+                WerAddExcludedApplication(name.as_ptr(), 1)
+            } else {
+                WerRemoveExcludedApplication(name.as_ptr(), 1)
+            }
+        };
+        if result < 0 && exclude {
+            eprintln!("cannot keep {program} out of Windows error reports: {result:#x}");
+        }
+    }
+}
+
 fn error_code(e: &windows_service::Error) -> Option<u32> {
     match e {
         windows_service::Error::Winapi(e) => e.raw_os_error().map(i32::cast_unsigned),
@@ -301,6 +327,7 @@ fn install(allow: Option<&str>, allow_everyone: bool) -> Result<()> {
         }
     }
     set_everyone(allow_everyone)?;
+    keep_out_of_error_reports(true);
     security::make_private(&data_directory()?)?;
 
     let access = ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE;
@@ -380,6 +407,7 @@ fn uninstall() -> Result<()> {
             .recover()
             .context("cannot restore all network settings")?;
     }
+    keep_out_of_error_reports(false);
     // SAFETY: the name ends in zero.
     unsafe { NetLocalGroupDel(null(), security::wide(GROUP).as_ptr()) };
     println!("The service is removed.");
