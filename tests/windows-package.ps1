@@ -1,8 +1,9 @@
 # Installs the Windows package, uses the service and removes everything again.
+# With -Previous, an older installer goes first and the new one upgrades it.
 # Run it as administrator, on a machine that may be changed:
 #
-#   tests\windows-package.ps1 dist\vpnsuite-0.1.0-setup.exe
-param([Parameter(Mandatory, Position = 0)] [string] $Setup)
+#   tests\windows-package.ps1 dist\vpnsuite-0.1.0-setup.exe [-Previous older-setup.exe]
+param([Parameter(Mandatory, Position = 0)] [string] $Setup, [string] $Previous = '')
 $ErrorActionPreference = 'Stop'
 
 $app = Join-Path $env:ProgramFiles 'VPN Suite'
@@ -30,8 +31,36 @@ function Test-PipeAllows([string] $Sid) {
 # Routes with our mark, as in crates/core-net.
 function Get-OurRoutes { Get-NetRoute -ErrorAction SilentlyContinue | Where-Object RouteMetric -In 57, 58 }
 function Test-Pipe { Test-Path '\\.\pipe\vpnsuite' }
+# The system's PATH as it is stored, and how often the program folder is in it.
+function Get-MachinePath {
+    (Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+}
+function Test-OnPath { @((Get-MachinePath) -split ';' | Where-Object { $_ -eq $app }).Count -eq 1 }
+function Get-Profiles { & $ctl profiles | Out-String }
+# Waits for the service to answer after it was installed or started.
+function Wait-Service { foreach ($i in 1..100) { if (Test-Pipe) { return $true }; Start-Sleep -Milliseconds 100 }; $false }
 
 $before = Get-NetRoute | Sort-Object DestinationPrefix, ifIndex | Select-Object DestinationPrefix, NextHop, ifIndex | Out-String
+$pathBefore = (Get-MachinePath).TrimEnd(';')
+
+# A certificate that the profiles can name.
+$cert = New-SelfSignedCertificate -Subject 'CN=silent' -CertStoreLocation Cert:\CurrentUser\My
+$ca = [Convert]::ToBase64String($cert.RawData, 'InsertLineBreaks')
+Remove-Item $cert.PSPath
+function Set-Profile([string] $File, [int] $Port) {
+    Set-Content $File ("client`nremote 127.0.0.1 $Port tcp`nauth-user-pass`n" +
+        "<ca>`n-----BEGIN CERTIFICATE-----`n$ca`n-----END CERTIFICATE-----`n</ca>")
+}
+
+if ($Previous) {
+    Check "the previous version installs ($(Split-Path $Previous -Leaf))" { (Start-Setup $Previous) -eq 0 -and (Wait-Service) }
+    $kept = Join-Path $env:TEMP 'kept.ovpn'
+    Set-Profile $kept 1
+    Check '  and takes a profile' { & $ctl import $kept | Out-Host; $LASTEXITCODE -eq 0 }
+    Check 'it is upgraded' { (Start-Setup $Setup) -eq 0 -and (Wait-Service) }
+    Check '  the profile is kept' { (Get-Profiles) -match 'kept' }
+    Check '  vpnctl is on the PATH, once' { Test-OnPath }
+}
 
 Check 'setup succeeds' { (Start-Setup $Setup) -eq 0 }
 Check 'the service runs' { (Get-Service vpnsuite).Status -eq 'Running' }
@@ -50,6 +79,15 @@ Check 'the installing account needs no new sign-in' {
 }
 Check '  and not everyone is let in' { -not (Test-PipeAllows 'S-1-5-4') }
 Check 'vpnctl reaches the service' { & $ctl status | Out-Host; $LASTEXITCODE -eq 0 }
+Check '  and is on the PATH, once' { Test-OnPath }
+Check '  so that a new program finds it' {
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    cmd /c 'vpnctl status' | Out-Host
+    $LASTEXITCODE -eq 0
+}
+Check 'the third-party notices are installed' {
+    Select-String -Quiet -SimpleMatch 'OpenVPN 3 Core' "$app\THIRD-PARTY-NOTICES.txt"
+}
 Check 'the pipe name cannot be taken' {
     try { [IO.Pipes.NamedPipeServerStream]::new('vpnsuite', 'InOut', 1).Dispose(); $false } catch { $true }
 }
@@ -61,12 +99,8 @@ Check 'a second service refuses to start' {
 # engine, its adapter and its rights.
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $listener.Start()
-$cert = New-SelfSignedCertificate -Subject 'CN=silent' -CertStoreLocation Cert:\CurrentUser\My
-$ca = [Convert]::ToBase64String($cert.RawData, 'InsertLineBreaks')
-Remove-Item $cert.PSPath
 $ovpn = Join-Path $env:TEMP 'silent.ovpn'
-Set-Content $ovpn ("client`nremote 127.0.0.1 $($listener.LocalEndpoint.Port) tcp`nauth-user-pass`n" +
-    "<ca>`n-----BEGIN CERTIFICATE-----`n$ca`n-----END CERTIFICATE-----`n</ca>")
+Set-Profile $ovpn $listener.LocalEndpoint.Port
 Check 'a profile can be imported' { & $ctl import $ovpn | Out-Host; $LASTEXITCODE -eq 0 }
 
 function Start-Silent {
@@ -133,6 +167,16 @@ Check '  the programs are gone' { -not (Test-Path $ctl) }
 Check '  the routes are as before' {
     $before -eq (Get-NetRoute | Sort-Object DestinationPrefix, ifIndex | Select-Object DestinationPrefix, NextHop, ifIndex | Out-String)
 }
+Check '  the PATH is as before' { (Get-MachinePath).TrimEnd(';') -eq $pathBefore }
+Check '  but the profiles stay, without /PURGE' { Test-Path $data }
+
+Check 'installed again' { (Start-Setup $Setup) -eq 0 -and (Wait-Service) }
+Check '  the profile is still there' { (Get-Profiles) -match 'silent' }
+Check 'removed with /PURGE' { (Start-Setup (Get-ChildItem "$app\unins*.exe").FullName '/PURGE') -eq 0 }
+Start-Sleep 3
+Check '  the profiles are gone' { -not (Test-Path $data) }
+Check '  and the programs' { -not (Test-Path $ctl) }
+Check '  the PATH is as before' { (Get-MachinePath).TrimEnd(';') -eq $pathBefore }
 
 if ($script:failed) { Get-Content $log -Tail 60; throw "$script:failed checks failed" }
 Write-Host 'All checks passed.'

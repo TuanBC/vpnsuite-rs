@@ -40,6 +40,7 @@ DefaultDirName={autopf}\VPN Suite
 ; be closed to ordinary users.
 DisableDirPage=yes
 UsePreviousAppDir=no
+ChangesEnvironment=yes
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64os
@@ -125,6 +126,58 @@ begin
       'The Windows event log and the setup log may say more.');
 end;
 
+const
+  Environment = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+
+// Puts the program folder at the end of the system's PATH, so that vpnctl is found,
+// or takes it out. Every other entry stays as it is, and if PATH cannot be read, it
+// is left alone.
+procedure SetOnPath(Add: Boolean);
+var
+  Path, Rest, Entry, Kept, App: String;
+  I: Integer;
+  First: Boolean;
+begin
+  if not RegQueryStringValue(HKLM, Environment, 'Path', Path) then begin
+    Log('PATH cannot be read, so it is not changed');
+    exit;
+  end;
+  App := ExpandConstant('{app}');
+  Kept := '';
+  First := True;
+  Rest := Path + ';';
+  while Rest <> '' do begin
+    I := Pos(';', Rest);
+    Entry := Copy(Rest, 1, I - 1);
+    Delete(Rest, 1, I);
+    if CompareText(RemoveBackslashUnlessRoot(Entry), App) <> 0 then begin
+      if not First then
+        Kept := Kept + ';';
+      Kept := Kept + Entry;
+      First := False;
+    end;
+  end;
+  if Add then begin
+    // No empty entry: some programs take one for the current folder.
+    if (Kept <> '') and (Kept[Length(Kept)] <> ';') then
+      Kept := Kept + ';';
+    Kept := Kept + App;
+  end;
+  if (Kept <> Path) and not RegWriteExpandStringValue(HKLM, Environment, 'Path', Kept) then
+    Log('PATH could not be written');
+end;
+
+// Whether the uninstaller was started with /PURGE.
+function Purge: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/PURGE') = 0 then
+      Result := True;
+end;
+
 // Ends the VPN in an orderly way, so that the network is restored, before files
 // are replaced. Fails if there is no service yet.
 procedure StopService;
@@ -153,6 +206,7 @@ begin
     Everyone := ' --allow-everyone';
   MustRun('Installing the service', ExpandConstant('{app}\vpn-daemon.exe'),
     'install --allow "' + ExpandConstant('{username}') + '"' + Everyone);
+  SetOnPath(True);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -172,10 +226,16 @@ begin
     Run(ExpandConstant('{app}\ovpn3-engine.exe'), '--remove-driver', Code);
   end;
   if CurUninstallStep = usPostUninstall then begin
+    SetOnPath(False);
+    // As "remove" and "purge" do on Linux: the profiles stay unless somebody says
+    // otherwise. Unattended, only /PURGE deletes them.
     Data := ExpandConstant('{commonappdata}\VPN Suite');
     if DirExists(Data) then
-      if SuppressibleMsgBox('Also delete the imported VPN profiles, including their keys?',
-         mbConfirmation, MB_YESNO, IDYES) = IDYES then
-        DelTree(Data, True, True, True);
+      if Purge then
+        DelTree(Data, True, True, True)
+      else if not UninstallSilent then
+        if SuppressibleMsgBox('Also delete the imported VPN profiles, including their keys?',
+           mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
+          DelTree(Data, True, True, True);
   end;
 end;
