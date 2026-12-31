@@ -104,7 +104,9 @@ impl<B: Backend> NetManager<B> {
         // Not knowing them must not leave the filter out: it only refuses more.
         let local = self.backend.local_networks().unwrap_or_default();
         let local = local.into_iter().filter(|(net, dev)| *dev != self.dev && is_local(net));
-        let mut direct: Vec<(IpNet, String)> = excluded.chain(local).collect();
+        let mut others = self.backend.neighbors(&self.dev).unwrap_or_default();
+        others.inside.sort();
+        let mut direct: Vec<(IpNet, String)> = excluded.chain(local).chain(others.routed).collect();
         direct.sort();
         direct.dedup();
         let mut servers: Vec<Server> = self
@@ -118,7 +120,8 @@ impl<B: Backend> NetManager<B> {
         servers.sort();
         servers.dedup();
         let (lookups, helper) = (self.lookups.clone(), self.helper.clone());
-        Ok(Some(Firewall { tunnel: self.dev.clone(), refused, direct, servers, lookups, block_dns: full, helper }))
+        let (tunnel, block_dns, inside) = (self.dev.clone(), full, others.inside);
+        Ok(Some(Firewall { tunnel, refused, direct, servers, lookups, block_dns, helper, inside }))
     }
 
     /// Bring the packet filter in line with the routes.
@@ -674,8 +677,9 @@ impl<B: Backend> NetManager<B> {
                     || addr.is_loopback()
                     || matches!(addr, IpAddr::V4(v4) if v4.is_broadcast())
                     || route.gateway.is_none() && is_local(&net);
-                let expected =
-                    filter.direct.iter().any(|(d, _)| d.contains(&net)) || pins.iter().any(|p| p.dest == net);
+                let expected = filter.direct.iter().any(|(d, _)| d.contains(&net))
+                    || is_local(&net) && filter.inside.contains(&route.dev)
+                    || pins.iter().any(|p| p.dest == net);
                 if !protected || link_only || expected {
                     continue;
                 }
@@ -745,7 +749,7 @@ fn halves(v6: bool) -> [IpNet; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DnsBackup, DnsServer, FileState};
+    use crate::{DnsBackup, DnsServer, FileState, Neighbors};
     use std::sync::{Arc, Mutex};
 
     /// An in-memory system that can fail, or "crash", at the Nth change.
@@ -762,6 +766,7 @@ mod tests {
         killed: Vec<u32>,
         firewall: Option<Firewall>,
         local: Vec<(IpNet, String)>,
+        neighbors: Neighbors,
         /// Installing and removing the filter fail, as without nftables.
         no_filter: bool,
         /// What name lookups were asked, with the filter of that moment.
@@ -862,6 +867,10 @@ mod tests {
         }
         fn local_networks(&self) -> Result<Vec<(IpNet, String)>> {
             Ok(self.0.lock().unwrap().local.clone())
+        }
+        fn neighbors(&self, tunnel: &str) -> Result<Neighbors> {
+            assert_eq!(tunnel, "tun");
+            Ok(self.0.lock().unwrap().neighbors.clone())
         }
         fn set_firewall(&mut self, firewall: &Firewall) -> Result<()> {
             if self.0.lock().unwrap().no_filter {
@@ -1209,6 +1218,10 @@ mod tests {
             ("198.18.0.0/15".parse().unwrap(), "eth0".into()),
             ("10.8.0.0/24".parse().unwrap(), "tun".into()),
         ];
+        s.fake.0.lock().unwrap().neighbors = Neighbors {
+            inside: vec!["cni0".into()],
+            routed: vec![("100.64.0.9/32".parse().unwrap(), "tailscale0".into())],
+        };
         let mut m = s.manager();
         m.set_server_access(Helper { uid: Some(990), program: None }, vec![(1194, false), (443, true)]);
         m.protect(ip("5.5.5.5")).unwrap();
@@ -1224,7 +1237,9 @@ mod tests {
         // Excluded by the server, and the private network on the link; not the
         // public one, and not the tunnel's own.
         let direct: Vec<String> = filter.direct.iter().map(|(n, d)| format!("{n} {d}")).collect();
-        assert_eq!(direct, ["192.0.2.0/24 eth0", "192.168.1.0/24 eth0"]);
+        // What another tunnel leads to stays reachable through it.
+        assert_eq!(direct, ["100.64.0.9/32 tailscale0", "192.0.2.0/24 eth0", "192.168.1.0/24 eth0"]);
+        assert_eq!(filter.inside, ["cni0"]);
         let server = |port, tcp| Server { ip: ip("5.5.5.5"), port, tcp };
         assert_eq!(filter.servers, [server(443, true), server(1194, false)]);
 
@@ -1274,7 +1289,7 @@ mod tests {
     }
 
     fn world_with_local(s: &Setup) -> World {
-        World { local: s.world().local, ..world() }
+        World { local: s.world().local, neighbors: s.world().neighbors, ..world() }
     }
 
     #[test]

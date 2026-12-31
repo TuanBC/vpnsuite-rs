@@ -178,6 +178,19 @@ pub struct Firewall {
     /// Refuse name lookups that pass the tunnel by.
     pub block_dns: bool,
     pub helper: Helper,
+    /// Linux: interfaces to containers and virtual machines on this computer.
+    /// What goes there to a private address, lookups included, stays inside.
+    pub inside: Vec<String>,
+}
+
+/// What other software on this computer reaches without the tunnel, and did so
+/// before it was there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Neighbors {
+    /// See [`Firewall::inside`].
+    pub inside: Vec<String>,
+    /// Private networks that other tunnels lead to, as another VPN's.
+    pub routed: Vec<(IpNet, String)>,
 }
 
 /// One way to reach a VPN server.
@@ -247,6 +260,10 @@ pub trait Backend: Send {
     }
     /// The networks the computer's interfaces are in, with the interface.
     fn local_networks(&self) -> Result<Vec<(IpNet, String)>>;
+    /// Where else private traffic goes on this computer, `tunnel` aside.
+    fn neighbors(&self, _tunnel: &str) -> Result<Neighbors> {
+        Ok(Neighbors::default())
+    }
     /// Install the packet filter, or replace it, in one step. It stays when this
     /// process ends.
     fn set_firewall(&mut self, firewall: &Firewall) -> Result<()>;

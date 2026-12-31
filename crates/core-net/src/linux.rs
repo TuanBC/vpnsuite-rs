@@ -2,8 +2,8 @@
 
 use crate::journal::write_atomic;
 use crate::{
-    Backend, DnsBackup, DnsConfig, DnsServer, Egress, FWMARK, FileState, Firewall, KernelRoute, ProcessRef, Route,
-    Target, TunnelConfig,
+    Backend, DnsBackup, DnsConfig, DnsServer, Egress, FWMARK, FileState, Firewall, KernelRoute, Neighbors,
+    ProcessRef, Route, Target, TunnelConfig, is_local,
 };
 use anyhow::{Context, Result, bail};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
@@ -126,6 +126,14 @@ fn ruleset(firewall: &Firewall) -> Result<String> {
          mld-listener-report, mld-listener-done, mld2-listener-report } accept"
             .into(),
     );
+    // Containers and virtual machines, and the way to them, names included.
+    let inside: Vec<String> =
+        firewall.inside.iter().filter(|dev| plain_name(dev)).map(|dev| format!("\"{dev}\"")).collect();
+    if !inside.is_empty() {
+        let inside = inside.join(", ");
+        rules.push(format!("oifname {{ {inside} }} ip daddr {{ {PRIVATE_V4} }} accept"));
+        rules.push(format!("oifname {{ {inside} }} ip6 daddr {{ {PRIVATE_V6} }} accept"));
+    }
     if firewall.block_dns {
         rules.push(format!("meta l4proto {{ tcp, udp }} th dport {{ 53, 853 }} {REJECT}"));
     }
@@ -174,6 +182,100 @@ fn parse_local_networks(text: &str) -> Vec<(IpNet, String)> {
         Some((net.trunc(), (*f.get(1)?).to_owned()))
     };
     text.lines().filter_map(parse).collect()
+}
+
+/// Addresses that are not public: the private and link-local ones, and the
+/// range that carriers share, which overlay networks use too.
+const PRIVATE_V4: &str = "10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16";
+const PRIVATE_V6: &str = "fc00::/7, fe80::/10";
+
+fn is_private(net: &IpNet) -> bool {
+    let shared: IpNet = "100.64.0.0/10".parse().expect("constant");
+    is_local(net) || shared.contains(net)
+}
+
+/// An interface as `ip -d -o link show` lists it.
+struct Link<'a> {
+    name: &'a str,
+    /// Empty for hardware, and for loopback.
+    kind: &'a str,
+    /// The bridge it belongs to.
+    master: Option<&'a str>,
+}
+
+fn parse_link(line: &str) -> Option<Link<'_>> {
+    const KINDS: [&str; 8] = ["veth", "dummy", "bridge", "vxlan", "geneve", "ipip", "wireguard", "tun"];
+    let mut parts = line.split('\\');
+    let head = parts.next()?;
+    let name = head.split_whitespace().nth(1)?.trim_end_matches(':').split('@').next()?;
+    let master = head.split_whitespace().skip_while(|w| *w != "master").nth(1);
+    let kind = parts.find_map(|part| {
+        let mut words = part.split_whitespace();
+        let kind = words.next().filter(|w| KINDS.contains(w))?;
+        // "tun type tap" is a network card for a virtual machine.
+        Some(if kind == "tun" && words.nth(1) == Some("tap") { "tap" } else { kind })
+    });
+    Some(Link { name, kind: kind.unwrap_or_default(), master })
+}
+
+/// Tell interfaces apart that lead to other software on this computer from
+/// those that lead away from it. `links` is from `ip -d -o link show`, `routes`
+/// from `ip -j route show table all`, one document per address family.
+///
+/// Only the administrator can make such interfaces; a network or a server
+/// cannot. What is in doubt is left out, and so refused.
+fn neighbors(links: &str, routes: &[&str], tunnel: &str) -> Result<Neighbors> {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        dst: String,
+        dev: Option<String>,
+        gateway: Option<String>,
+        table: Option<String>,
+        protocol: Option<String>,
+    }
+    let mut rows: Vec<(IpNet, Row)> = Vec::new();
+    for text in routes.iter().filter(|text| !text.trim().is_empty()) {
+        for row in serde_json::from_str::<Vec<Row>>(text).context("cannot read the routes")? {
+            if row.table.as_deref() == Some("local") || row.protocol.as_deref() == Some(PROTO) {
+                continue;
+            }
+            let dst = row.dst.as_str();
+            let net = dst.parse().ok().or_else(|| dst.parse::<IpAddr>().ok().map(IpNet::from));
+            // "default" is everything.
+            let net = match net {
+                Some(net) => net,
+                None => IpNet::V4(Ipv4Net::default()),
+            };
+            if !net.addr().is_multicast() {
+                rows.push((net, row));
+            }
+        }
+    }
+    let links: Vec<Link> = links.lines().filter_map(parse_link).collect();
+    let carries_nothing_out = |port: &Link| matches!(port.kind, "veth" | "dummy" | "tap" | "vxlan" | "geneve" | "ipip");
+    let mut found = Neighbors::default();
+    for link in links.iter().filter(|l| l.name != tunnel) {
+        let on_it = rows.iter().filter(|(_, row)| row.dev.as_deref() == Some(link.name));
+        let inside = match link.kind {
+            // A way out has a route to public addresses, or a gateway.
+            "veth" | "dummy" => on_it.clone().all(|(net, row)| is_private(net) && row.gateway.is_none()),
+            "bridge" => {
+                on_it.clone().all(|(net, row)| is_private(net) && row.gateway.is_none())
+                    && links.iter().filter(|p| p.master == Some(link.name)).all(carries_nothing_out)
+            }
+            // Networks between the containers of several computers.
+            "vxlan" | "geneve" | "ipip" => on_it.clone().all(|(net, _)| is_private(net)),
+            _ => false,
+        };
+        if inside && link.master.is_none() {
+            found.inside.push(link.name.to_owned());
+        }
+        if matches!(link.kind, "tun" | "wireguard") {
+            let private = on_it.filter(|(net, _)| is_private(net));
+            found.routed.extend(private.map(|(net, _)| (net.trunc(), link.name.to_owned())));
+        }
+    }
+    Ok(found)
 }
 
 /// The arguments of `ip route` for one change.
@@ -573,6 +675,13 @@ impl Backend for LinuxBackend {
         Ok(parse_local_networks(&run("ip", &["-o", "addr", "show", "up"])?))
     }
 
+    fn neighbors(&self, tunnel: &str) -> Result<Neighbors> {
+        let links = run("ip", &["-d", "-o", "link", "show", "up"])?;
+        let v4 = run("ip", &["-4", "-j", "route", "show", "table", "all"])?;
+        let v6 = run("ip", &["-6", "-j", "route", "show", "table", "all"]).unwrap_or_default();
+        neighbors(&links, &[&v4, &v6], tunnel)
+    }
+
     fn set_firewall(&mut self, firewall: &Firewall) -> Result<()> {
         nft(&ruleset(firewall)?)?;
         self.firewall = list_firewall().ok();
@@ -627,6 +736,7 @@ mod tests {
             lookups: vec!["192.168.1.1".parse().unwrap()],
             block_dns: true,
             helper: Helper { uid: Some(990), program: None },
+            inside: vec!["cni0".into(), "cali1".into(), "x\"y".into()],
         };
         let script = ruleset(&firewall).unwrap();
         let position = |part: &str| script.find(part).unwrap_or_else(|| panic!("no {part} in {script}"));
@@ -640,10 +750,63 @@ mod tests {
         position("elements = { 0.0.0.0/1, 128.0.0.0/1 }");
         // The server may listen on the DNS port; LAN resolvers are no exception.
         assert!(server < dns && dns < lan && lan < refused);
+        // Resolvers in containers are: the question does not leave the computer.
+        let containers = position(&format!(r#"oifname {{ "cni0", "cali1" }} ip daddr {{ {PRIVATE_V4} }} accept"#));
+        position(&format!(r#"oifname {{ "cni0", "cali1" }} ip6 daddr {{ {PRIVATE_V6} }} accept"#));
+        assert!(containers < dns);
         assert!(!script.contains("bad"), "a strange interface name got into the script");
         let split = Firewall { block_dns: false, ..firewall.clone() };
         assert!(!ruleset(&split).unwrap().contains("53, 853"));
         assert!(ruleset(&Firewall { tunnel: "a*".into(), ..firewall }).is_err());
+    }
+
+    #[test]
+    fn tells_interfaces_inside_the_computer_from_ways_out() {
+        let link = |name: &str, extra: &str, kind: &str| {
+            let kind = if kind.is_empty() { String::new() } else { format!("\\    {kind} numtxqueues 1") };
+            format!("7: {name}: <UP> mtu 1500 {extra} state UP\\    link/ether 02:00:00:00:00:01 {kind}\n")
+        };
+        let links = [
+            link("eth0", "", ""),
+            link("veth9@if2", "", "veth"),
+            link("cni0", "", "bridge forward_delay 1500"),
+            link("port1@if2", "master cni0", "veth \\    bridge_slave state forwarding"),
+            link("virbr0", "", "bridge forward_delay 200"),
+            link("vnet0", "master virbr0", "tun type tap pi off"),
+            link("br0", "", "bridge forward_delay 1500"),
+            link("eth1", "master br0", ""),
+            link("br1", "", "bridge forward_delay 1500"),
+            link("eth1.5@eth1", "master br1", "vlan protocol 802.1Q id 5"),
+            link("flannel.1", "", "vxlan id 1 fan-map srcport 0 0"),
+            link("veth-up@if3", "", "veth"),
+            link("tailscale0", "", "tun type tun pi off"),
+            link("wg0", "", "wireguard"),
+            link("vpnsuite0", "", "tun type tun pi off"),
+        ]
+        .concat();
+        let v4 = r#"[
+            {"dst":"default","gateway":"10.0.0.1","dev":"eth0"},
+            {"dst":"10.42.0.0/24","dev":"cni0","protocol":"kernel"},
+            {"dst":"10.42.1.0/24","gateway":"10.42.1.0","dev":"flannel.1","flags":["onlink"]},
+            {"dst":"default","gateway":"10.90.0.1","dev":"veth-up"},
+            {"dst":"100.64.0.9","dev":"tailscale0","table":"52"},
+            {"dst":"192.168.50.0/24","dev":"tailscale0","table":"52"},
+            {"dst":"203.0.113.0/24","dev":"tailscale0","table":"52"},
+            {"dst":"default","dev":"wg0","table":"51820"},
+            {"dst":"10.7.0.0/24","dev":"wg0","protocol":"157"},
+            {"dst":"10.0.0.0/8","dev":"vpnsuite0"},
+            {"type":"local","dst":"10.42.0.1","dev":"cni0","table":"local"}
+        ]"#;
+        let v6 = r#"[{"dst":"fd7a:115c:a1e0::1","dev":"tailscale0","table":"52"},
+            {"type":"multicast","dst":"ff00::/8","dev":"veth9","table":"local"}]"#;
+        let found = neighbors(&links, &[v4, v6], "vpnsuite0").unwrap();
+        assert_eq!(found.inside, ["veth9", "cni0", "virbr0", "flannel.1"]);
+        let routed: Vec<String> = found.routed.iter().map(|(n, d)| format!("{n} {d}")).collect();
+        assert_eq!(
+            routed,
+            ["100.64.0.9/32 tailscale0", "192.168.50.0/24 tailscale0", "fd7a:115c:a1e0::1/128 tailscale0"]
+        );
+        assert!(neighbors(&links, &["[{"], "vpnsuite0").is_err());
     }
 
     #[test]
