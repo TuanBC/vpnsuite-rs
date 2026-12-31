@@ -29,10 +29,10 @@ Choose the number by what changes for users: `0.1.1` for fixes, `0.2.0` for new 
 
 ## Without GitHub Actions
 
+`scripts/ci.sh` does everything the workflows do, on your computer and for free, and leaves the files in `dist/release`:
+
 ```bash
-scripts/security-scan.sh
-scripts/package.sh            # or: scripts/package.sh nightly
-sudo tests/integration.sh
+scripts/ci.sh
 gh release create v0.2.0 --verify-tag --draft --generate-notes dist/release/*
 ```
 
@@ -47,6 +47,13 @@ Look at the draft on GitHub, then publish it there.
 - **No caches in packaging**, so that a poisoned cache cannot reach a release.
 - **The tested files are the released files.** The package is built first and the tests run on those programs.
 - **`~` and `+` in versions** make `apt` sort a nightly below the release it leads up to and above the one it follows.
+
+## What it costs
+
+Nothing, within limits. Every tool is free and open source. GitHub's own machines are free without limit for public
+repositories. A private one has a monthly allowance of minutes, after which jobs stop until the next month, or cost money if
+a payment method and budget are set. To save minutes, the workflows run only for pull requests, `main`, tags and changed
+nightlies.
 
 ## Settings to turn on, on GitHub
 

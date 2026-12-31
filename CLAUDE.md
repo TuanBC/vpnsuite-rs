@@ -28,8 +28,9 @@ group runs in private namespaces and never touches the host's network. If the ke
 `tests/vm.sh`; it boots a stock kernel in about 5 s (see its header). Engine build packages: `cmake ninja-build g++
 libasio-dev libssl-dev liblz4-dev libxxhash-dev libjsoncpp-dev`. Rust 1.95 or newer.
 
-Security checks: `scripts/security-scan.sh` (all source checks, as in CI) and `scripts/security-scan.sh binaries` after a
-release build. CI repeats them weekly. A finding is fixed; if it truly does not apply, the exception goes next to the code
+`scripts/ci.sh` runs the whole CI locally, `scripts/ci.sh quick` the part without packaging and end-to-end tests. Security
+checks alone: `scripts/security-scan.sh`, and `scripts/security-scan.sh binaries clang` after a build. CI uses only free and
+open-source tools: no paid services, no CodeQL, no attestations. A finding is fixed; if it truly does not apply, the exception goes next to the code
 with its reason. A scanner that covered nothing must fail, never pass.
 
 ## Rules that must hold
@@ -47,7 +48,8 @@ with its reason. A scanner that covered nothing must fail, never pass.
 - **Pause never ends the session** and never causes another sign-in.
 - **Helpers run without privileges** and give them up before they read any input.
 - **The daemon runs on one thread.** The engine is killed when the thread that spawned it ends.
-- **Only delete our own routes**: metric 57 or 58, protocol 157.
+- **Only delete our own routes**: metric 57 or 58, protocol 157 (Windows: protocol NETMGMT, and firewall
+  filters of our provider).
 
 ## Conventions
 

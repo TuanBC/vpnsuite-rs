@@ -22,7 +22,7 @@
 //           {"t":"exit","error":bool,"message":..}
 
 // Must come before any other openvpn/ include, as in the core's own client.
-#include <client/ovpncli.cpp>
+#include <client/ovpncli.cpp> // NOLINT(bugprone-suspicious-include): the core is built this way
 
 #include <openvpn/common/jsonlib.hpp>
 #include <openvpn/tun/builder/capture.hpp>
@@ -36,6 +36,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 
 #include <fcntl.h>
@@ -90,6 +91,12 @@ void emit_exit(bool error, const std::string &message)
     m["error"] = error;
     m["message"] = message;
     emit(m);
+}
+
+// Unlike strerror(), safe with several threads.
+std::string last_error()
+{
+    return std::error_code(errno, std::generic_category()).message();
 }
 
 // Requests that block a core callback until the daemon answers.
@@ -300,7 +307,7 @@ int open_tun(const char *dev)
     const int fd = ::open("/dev/net/tun", O_RDWR | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0)
     {
-        emit_exit(true, std::string("cannot open /dev/net/tun: ") + std::strerror(errno));
+        emit_exit(true, std::string("cannot open /dev/net/tun: ") + last_error());
         return -1;
     }
     struct ifreq ifr = {};
@@ -308,7 +315,7 @@ int open_tun(const char *dev)
     std::strncpy(ifr.ifr_name, dev, IFNAMSIZ - 1);
     if (::ioctl(fd, TUNSETIFF, &ifr) < 0)
     {
-        emit_exit(true, std::string("cannot create ") + dev + ": " + std::strerror(errno));
+        emit_exit(true, std::string("cannot create ") + dev + ": " + last_error());
         ::close(fd);
         return -1;
     }
@@ -452,7 +459,9 @@ int run(const std::string &dev, int tun_fd)
 
 } // namespace
 
-int main(int argc, char *argv[])
+namespace {
+
+int start(int argc, char *argv[])
 {
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0)
     {
@@ -467,13 +476,14 @@ int main(int argc, char *argv[])
                   << "Started by vpn-daemon; speaks JSON lines on stdin and stdout.\n";
         return 2;
     }
-    std::signal(SIGPIPE, SIG_IGN);
+    if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+        return 1;
     const int tun_fd = open_tun(argv[1]);
     if (tun_fd < 0)
         return 1;
     if (const char *step = drop_privileges(argv[2], argv[3]))
     {
-        emit_exit(true, std::string("cannot give up root privileges: ") + step + ": " + std::strerror(errno));
+        emit_exit(true, std::string("cannot give up root privileges: ") + step + ": " + last_error());
         return 1;
     }
     // Changing the user resets both of these. Die with the daemon, even if it is
@@ -481,4 +491,26 @@ int main(int argc, char *argv[])
     ::prctl(PR_SET_PDEATHSIG, SIGKILL);
     ::prctl(PR_SET_DUMPABLE, 0); // holds credentials: no core dumps or ptrace
     return run(argv[1], tun_fd);
+}
+
+} // namespace
+
+int main(int argc, char *argv[])
+{
+    try
+    {
+        return start(argc, argv);
+    }
+    catch (const std::exception &e)
+    {
+        // The daemon expects a last message; without one it can only guess.
+        (void)std::fputs("{\"t\":\"exit\",\"error\":true,\"message\":\"internal error\"}\n", stdout);
+        (void)std::fputs(e.what(), stderr);
+    }
+    catch (...)
+    {
+        (void)std::fputs("unknown exception\n", stderr);
+    }
+    (void)std::fflush(nullptr);
+    _exit(1); // other threads may still use what a normal exit would destroy
 }

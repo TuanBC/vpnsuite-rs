@@ -51,7 +51,8 @@ restores the network.
 | **M3** Slint UI: four views, tray, `AboutSlint` | **done** on Linux. The file dialogs (import, export) are not tested: they need a desktop portal |
 | **M4** Packages, soak tests | `.deb` **done**, tested as a sandboxed service under systemd. Wi-Fi/LAN switch, forced kill and 200 pause/resume cycles pass. **Open:** a soak test over days, other distributions |
 | VPN Gate | Tested against SoftEther, the server software VPN Gate runs, with an original VPN Gate client certificate. All 97 profiles listed on 2026-12-31 import. **Open:** a session with a public server; the cloud container only lets web traffic out |
-| Windows: service, named pipe, routes, DNS, engine | **open**; `vpnctl` and `vpn-gui` compile. Needs a real Windows machine to verify |
+| Windows: routes, DNS, IPv6 guard, firewall filters | **built**: compiles, and its logic has tests, but it has never run on Windows. Needs Windows 10 2004 or newer |
+| Windows: service, named pipe, engines, installer | in progress |
 
 Known gaps: the UI uses about 30 MB of memory, above the 9–17 MB goal. One-time codes, browser sign-in, proxies, tap and
 PKCS#12 are not supported.
@@ -60,7 +61,8 @@ PKCS#12 are not supported.
 
 `scripts/security-scan.sh` runs the same checks locally and in CI, on every push and weekly: Semgrep (public rules plus
 `.semgrep/rules.yml` for this project's own), Trivy, cargo-deny, gitleaks, zizmor, cppcheck, ShellCheck, and searches for
-binaries, invisible characters and unsafe downloads. CodeQL runs on GitHub only. Actions are pinned to commits, scanners to
+binaries, invisible characters and unsafe downloads. Clang's static analyzer checks the engine. All of them are free and
+open source, and `scripts/ci.sh` runs everything without GitHub. Actions are pinned to commits, scanners to
 checksums. Every check was tried against a planted problem.
 
 **Attack review (2026-12-31).** An independent review attacked the code with proofs of concept and about 27 million fuzzing

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
 
 permissions: {}
@@ -30,4 +30,4 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test --locked -p vpnsuite-protocol -p vpnctl -p vpn-gui
+      - run: cargo test --locked -p vpnsuite-protocol -p vpnsuite-core-net -p vpnctl -p vpn-gui
