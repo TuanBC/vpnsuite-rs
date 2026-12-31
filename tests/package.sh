@@ -41,9 +41,17 @@ check "the old version runs ($old_version)" systemctl is-active vpnsuite
 cp /run/ovpn-lab/profiles/full.ovpn /tmp/kept.ovpn
 check "  with a profile" vpnctl import /tmp/kept.ovpn
 check "  and connected" bash -c 'echo test | vpnctl connect kept -u test --password-stdin'
+pid="$(systemctl show -p MainPID --value vpnsuite)"
 check "upgrade to $new_version" dpkg -i "$new"
 check "  the new version is installed" bash -c "[[ \$(dpkg-query -W -f='\${Version}' vpnsuite) == '$new_version' ]]"
-check "  the service was restarted and runs" bash -c 'for i in {1..50}; do vpnctl status 2>/dev/null | grep -q Disconnected && exit; sleep 0.1; done; exit 1'
+# It protects the traffic, so the upgrade leaves it running.
+check "  the service is not restarted while connected" bash -c "[[ \$(systemctl show -p MainPID --value vpnsuite) == $pid ]]"
+check "  and the tunnel stays" sees '10.8.0.*'
+check "  and the packet filter" nft list table inet vpnsuite
+check "disconnect" vpnctl disconnect
+check "installing again while disconnected" dpkg -i "$new"
+check "  restarts the service" bash -c "[[ \$(systemctl show -p MainPID --value vpnsuite) != $pid ]]"
+check "  which runs" bash -c 'for i in {1..50}; do vpnctl status 2>/dev/null | grep -q Disconnected && exit; sleep 0.1; done; exit 1'
 check "  the profile is kept" bash -c 'vpnctl profiles | grep -q kept'
 check "  the network is as before" sees 10.90.9.2
 check "  none of our routes are left" bash -c '[[ -z $(ip route show proto 157; ip -6 route show proto 157) ]]'
