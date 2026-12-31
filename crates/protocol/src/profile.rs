@@ -1106,3 +1106,7 @@ mod tests {
         assert!(!parse("").0.needs_credentials());
     }
 }
+
+#[cfg(test)]
+#[path = "profile_properties.rs"]
+mod properties;

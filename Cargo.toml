@@ -34,6 +34,7 @@ clap_mangen = "0.3"
 ipnet = { version = "2", features = ["serde"] }
 keyring = { version = "3", default-features = false }
 libc = "0.2"
+proptest = { version = "1", default-features = false, features = ["std"] }
 rustix = { version = "1", features = ["fs", "process", "termios", "thread", "time"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 serde = { version = "1", features = ["derive"] }
