@@ -75,7 +75,7 @@ jobs:
           tag="nightly-$(date -u +%Y%m%d)-${GITHUB_SHA:0:7}"
           gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
             --title "Nightly $(date -u +%Y-%m-%d)" \
-            --notes "Automatic build of ${GITHUB_SHA:0:7}. The Linux package passed the tests, but nobody has tried it yet. The Windows files have never been tried on Windows." release/*
+            --notes "Automatic build of ${GITHUB_SHA:0:7}. The files passed the automatic tests on Linux and Windows, but nobody has tried them yet." release/*
           gh release edit "$tag" --draft=false
       - name: Delete old nightlies
         run: |

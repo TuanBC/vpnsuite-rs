@@ -55,63 +55,75 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
-  # Cross-compiled, so it needs none of the more expensive Windows machines. The
-  # Windows job of the CI tests a build of its own.
   windows:
-    name: Windows files
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
     permissions:
       contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      INNO_SETUP: https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe
+      INNO_SETUP_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
+      TARGET: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - name: Install packages
+          fetch-depth: 0 # tags decide the version of a nightly
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: packaging/windows/fetch-parts.sh
+      # Early, because it is quick. The directory must not be called like the file
+      # without ".exe": Git's shell takes one for the other.
+      - name: Install Inno Setup
         run: |
-          sudo dpkg --add-architecture i386
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build g++-mingw-w64-x86-64-posix pkg-config libfontconfig1-dev \
-            wine wine32:i386 wine64 xvfb xauth zip unzip jq
-      - name: Install Rust
+          curl -fsSL --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/inno.exe" "$INNO_SETUP"
+          echo "$INNO_SETUP_SHA256 *$RUNNER_TEMP/inno.exe" | sha256sum -c -
+          dir="$(cygpath -w "$RUNNER_TEMP")"
+          MSYS_NO_PATHCONV=1 "$RUNNER_TEMP/inno.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER \
+              "/DIR=$dir\\inno-setup" "/LOG=$dir\\inno.log" || { tail -40 "$RUNNER_TEMP/inno.log"; exit 1; }
+          test -f "$RUNNER_TEMP/inno-setup/ISCC.exe"
+      - run: scripts/fetch-openvpn3-core.sh
+      - name: Build the OpenVPN engine with MSVC
         run: |
-          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
-          rustup default stable
+          cmake -S engine -B engine/build/windows -A x64 \
+              -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
+              -DVCPKG_TARGET_TRIPLET=x64-windows-engine \
+              -DVCPKG_OVERLAY_TRIPLETS="$PWD/engine/cmake/triplets" \
+              -DVCPKG_OVERLAY_PORTS="$PWD/engine/third_party/openvpn3-core/deps/vcpkg-ports" \
+              -DPKG_CONFIG_EXECUTABLE="$PWD/engine/build/windows/vcpkg_installed/x64-windows/tools/pkgconf/pkgconf.exe"
+          cmake --build engine/build/windows --config Release
+          engine/build/windows/Release/ovpn3-engine.exe --version
+      # The next steps do not depend on each other. One run should show every problem.
+      - run: cargo clippy --locked --workspace --all-targets --target "$TARGET" -- -D warnings
+        if: ${{ !cancelled() }}
+      - run: cargo test --locked --workspace --target "$TARGET"
+        if: ${{ !cancelled() }}
+      # Not full_tunnel_on_a_spare_adapter: it needs an adapter that nothing uses, and
+      # blocks the connection that this job depends on. Run it by hand.
+      - name: Test routes, DNS and the firewall on this machine
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vpnsuite-core-net --test windows_live --target "$TARGET" -- --ignored --test-threads=1 --nocapture --skip full_tunnel_on_a_spare_adapter
       - name: Build the installer and the portable version
-        run: |
-          scripts/fetch-openvpn3-core.sh
-          scripts/package-windows.sh $CHANNEL
+        id: files
+        if: ${{ !cancelled() }}
+        run: INNO_SETUP_DIR="$RUNNER_TEMP/inno-setup" scripts/package-windows.sh $CHANNEL
         env:
           CHANNEL: ${{ inputs.nightly && 'nightly' || '' }}
+      # The very files that people download.
+      - name: Install, use and remove it
+        if: ${{ !cancelled() && steps.files.outcome == 'success' }}
+        shell: pwsh
+        run: tests/windows-package.ps1 (Get-ChildItem dist/release-windows/*-setup.exe).FullName
+      - name: Use the portable version
+        if: ${{ !cancelled() && steps.files.outcome == 'success' }}
+        shell: pwsh
+        run: tests/windows-portable.ps1 (Get-ChildItem dist/release-windows/*-portable.zip).FullName
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows
           path: dist/release-windows
           if-no-files-found: error
           retention-days: 5
-
-  # The very files that people download, on a real Windows.
-  windows-test:
-    name: Windows files on Windows
-    needs: windows
-    runs-on: windows-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows
-          path: files
-      - name: Install, use and remove it
-        shell: pwsh
-        run: tests/windows-package.ps1 (Get-ChildItem files/*-setup.exe).FullName
-      - name: Use the portable version
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: tests/windows-portable.ps1 (Get-ChildItem files/*-portable.zip).FullName

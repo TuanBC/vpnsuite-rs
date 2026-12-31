@@ -10,13 +10,13 @@ signed in, so resuming takes milliseconds and never asks for your password. Paus
 - Full tunnels cover DNS, and block IPv6 when the VPN cannot carry it. `vpnctl leak-check` shows where traffic goes.
 - After a crash or `kill -9`, routes and DNS are restored when the service restarts.
 
-**Status:** Linux works. The Windows version is written and compiles, but has never run on Windows.
+**Status:** Linux works. The Windows version is tested by the CI on a real Windows, but not yet with a VPN server.
 
-## Windows (not tried on a real computer yet)
+## Windows (experimental)
 
 There is an installer and a portable version, which needs no installation but administrator rights at every start. The
-installer is the better choice: only then does the part that talks to VPN servers give up its rights. To build both, run
-`scripts/package-windows.sh` on Linux.
+installer is the better choice: only then does the part that talks to VPN servers give up its rights. The CI builds both
+on Windows, see `.github/workflows/package.yml`.
 
 ## Install on Ubuntu 24.04
 

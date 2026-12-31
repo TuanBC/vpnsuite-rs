@@ -41,7 +41,8 @@ gh release create v0.2.0 --verify-tag --draft --generate-notes dist/release/*
 
 Look at the draft on GitHub, then publish it there.
 
-The Windows files: `scripts/package-windows.sh`, on Linux, into `dist/release-windows`. They are not signed, so Windows warns
+The Windows files: `scripts/package-windows.sh`, only on Windows, into `dist/release-windows`. Programs
+cross-compiled on Linux crashed there. They are not signed, so Windows warns
 about an unknown publisher; that takes a code-signing certificate.
 
 ## Why it works this way

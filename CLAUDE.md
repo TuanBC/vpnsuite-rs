@@ -19,7 +19,7 @@ tests/integration.sh network                  # one group: basics, package, paus
 scripts/build-engine-windows.sh                # ovpn3-engine.exe with MinGW
 tests/windows-engine/run.sh                    # root; runs it under Wine with a stand-in for wintun.dll
 packaging/linux/build-deb.sh                  # dist/vpnsuite_*.deb
-scripts/package-windows.sh                    # installer and portable ZIP, in dist/release-windows; needs Wine
+scripts/package-windows.sh                    # only on Windows (CI does it): installer and portable ZIP
 scripts/package.sh                            # all files of a release, in dist/release
 KERNEL_DIR=... tests/vm.sh tests/integration.sh ipv6                                         # IPv6 in a VM
 KERNEL_DIR=... tests/vm.sh tests/integration.sh wireguard                                    # and WG_DRIVER=userspace
