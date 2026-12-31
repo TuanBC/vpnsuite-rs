@@ -10,6 +10,7 @@
 # Prerequisites: cargo build --release --workspace; dpkg-deb.
 
 set -eu
+umask 022 # the modes of the directories in the package must not depend on the builder
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 REPO_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/../.." && pwd)
@@ -87,7 +88,7 @@ install -D -m 0644 "$SCRIPT_DIR/examples/$PKG-connect@.service" "$STAGE/usr/shar
 chmod 0644 "$STAGE/usr/share/doc/$PKG/copyright"
 # Debian wants a changelog of its own form; ours comes with it.
 printf '%s (%s) stable; urgency=medium\n\n  * See CHANGELOG.md.gz.\n\n -- The vpnsuite authors <root@localhost>  %s\n' \
-    "$PKG" "$VERSION" "$(date -R)" | gzip -9n >"$STAGE/usr/share/doc/$PKG/changelog.gz"
+    "$PKG" "$VERSION" "$(date -u -R ${SOURCE_DATE_EPOCH:+-d "@$SOURCE_DATE_EPOCH"})" | gzip -9n >"$STAGE/usr/share/doc/$PKG/changelog.gz"
 gzip -9nc "$REPO_DIR/CHANGELOG.md" >"$STAGE/usr/share/doc/$PKG/CHANGELOG.md.gz"
 chmod 0644 "$STAGE/usr/share/doc/$PKG/changelog.gz" "$STAGE/usr/share/doc/$PKG/CHANGELOG.md.gz"
 install -m 0644 "$SCRIPT_DIR/$PKG.lintian-overrides" "$STAGE/usr/share/lintian/overrides/$PKG"

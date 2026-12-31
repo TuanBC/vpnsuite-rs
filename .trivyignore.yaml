@@ -1,0 +1,8 @@
+# Exceptions for scripts/security-scan.sh trivy, each for one file, with its reason.
+misconfigurations:
+  - id: DS-0002
+    paths: [tests/rpm/Dockerfile]
+    statement: A throwaway machine for the package tests; systemd and the network tests need root.
+  - id: DS-0026
+    paths: [tests/rpm/Dockerfile]
+    statement: It serves nothing, so there is no health to check.

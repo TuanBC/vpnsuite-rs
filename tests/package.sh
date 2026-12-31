@@ -101,6 +101,18 @@ vpnctl resume >/dev/null
 check "resume: tunnel" sees '10.8.0.*'
 check "  tunnel DNS" resolves 10.8.0.1
 vpnctl disconnect >/dev/null
+# The example unit of docs/HEADLESS.md, set up as written there.
+install -d -m 700 /etc/vpnsuite-secrets
+(umask 077 && echo test >/etc/vpnsuite-secrets/full)
+echo VPN_USERNAME=test >/etc/vpnsuite-secrets/full.env
+# From the package, like the notices above: documentation may not be unpacked.
+dpkg-deb --fsys-tarfile "$new" | tar -xO './usr/share/doc/vpnsuite/examples/vpnsuite-connect@.service' \
+    >'/etc/systemd/system/vpnsuite-connect@.service'
+systemctl daemon-reload
+check "the example unit connects without anybody there" systemctl start vpnsuite-connect@full
+check "  traffic uses the tunnel" sees '10.8.0.*'
+check "  stopping it leaves the connection" bash -c 'systemctl stop vpnsuite-connect@full && vpnctl status | grep -q ^Connected'
+vpnctl disconnect >/dev/null
 check "WireGuard connects" bash -c 'vpnctl import /run/ovpn-lab/profiles/wg.conf 2>/dev/null && vpnctl connect wg'
 check "  traffic uses the tunnel" sees 10.8.4.2
 check "  DNS uses the tunnel" resolves 10.8.0.1

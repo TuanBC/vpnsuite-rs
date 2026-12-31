@@ -32,6 +32,10 @@ sudo apt install ./vpnsuite_*_amd64.deb
 sudo usermod -aG vpnsuite "$USER"   # who may control the VPN; sign out and in again
 ```
 
+**64-bit ARM (Ubuntu 24.04) and Fedora, experimental:** the CI installs and tests them, but nobody has used them on a
+real desktop. Take `*_arm64.deb` with `SHA256SUMS-arm64`, or `*.rpm` with `SHA256SUMS-fedora` and
+`sudo dnf install ./vpnsuite-*.rpm`.
+
 **Windows 10 (version 2004) or newer, experimental:** the CI tests the installer and the portable version on
 Windows, but not yet with a VPN server. Prefer the installer: in the portable version, the part that talks to VPN
 servers keeps administrator rights. The files are not signed, so Windows warns about an unknown publisher.

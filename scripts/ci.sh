@@ -31,6 +31,9 @@ else
     left_out+=("the Windows code: rustup target add x86_64-pc-windows-gnu")
 fi
 step scripts/security-scan.sh
+if [[ "${1:-}" != quick && "$(uname -m)" == x86_64 ]]; then
+    step scripts/coverage.sh
+fi
 if [[ "${1:-}" != quick ]]; then
     msrv="$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)"
     step rustup toolchain install "$msrv" --profile minimal
@@ -50,7 +53,7 @@ if [[ "${1:-}" != quick ]]; then
     if [[ -n "${KERNEL_DIR:-}" ]]; then
         if gh auth status >/dev/null 2>&1; then
             rm -rf dist/previous
-            step scripts/previous-release.sh dist/previous '*.deb'
+            step scripts/previous-release.sh dist/previous '*_amd64.deb'
         else
             left_out+=("the upgrade from the last release: log in with gh")
         fi
@@ -64,6 +67,17 @@ if [[ "${1:-}" != quick ]]; then
         step sudo tests/windows-engine/run.sh
     else
         left_out+=("the Windows engine under Wine: install wine and g++-mingw-w64-x86-64-posix")
+    fi
+    left_out+=("the .deb for ARM: only the CI has such a machine")
+    # Last, because it builds into dist/release too: that one is put aside.
+    if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+        rm -rf dist/release-ubuntu dist/release-fedora
+        mv dist/release dist/release-ubuntu
+        step tests/rpm/run.sh
+        mv dist/release dist/release-fedora
+        mv dist/release-ubuntu dist/release
+    else
+        left_out+=("the .rpm on Fedora: start Docker")
     fi
 fi
 echo

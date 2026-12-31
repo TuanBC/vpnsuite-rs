@@ -421,6 +421,12 @@ test_blocked() {
     check "  through the tunnel" in_tunnel
 
     crash_engine
+    check "reconnect takes up the ended connection" bash -c "echo test | ip netns exec ovl-client '$bin/vpnctl' reconnect -u test --password-stdin"
+    check "  through the tunnel" in_tunnel
+    check "  and refuses while it is up" bash -c "! echo test | ip netns exec ovl-client '$bin/vpnctl' reconnect -u test --password-stdin 2>/dev/null"
+    check "  which stays up" in_tunnel
+
+    crash_engine
     check "another profile connects from blocked" connect split
     check "  its networks use the tunnel" bash -c "[[ '$(web)' == 10.8.2.* ]]"
     check "  disconnect restores everything" ctl disconnect
