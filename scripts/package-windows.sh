@@ -42,6 +42,9 @@ for program in "$programs"/{vpn-daemon,vpnctl,vpn-gui}.exe "$engine"; do
     fi
 done
 
+# The hardening of .cargo/config.toml and engine/CMakeLists.txt.
+python scripts/check-pe.py "$programs"/{vpn-daemon,vpnctl,vpn-gui}.exe "$engine"
+
 portable="$out/$name-portable"
 mkdir "$portable"
 cp "$programs"/{vpn-daemon,vpnctl,vpn-gui}.exe "$engine" "$portable"
