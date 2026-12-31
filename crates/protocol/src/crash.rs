@@ -63,11 +63,15 @@ fn write(dir: &Path, program: &str, info: &PanicHookInfo<'_>) -> std::io::Result
         text.truncate(end);
     }
     std::fs::create_dir_all(dir)?;
+    // Always a new file: `sudo vpnctl` writes in the user's own directory, where a
+    // link could stand in the record's place and point anywhere.
+    let path = record(dir, program);
+    let _ = std::fs::remove_file(&path);
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(record(dir, program))?.write_all(text.as_bytes())
+    options.open(path)?.write_all(text.as_bytes())
 }
 
 /// If `program` crashed since this was last asked: the line that says where,
@@ -98,6 +102,18 @@ mod tests {
         assert!(line.starts_with("test ") && line.contains("crashed at"), "{line}");
         assert!(std::fs::read_to_string(file).unwrap().contains("forced for the test"));
         assert_eq!(take_new(&dir, "test"), None);
+        // A link in the record's place is replaced, not written through.
+        #[cfg(unix)]
+        {
+            let other = dir.join("other");
+            std::fs::write(&other, "untouched").unwrap();
+            std::os::unix::fs::symlink(&other, record(&dir, "test")).unwrap();
+            install("test", dir.clone());
+            let _ = std::thread::spawn(|| panic!("again")).join();
+            drop(std::panic::take_hook());
+            assert_eq!(std::fs::read_to_string(other).unwrap(), "untouched");
+            assert!(std::fs::read_to_string(record(&dir, "test")).unwrap().contains("again"));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
