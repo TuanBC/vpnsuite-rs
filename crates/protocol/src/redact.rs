@@ -40,6 +40,10 @@ const EXTENSIONS: &[&str] = &[
     "p12", "pem", "rs", "service", "slice", "so", "sock", "socket", "sys", "target", "timer", "toml", "txt",
 ];
 
+/// Of those, the ones under which a country also gives out names: with three
+/// parts or more, such a word is taken for a host.
+const COUNTRIES: &[&str] = &["md", "rs", "so"];
+
 #[derive(Default)]
 pub struct Redactor {
     /// Names to look for, in lower case, with what kind of name each is.
@@ -199,6 +203,15 @@ impl Redactor {
         if let Some(replaced) = self.address(token) {
             return Some(replaced);
         }
+        // A range of addresses, as the packet filter prints them.
+        if let Some((from, to)) = token.split_once('-')
+            && from.parse::<IpAddr>().is_ok()
+            && to.parse::<IpAddr>().is_ok()
+        {
+            let from = self.address(from).unwrap_or_else(|| from.to_owned());
+            let to = self.address(to).unwrap_or_else(|| to.to_owned());
+            return Some(format!("{from}-{to}"));
+        }
         // "address:port", and "key:value" as in "remote:host".
         if token.contains(':') {
             let mut changed = false;
@@ -251,7 +264,10 @@ impl Redactor {
         let label = |l: &&str| !l.is_empty() && l.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));
         let top = last.chars().count() >= 2 && (last.chars().all(char::is_alphabetic) || last.starts_with("xn--"));
         let host = labels.len() >= 2 && labels.iter().all(label) && top;
-        (host && !EXTENSIONS.contains(&last.to_ascii_lowercase().as_str())).then(|| self.placeholder("host", token))
+        let ending = last.to_ascii_lowercase();
+        let file =
+            EXTENSIONS.contains(&ending.as_str()) && (labels.len() == 2 || !COUNTRIES.contains(&ending.as_str()));
+        (host && !file).then(|| self.placeholder("host", token))
     }
 }
 
@@ -358,6 +374,12 @@ mail alice@acme-corp.example from ALICE-PC
         assert_eq!(out.matches("<private-ip-2>").count() + out.matches("<private-ip-1>").count(), 3, "{out}");
         assert!(out.contains("/home/<user-") && out.contains("/vpn/office.ovpn"), "{out}");
         assert_eq!(out.lines().count(), log.lines().count());
+    }
+
+    #[test]
+    fn country_endings_and_address_ranges_are_not_overlooked() {
+        let out = Redactor::default().redact("vpn.initech.rs gw.initech.md elements { 203.0.113.1-203.0.113.9 }");
+        assert_eq!(out, "<host-1> <host-2> elements { <public-ip-1>-<public-ip-2> }");
     }
 
     #[test]
