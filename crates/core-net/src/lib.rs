@@ -14,6 +14,8 @@ mod linux;
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod windows_filter;
 /// Decisions of the Windows backend, free of system calls so that they are
 /// tested on every platform.
 #[cfg(any(windows, test))]

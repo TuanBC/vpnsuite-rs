@@ -10,11 +10,13 @@
 //! so neither survives a restart of Windows. With Fast Startup, shutting down is
 //! not a restart; then the journal takes care of them as after a crash.
 //!
-//! Known limit: Windows looks up routes per source address (the strong host
-//! model). A program that binds to the address of a physical adapter, and a
-//! connection opened before the tunnel, therefore bypass the tunnel's routes.
-//! Closing that gap needs packet filters, not routes.
+//! Routes alone cannot keep traffic in the tunnel, because Windows chooses only
+//! among the routes of one adapter once a program is bound to its address (the
+//! strong host model). [`fence`] derives firewall filters from our routes that
+//! close this gap. The routes that refuse traffic are still needed: they also
+//! apply to traffic forwarded for virtual machines, which those filters never see.
 
+use crate::windows_filter;
 use crate::windows_logic::*;
 use crate::{
     AdapterDns, Backend, DnsBackup, DnsConfig, DnsServer, Egress, KernelRoute, ProcessRef, Route, Target, TunnelConfig,
@@ -44,8 +46,6 @@ use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::core::{BOOL, GUID, PCWSTR};
 
-/// With the lowest metric, the tunnel's DNS servers and routes come first.
-const INTERFACE_METRIC: u32 = 1;
 const INFINITE_LIFETIME: u32 = u32::MAX;
 /// A new adapter takes a moment to appear in the IP stack.
 const ADAPTER_WAIT: Duration = Duration::from_secs(2);
@@ -59,6 +59,8 @@ const LOCAL_TABLE: &str = r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameter
 pub struct WindowsBackend {
     tunnel: Option<Tunnel>,
     dns: Option<ActiveDns>,
+    /// Routes of others that do the work of ours.
+    borrowed: Vec<RouteKey>,
 }
 
 /// DNS changes that are, or may be, in effect.
@@ -69,7 +71,7 @@ struct ActiveDns {
     rules: Vec<Rule>,
 }
 
-fn check(code: WIN32_ERROR) -> std::io::Result<()> {
+pub(crate) fn check(code: WIN32_ERROR) -> std::io::Result<()> {
     if code == NO_ERROR { Ok(()) } else { Err(std::io::Error::from_raw_os_error(code as i32)) }
 }
 
@@ -134,6 +136,7 @@ fn interface_table(ipv6: bool) -> Result<Vec<MIB_IPINTERFACE_ROW>> {
 fn interfaces(ipv6: bool) -> Result<Vec<Interface>> {
     let convert = |r: MIB_IPINTERFACE_ROW| Interface {
         luid: luid_of(&r.InterfaceLuid),
+        ipv6,
         metric: r.Metric,
         connected: r.Connected,
     };
@@ -151,15 +154,17 @@ fn simplify(table: &[MIB_IPFORWARD_ROW2]) -> Result<Vec<Row>> {
     table.iter().map(|r| convert(r).context("the routing table has an unreadable entry")).collect()
 }
 
+/// Carries on after errors.
 fn delete_rows(table: &[MIB_IPFORWARD_ROW2], indexes: &[usize]) -> Result<()> {
+    let mut errors = Vec::new();
     for &i in indexes {
         // SAFETY: the row is a valid copy from the system's own table.
         match unsafe { DeleteIpForwardEntry2(&table[i]) } {
             ERROR_NOT_FOUND | ERROR_FILE_NOT_FOUND => {} // gone in the meantime
-            code => check(code).context("cannot delete a route")?,
+            code => errors.extend(check(code).context("cannot delete a route").err()),
         }
     }
-    Ok(())
+    combine(errors)
 }
 
 /// `None` if there is no such interface.
@@ -665,13 +670,55 @@ fn from_socket_address(address: &SOCKET_ADDRESS) -> Option<IpAddr> {
     decode_address(&raw)
 }
 
+/// Routes and interfaces of both protocols. `rows` and `table` share their indexes.
+struct System {
+    table: Vec<MIB_IPFORWARD_ROW2>,
+    rows: Vec<Row>,
+    interfaces: Vec<Interface>,
+}
+
+impl System {
+    fn read() -> Result<Self> {
+        let table = [route_table(false)?, route_table(true)?].concat();
+        let interfaces = [interfaces(false)?, interfaces(true)?].concat();
+        Ok(Self { rows: simplify(&table)?, table, interfaces })
+    }
+}
+
+fn create_row(row: &Row) -> Result<()> {
+    let mut new = MIB_IPFORWARD_ROW2::default();
+    // SAFETY: the call only fills in the row.
+    unsafe { InitializeIpForwardEntry(&mut new) };
+    new.InterfaceLuid = NET_LUID_LH { Value: row.key.luid };
+    new.DestinationPrefix.Prefix = to_sockaddr(row.key.dest.addr());
+    new.DestinationPrefix.PrefixLength = row.key.dest.prefix_len();
+    new.NextHop = to_sockaddr(row.key.next_hop);
+    new.Metric = row.metric;
+    new.Protocol = row.protocol;
+    // SAFETY: the row is completely initialized.
+    check(unsafe { CreateIpForwardEntry2(&new) }).with_context(|| format!("cannot add the route to {}", row.key.dest))
+}
+
+/// One error for many, since a batch carries on after a failure.
+fn combine(errors: Vec<anyhow::Error>) -> Result<()> {
+    if errors.is_empty() {
+        return Ok(());
+    }
+    bail!(errors.iter().map(|e| format!("{e:#}")).collect::<Vec<_>>().join("; "))
+}
+
 impl WindowsBackend {
-    fn key(&self, route: &Route) -> Result<RouteKey> {
+    fn fence(&self, rows: &[Row], interfaces: &[Interface]) -> Vec<Filter> {
+        fence(&with_borrowed(rows, &self.borrowed), interfaces)
+    }
+
+    fn key(&self, route: &Route, system: &System, luids: &mut HashMap<String, Option<u64>>) -> Result<RouteKey> {
         let dest = route.dest.trunc();
         let ipv6 = dest.addr().is_ipv6();
         let (luid, next_hop) = match &route.target {
             Target::Dev { dev, gateway } => {
-                let luid = find_interface(dev).with_context(|| format!("there is no network adapter \"{dev}\""))?;
+                let luid = *luids.entry(dev.clone()).or_insert_with(|| find_interface(dev));
+                let luid = luid.with_context(|| format!("there is no network adapter \"{dev}\""))?;
                 let hop = match self.tunnel.as_ref().filter(|t| t.dev == *dev) {
                     Some(tunnel) => tunnel_hop(tunnel, dest, *gateway)?,
                     None => gateway.unwrap_or(unspecified(ipv6)),
@@ -682,7 +729,7 @@ impl WindowsBackend {
             // interface never reach a network: it hands them back to this
             // computer, which drops them because the destination is not its own.
             Target::Unreachable => {
-                let loopback = interfaces(ipv6)?.into_iter().find(|i| is_loopback(i.luid));
+                let loopback = system.interfaces.iter().find(|i| is_loopback(i.luid) && i.ipv6 == ipv6);
                 (loopback.context("there is no loopback interface")?.luid, unspecified(ipv6))
             }
         };
@@ -693,7 +740,7 @@ impl WindowsBackend {
 fn configure_family(luid: u64, ipv6: bool, mtu: Option<u32>) -> Result<()> {
     let Some(mut row) = ip_interface(luid, ipv6)? else { return Ok(()) };
     row.UseAutomaticMetric = false;
-    row.Metric = INTERFACE_METRIC;
+    row.Metric = TUNNEL_METRIC; // so that its DNS servers and routes come first
     // Nothing on the other side answers these, and a server must not use them to
     // add routes or addresses behind our back.
     row.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
@@ -711,40 +758,66 @@ fn configure_family(luid: u64, ipv6: bool, mtu: Option<u32>) -> Result<()> {
 }
 
 impl Backend for WindowsBackend {
+    /// If the firewall filters do not match our routes any more, the refusing routes
+    /// are left out. They count as lost then, and `NetManager` puts both back.
     fn routes(&self, ipv6: bool) -> Result<Vec<KernelRoute>> {
+        let System { mut rows, interfaces, .. } = System::read()?;
+        if rows.iter().any(Row::guard) && !windows_filter::is_set(&self.fence(&rows, &interfaces))? {
+            rows.retain(|r| !r.guard());
+        }
+        rows.retain(|r| r.key.dest.addr().is_ipv6() == ipv6);
         let mut names: HashMap<u64, Option<String>> = HashMap::new();
         let name = |luid| names.entry(luid).or_insert_with(|| interface_name(luid)).clone();
-        Ok(kernel_routes(&simplify(&route_table(ipv6)?)?, &interfaces(ipv6)?, name))
+        Ok(kernel_routes(&with_borrowed(&rows, &self.borrowed), &interfaces, name))
     }
 
-    fn put_route(&mut self, route: &Route) -> Result<()> {
-        let key = self.key(route)?;
-        let ipv6 = key.dest.addr().is_ipv6();
-        let table = route_table(ipv6)?;
-        let put = plan_put(&simplify(&table)?, &interfaces(ipv6)?, &key)?;
-        if put.create {
-            let mut row = MIB_IPFORWARD_ROW2::default();
-            // SAFETY: the call only fills in the row.
-            unsafe { InitializeIpForwardEntry(&mut row) };
-            row.InterfaceLuid = NET_LUID_LH { Value: key.luid };
-            row.DestinationPrefix.Prefix = to_sockaddr(key.dest.addr());
-            row.DestinationPrefix.PrefixLength = key.dest.prefix_len();
-            row.NextHop = to_sockaddr(key.next_hop);
-            row.Metric = METRIC;
-            row.Protocol = PROTOCOL;
-            // SAFETY: the row is completely initialized.
-            check(unsafe { CreateIpForwardEntry2(&row) })
-                .with_context(|| format!("cannot add the route to {}", key.dest))?;
+    /// Filters first, so that traffic is blocked for a moment rather than open.
+    fn put_routes(&mut self, routes: &[Route]) -> Result<()> {
+        let system = System::read()?;
+        let mut luids = HashMap::new();
+        let (mut create, mut stale, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+        for route in routes {
+            let plan = self.key(route, &system, &mut luids).and_then(|key| {
+                let put = plan_put(&system.rows, &system.interfaces, &key)?;
+                Ok((key, put))
+            });
+            match plan {
+                Ok((key, put)) => {
+                    stale.extend(put.stale);
+                    if put.create {
+                        create.push(Row { key, metric: metric_for(&key), protocol: PROTOCOL });
+                    } else if put.borrowed && !self.borrowed.contains(&key) {
+                        self.borrowed.push(key);
+                    }
+                }
+                Err(e) => errors.push(e),
+            }
         }
+        let mut after: Vec<Row> = Vec::new();
+        after.extend(system.rows.iter().enumerate().filter(|(i, _)| !stale.contains(i)).map(|(_, r)| *r));
+        after.extend(&create);
+        windows_filter::set(&self.fence(&after, &system.interfaces))?;
+        errors.extend(create.iter().filter_map(|row| create_row(row).err()));
         // Only now, so that there is no moment without a route.
-        delete_rows(&table, &put.stale)
+        errors.extend(delete_rows(&system.table, &stale).err());
+        combine(errors)
     }
 
-    /// Finds the route by destination and mark, not by interface: the adapter
-    /// may have been renamed since, or the route moved just before a crash.
-    fn del_route(&mut self, route: &Route) -> Result<()> {
-        let table = route_table(route.dest.addr().is_ipv6())?;
-        delete_rows(&table, &ours_to(&simplify(&table)?, route.dest.trunc(), None))
+    /// Finds routes by destination and mark, not by interface: the adapter may have
+    /// been renamed since, or the route moved just before a crash.
+    fn del_routes(&mut self, routes: &[Route]) -> Result<()> {
+        let system = System::read()?;
+        let mut gone = Vec::new();
+        for route in routes {
+            let (dest, guard) = (route.dest.trunc(), route.target == Target::Unreachable);
+            gone.extend(ours_to(&system.rows, dest, guard, None));
+            self.borrowed.retain(|k| k.dest != dest || is_loopback(k.luid) != guard);
+        }
+        let mut errors: Vec<anyhow::Error> = delete_rows(&system.table, &gone).err().into_iter().collect();
+        // Also without any routes to delete: a crash can leave filters alone behind.
+        let after = System::read()?;
+        errors.extend(windows_filter::set(&self.fence(&after.rows, &after.interfaces)).err());
+        combine(errors)
     }
 
     fn create_wireguard(&mut self, _: &str) -> Result<()> {

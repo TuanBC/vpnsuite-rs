@@ -8,7 +8,10 @@
 //!
 //! Do not run them while VPN Suite or another VPN is connected, or over a remote
 //! session that you cannot afford to lose. The addresses belong to the ranges
-//! reserved for documentation, so no real traffic is affected.
+//! reserved for documentation, so no real traffic is affected. The exception are
+//! the firewall tests, which must see an answer: they send DNS queries for
+//! `example.com` to 1.1.1.1, or to the server in `VPNSUITE_TEST_SERVER`. It must be
+//! an IPv4 DNS server outside the local network.
 //!
 //! `full_tunnel_on_a_spare_adapter` needs the name of an adapter that nothing uses,
 //! such as the "Microsoft KM-TEST Loopback Adapter" from "Add legacy hardware", in
@@ -19,7 +22,7 @@
 //! account (`psexec -s`), because only that may announce a change of policy.
 #![cfg(windows)]
 
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -89,9 +92,9 @@ impl<F: FnMut()> Drop for Undo<F> {
     }
 }
 
-fn undo_route(route: &Route) -> Undo<impl FnMut() + use<>> {
-    let route = route.clone();
-    Undo(move || println!("cleanup: {:?}", SystemBackend::default().del_route(&route)))
+fn undo_routes(routes: &[Route]) -> Undo<impl FnMut() + use<>> {
+    let routes = routes.to_vec();
+    Undo(move || println!("cleanup: {:?}", SystemBackend::default().del_routes(&routes)))
 }
 
 #[test]
@@ -103,11 +106,11 @@ fn a_route_can_be_added_listed_and_deleted() {
     assert!(before.iter().all(|r| !r.3), "a route that looks like ours is already here: {before:?}");
     let (dev, gateway) = uplink(&b);
     let via = |gateway| Route { dest: DEST.parse().unwrap(), target: Target::Dev { dev: dev.clone(), gateway } };
-    let route = via(gateway);
-    let _undo = undo_route(&route);
+    let route = [via(gateway)];
+    let _undo = undo_routes(&route);
 
-    b.put_route(&route).unwrap();
-    b.put_route(&route).unwrap(); // repeating is harmless
+    b.put_routes(&route).unwrap();
+    b.put_routes(&route).unwrap(); // repeating is harmless
     let now = to(&b, DEST);
     println!("{now:?}");
     assert_eq!(now.len(), 1);
@@ -115,12 +118,12 @@ fn a_route_can_be_added_listed_and_deleted() {
     assert_eq!((&now[0].dev, now[0].gateway), (&dev, gateway));
     assert_eq!(b.egress(ip("192.0.2.77")).unwrap(), Egress::Dev(dev.clone()));
 
-    b.put_route(&via(None)).unwrap();
+    b.put_routes(&[via(None)]).unwrap();
     let now = to(&b, DEST);
     assert_eq!((now.len(), now[0].gateway), (1, None), "the new route must replace the old one: {now:?}");
 
-    b.del_route(&route).unwrap();
-    b.del_route(&route).unwrap();
+    b.del_routes(&route).unwrap();
+    b.del_routes(&route).unwrap();
     assert_eq!(routes(&b), before);
 }
 
@@ -131,10 +134,10 @@ fn unreachable_ipv6_does_not_leave_the_computer() {
     let mut b = SystemBackend::default();
     assert!(b.ipv6_available(), "this test needs IPv6 enabled on an adapter");
     let before = routes(&b);
-    let guard = Route { dest: "2001:db8:77::/48".parse().unwrap(), target: Target::Unreachable };
-    let _undo = undo_route(&guard);
+    let guard = [Route { dest: "2001:db8:77::/48".parse().unwrap(), target: Target::Unreachable }];
+    let _undo = undo_routes(&guard);
 
-    b.put_route(&guard).unwrap();
+    b.put_routes(&guard).unwrap();
     assert!(to(&b, "2001:db8:77::/48")[0].ours);
     assert_eq!(b.egress(ip("2001:db8:77::1")).unwrap(), Egress::Unreachable);
     let started = std::time::Instant::now();
@@ -142,8 +145,90 @@ fn unreachable_ipv6_does_not_leave_the_computer() {
     println!("connecting took {:?} and gave {result:?}", started.elapsed());
     assert!(result.is_err());
 
-    b.del_route(&guard).unwrap();
+    b.del_routes(&guard).unwrap();
     assert_eq!(routes(&b), before);
+}
+
+/// A DNS server on the internet and sockets to ask it with.
+struct Probe {
+    server: IpAddr,
+    local: IpAddr,
+}
+
+impl Probe {
+    fn new() -> Self {
+        let server = ip(&std::env::var("VPNSUITE_TEST_SERVER").unwrap_or("1.1.1.1".into()));
+        let any = UdpSocket::bind("0.0.0.0:0").unwrap();
+        any.connect((server, 53)).unwrap();
+        Self { server, local: any.local_addr().unwrap().ip() }
+    }
+
+    /// Bound to the address of the physical adapter, which makes Windows ignore
+    /// the routes of all others.
+    fn socket(&self) -> UdpSocket {
+        let socket = UdpSocket::bind((self.local, 0)).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        socket
+    }
+
+    /// Whether an answer arrives. Tries again, since UDP may lose packets.
+    fn answers(&self, socket: &UdpSocket) -> bool {
+        let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+        (0..3).any(|_| {
+            let sent = socket.send_to(query, (self.server, 53));
+            let received = sent.and_then(|_| socket.recv_from(&mut [0; 1500]));
+            println!("  {received:?}");
+            received.is_ok_and(|(_, from)| from.ip() == self.server)
+        })
+    }
+}
+
+/// Our objects in the Windows Filtering Platform.
+fn filters() -> usize {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("filters.xml");
+    let argument = format!("file={}", file.display());
+    let out = Command::new("netsh").args(["wfp", "show", "filters", &argument, "verbose=on"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    String::from_utf8_lossy(&std::fs::read(file).unwrap()).matches("VPN Suite: ").count()
+}
+
+/// The routes alone would let all of this through.
+#[test]
+#[ignore = "blocks one address on the internet for a moment"]
+fn a_guard_stops_sockets_bound_to_a_physical_adapter() {
+    let probe = Probe::new();
+    let mut b = SystemBackend::default();
+    let (before, filters_before) = (routes(&b), filters());
+    assert_eq!(filters_before, 0, "filters of ours are already here");
+    let (dev, gateway) = uplink(&b);
+    let mut octets = probe.server.to_string().parse::<std::net::Ipv4Addr>().unwrap().octets();
+    octets[3] = 0;
+    let guard = [Route { dest: ipnet::IpNet::new(octets.into(), 24).unwrap(), target: Target::Unreachable }];
+    let pin = [Route { dest: probe.server.into(), target: Target::Dev { dev, gateway } }];
+    let _undo = [undo_routes(&pin), undo_routes(&guard)];
+
+    let old = probe.socket();
+    assert!(probe.answers(&old), "this test needs a DNS server on the internet");
+    b.put_routes(&guard).unwrap();
+    assert!(filters() > 0);
+    assert!(!probe.answers(&old), "a socket from before the tunnel gets around it");
+    assert!(!probe.answers(&probe.socket()), "a bound socket gets around the tunnel");
+    b.put_routes(&guard).unwrap(); // repeating is harmless
+
+    b.put_routes(&pin).unwrap();
+    assert!(probe.answers(&probe.socket()), "the VPN server must stay reachable");
+    b.del_routes(&pin).unwrap();
+    assert!(!probe.answers(&probe.socket()));
+
+    // As after a crash: the filters stay until the next service removes them.
+    drop(b);
+    assert!(!probe.answers(&probe.socket()), "a crash must not open the network");
+    let mut b = SystemBackend::default();
+    b.del_routes(&guard).unwrap();
+    b.del_routes(&guard).unwrap();
+    assert!(probe.answers(&probe.socket()));
+    assert_eq!((routes(&b), filters()), (before, 0));
 }
 
 #[test]
@@ -211,7 +296,14 @@ fn full_tunnel_on_a_spare_adapter() {
     let dev = std::env::var("VPNSUITE_TEST_ADAPTER").expect("set VPNSUITE_TEST_ADAPTER; see the top of this file");
     let b = SystemBackend::default();
     let others = || routes(&b).into_iter().filter(|r| r.1 != dev).collect::<Vec<_>>();
-    let before = (rules(), others());
+    let before = (rules(), others(), filters());
+    let probe = Probe::new();
+    let old = probe.socket();
+    assert!(probe.answers(&old), "this test needs a DNS server on the internet");
+    // Not every router answers, but one that did must go on doing so.
+    let gateway = uplink(&b).1.map(|g| g.to_string());
+    let ping = || gateway.as_ref().map(|g| Command::new("ping").args(["-n", "2", g]).status().unwrap().success());
+    let router = ping();
     let (_dir, path) = journal();
     let manager = || NetManager::new(SystemBackend::default(), path.clone(), &dev).unwrap();
     let _undo = Undo(|| println!("cleanup: {:?}", manager().recover()));
@@ -236,15 +328,28 @@ fn full_tunnel_on_a_spare_adapter() {
     assert_eq!(m.dns_egress().unwrap(), [(ip("198.51.100.1"), None)]);
     assert_eq!(m.check_network().unwrap(), NetworkChange::None);
     m.activate(&config).unwrap();
+    assert!(!probe.answers(&old) && !probe.answers(&probe.socket()), "a bound socket gets around the tunnel");
+    assert_eq!(ping(), router, "the local network must stay reachable");
+
+    // The tunnel ends by itself.
+    m.hold().unwrap();
+    assert_eq!(m.egress(ip("203.0.113.1")).unwrap(), Some(Egress::Unreachable));
+    assert!(!probe.answers(&probe.socket()));
+    m.activate(&config).unwrap();
+    assert_eq!(m.egress(ip("203.0.113.1")).unwrap(), None, "the tunnel must win over the route behind it");
 
     m.deactivate().unwrap();
+    assert!(probe.answers(&probe.socket()));
+    assert_eq!(filters(), 0, "a pause must remove every filter");
     assert!(m.egress(ip("203.0.113.1")).unwrap().is_some(), "a pause must open direct access");
     assert_eq!(rules(), before.0);
     m.activate(&config).unwrap();
     drop(m); // crash while connected
+    assert!(!probe.answers(&probe.socket()), "a crash must not open the network");
 
     assert!(manager().recover().unwrap());
-    assert_eq!((rules(), others()), before);
+    assert_eq!((rules(), others(), filters()), before);
+    assert!(probe.answers(&probe.socket()));
 }
 
 /// Needs no administrator, but belongs to recovery.

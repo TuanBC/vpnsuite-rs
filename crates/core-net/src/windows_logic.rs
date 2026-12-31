@@ -1,6 +1,7 @@
 use crate::{DnsConfig, KernelRoute};
 use anyhow::{Result, bail};
 use ipnet::IpNet;
+use serde::Serialize;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Our routes carry this metric and protocol. Windows has no owner field, and
@@ -9,6 +10,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 /// one from the journal. What remains possible: somebody else's route to exactly
 /// such a destination with exactly this metric.
 pub const METRIC: u32 = 57;
+/// For [`crate::Target::Unreachable`]. Together with the metric of the loopback
+/// interface (75 unless changed) it is higher than that of a route into the
+/// tunnel, whose interface gets [`TUNNEL_METRIC`].
+pub const GUARD_METRIC: u32 = 58;
+pub const TUNNEL_METRIC: u32 = 1;
 pub const PROTOCOL: i32 = 3;
 
 pub const AF_INET: u16 = 2;
@@ -53,6 +59,17 @@ pub fn unspecified(ipv6: bool) -> IpAddr {
     if ipv6 { Ipv6Addr::UNSPECIFIED.into() } else { Ipv4Addr::UNSPECIFIED.into() }
 }
 
+pub fn metric_for(key: &RouteKey) -> u32 {
+    if is_loopback(key.luid) { GUARD_METRIC } else { METRIC }
+}
+
+/// The table with borrowed routes marked as ours, which is how the rest of the
+/// program has to see them.
+pub fn with_borrowed(rows: &[Row], borrowed: &[RouteKey]) -> Vec<Row> {
+    let own = |key: RouteKey| Row { key, metric: metric_for(&key), protocol: PROTOCOL };
+    rows.iter().map(|r| if borrowed.contains(&r.key) { own(r.key) } else { *r }).collect()
+}
+
 /// What makes a route unique in Windows: it refuses a second one with the same
 /// interface, destination and next hop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,21 +89,37 @@ pub struct Row {
 
 impl Row {
     pub fn ours(&self) -> bool {
-        self.metric == METRIC && self.protocol == PROTOCOL
+        self.guard() || self.metric == METRIC && self.protocol == PROTOCOL && !is_loopback(self.key.luid)
+    }
+
+    /// One of our routes that refuse traffic.
+    pub fn guard(&self) -> bool {
+        self.metric == GUARD_METRIC && self.protocol == PROTOCOL && is_loopback(self.key.luid)
+    }
+
+    fn is_ipv6(&self) -> bool {
+        self.key.dest.addr().is_ipv6()
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interface {
     pub luid: u64,
+    /// Every adapter appears once per protocol, each with its own metric.
+    pub ipv6: bool,
     pub metric: u32,
     pub connected: bool,
 }
 
 /// Windows prefers the lowest sum of route and interface metric.
 fn total_metric(row: &Row, interfaces: &[Interface]) -> u32 {
-    let interface = interfaces.iter().find(|i| i.luid == row.key.luid);
+    let interface = interfaces.iter().find(|i| i.luid == row.key.luid && i.ipv6 == row.is_ipv6());
     row.metric.saturating_add(interface.map_or(0, |i| i.metric))
+}
+
+fn is_usable(row: &Row, interfaces: &[Interface]) -> bool {
+    let connected = |i: &Interface| i.luid == row.key.luid && i.ipv6 == row.is_ipv6() && i.connected;
+    !is_loopback(row.key.luid) && interfaces.iter().any(connected)
 }
 
 /// The table for [`crate::NetManager`]. Routes of others count only while they
@@ -96,15 +129,15 @@ pub fn kernel_routes(
     interfaces: &[Interface],
     mut name: impl FnMut(u64) -> Option<String>,
 ) -> Vec<KernelRoute> {
-    let usable = |luid| !is_loopback(luid) && interfaces.iter().any(|i| i.luid == luid && i.connected);
     rows.iter()
-        .filter(|r| r.ours() || usable(r.key.luid))
+        .filter(|r| r.ours() || is_usable(r, interfaces))
         .filter_map(|r| {
             Some(KernelRoute {
                 dest: r.key.dest,
                 dev: name(r.key.luid)?,
                 gateway: (!r.key.next_hop.is_unspecified()).then_some(r.key.next_hop),
                 metric: total_metric(r, interfaces),
+                unreachable: r.guard(),
                 ours: r.ours(),
             })
         })
@@ -114,7 +147,10 @@ pub fn kernel_routes(
 #[derive(Debug, PartialEq, Eq)]
 pub struct Put {
     pub create: bool,
-    /// Earlier routes of ours to the same destination, to delete afterwards.
+    /// Somebody else's identical route does the work. It must not be deleted.
+    pub borrowed: bool,
+    /// Earlier routes of ours to the same destination and of the same kind, to
+    /// delete afterwards.
     pub stale: Vec<usize>,
 }
 
@@ -129,13 +165,138 @@ pub fn plan_put(rows: &[Row], interfaces: &[Interface], want: &RouteKey) -> Resu
             bail!("another program's route to {} is in the way", want.dest);
         }
     }
-    Ok(Put { create: same.is_none(), stale: ours_to(rows, want.dest, Some(want)) })
+    Ok(Put {
+        create: same.is_none(),
+        borrowed: same.is_some_and(|r| !r.ours()),
+        stale: ours_to(rows, want.dest, is_loopback(want.luid), Some(want)),
+    })
 }
 
-/// Our routes to `dest`, except `keep`.
-pub fn ours_to(rows: &[Row], dest: IpNet, keep: Option<&RouteKey>) -> Vec<usize> {
-    let ours = |r: &Row| r.ours() && r.key.dest == dest && Some(&r.key) != keep;
+/// Our routes to `dest`, either those that refuse traffic or those that carry it,
+/// except `keep`.
+pub fn ours_to(rows: &[Row], dest: IpNet, guard: bool, keep: Option<&RouteKey>) -> Vec<usize> {
+    let ours = |r: &Row| r.ours() && r.guard() == guard && r.key.dest == dest && Some(&r.key) != keep;
     rows.iter().enumerate().filter(|(_, r)| ours(r)).map(|(i, _)| i).collect()
+}
+
+/// A rule for the Windows Filtering Platform. All conditions must hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Filter {
+    pub ipv6: bool,
+    pub inbound: bool,
+    pub permit: bool,
+    /// The matching filter with the highest weight decides.
+    pub weight: u64,
+    pub conditions: Vec<Condition>,
+}
+
+/// `Remote` is the other end's address in both directions. For ICMP, the ports
+/// are type and code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Condition {
+    Loopback,
+    Interface(u64),
+    Remote(IpNet),
+    Protocol(u8),
+    LocalPort(u16),
+    RemotePort(u16),
+}
+
+impl Filter {
+    /// Stored with the filter, to recognise it later.
+    pub fn tag(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("plain data")
+    }
+}
+
+/// The filters that belong to a routing table.
+///
+/// Windows chooses among the routes of one adapter if a program has bound itself
+/// to that adapter's address, or did so before the tunnel came up. Such traffic
+/// passes our routes by. So whatever has a refusing route also gets a filter that
+/// blocks it on every adapter, except where our other routes lead: into the
+/// tunnel, to the VPN server, and to networks excluded from the tunnel. As with
+/// routes, the longest prefix wins, and a route into the tunnel wins over the
+/// refusing one behind it.
+///
+/// The filters depend on nothing but the table, so whoever removes the routes
+/// removes them too, and the journal needs no entry of its own.
+pub fn fence(rows: &[Row], interfaces: &[Interface]) -> Vec<Filter> {
+    let mut filters = Vec::new();
+    let mut add = |ipv6, directions: &[bool], permit, weight, conditions: &[Condition]| {
+        let filter =
+            |inbound: &bool| Filter { ipv6, inbound: *inbound, permit, weight, conditions: conditions.to_vec() };
+        filters.extend(directions.iter().map(filter));
+    };
+    for ipv6 in [false, true] {
+        let rows = || rows.iter().filter(|r| r.is_ipv6() == ipv6);
+        if !rows().any(Row::guard) {
+            continue;
+        }
+        for (directions, conditions) in essentials(ipv6) {
+            add(ipv6, directions, true, ESSENTIAL_WEIGHT, &conditions);
+        }
+        for row in rows() {
+            let RouteKey { luid, dest, .. } = row.key;
+            let weight = u64::from(dest.prefix_len()) * 4;
+            let only_there = [Condition::Remote(dest), Condition::Interface(luid)];
+            if row.guard() {
+                add(ipv6, &BOTH, false, weight + 1, &only_there[..1]);
+            } else if row.ours() {
+                add(ipv6, &BOTH, true, weight + 2, &only_there);
+            } else if is_local_network(row) && is_usable(row, interfaces) {
+                add(ipv6, &BOTH, true, weight, &only_there);
+            }
+        }
+    }
+    filters
+}
+
+const BOTH: [bool; 2] = [false, true];
+const OUT: &[bool] = &[false];
+const IN: &[bool] = &[true];
+/// Above every weight that comes from a prefix length.
+const ESSENTIAL_WEIGHT: u64 = 1000;
+
+/// Directly connected networks stay usable, as on Linux, for printers and the
+/// like. Only private and link-local ones: otherwise a hostile Wi-Fi could call
+/// public addresses local and have traffic for them sent in the open.
+fn is_local_network(row: &Row) -> bool {
+    const PRIVATE: [&str; 6] =
+        ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"];
+    let dest = row.key.dest;
+    // Host routes are the adapter's own addresses.
+    row.key.next_hop.is_unspecified()
+        && dest.prefix_len() < dest.max_prefix_len()
+        && PRIVATE.iter().any(|p| p.parse::<IpNet>().expect("constant").contains(&dest))
+}
+
+/// Traffic without which the computer loses its network altogether: loopback, DHCP
+/// and IPv6 neighbor discovery. It stays on the local link. The same choice as in
+/// WireGuard for Windows.
+fn essentials(ipv6: bool) -> Vec<(&'static [bool], Vec<Condition>)> {
+    use Condition::*;
+    const UDP: u8 = 17;
+    const ICMPV6: u8 = 58;
+    let net = |s: &str| Remote(s.parse().expect("constant"));
+    let mut all: Vec<(&[bool], Vec<Condition>)> = vec![(&BOTH, vec![Loopback])];
+    if !ipv6 {
+        let dhcp = [Protocol(UDP), LocalPort(68), RemotePort(67)];
+        all.push((OUT, [&dhcp[..], &[net("255.255.255.255/32")]].concat()));
+        all.push((IN, dhcp.to_vec()));
+        return all;
+    }
+    let link_local = net("fe80::/10");
+    let dhcp = [Protocol(UDP), LocalPort(546), RemotePort(547)];
+    all.push((OUT, [&dhcp[..], &[net("ff02::1:2/128")]].concat()));
+    all.push((IN, [&dhcp[..], &[link_local]].concat()));
+    let icmp = |kind| vec![Protocol(ICMPV6), LocalPort(kind), RemotePort(0)];
+    all.push((OUT, [icmp(133), vec![net("ff02::2/128")]].concat())); // router solicitation
+    all.push((IN, [icmp(134), vec![link_local]].concat())); // router advertisement
+    all.push((&BOTH, icmp(135))); // neighbor solicitation
+    all.push((&BOTH, icmp(136))); // neighbor advertisement
+    all.push((IN, [icmp(137), vec![link_local]].concat())); // redirect
+    all
 }
 
 /// What [`crate::Backend::configure_interface`] learned about the tunnel.
@@ -312,9 +473,17 @@ mod tests {
         Row { key: key(luid, dest, hop), metric, protocol: PROTOCOL }
     }
 
+    fn guard(dest: &str) -> Row {
+        row(LO, dest, if dest.contains(':') { "::" } else { "0.0.0.0" }, GUARD_METRIC)
+    }
+
     fn interfaces() -> Vec<Interface> {
-        let interface = |luid, metric, connected| Interface { luid, metric, connected };
-        vec![interface(ETH, 25, true), interface(WLAN, 50, false), interface(TUN, 1, true), interface(LO, 75, true)]
+        let interface = |luid, metric, connected| {
+            BOTH.map(|ipv6| Interface { luid, ipv6, metric: if ipv6 { metric + 5 } else { metric }, connected })
+        };
+        [(ETH, 25, true), (WLAN, 50, false), (TUN, TUNNEL_METRIC, true), (LO, 75, true)]
+            .map(|(luid, metric, connected)| interface(luid, metric, connected))
+            .concat()
     }
 
     #[test]
@@ -333,6 +502,8 @@ mod tests {
         assert!(row(ETH, "5.5.5.5/32", "10.0.0.1", 57).ours());
         assert!(!row(ETH, "5.5.5.5/32", "10.0.0.1", 1).ours());
         assert!(!Row { protocol: 2, ..row(ETH, "5.5.5.5/32", "10.0.0.1", 57) }.ours());
+        assert!(guard("::/1").ours() && guard("::/1").guard());
+        assert!(!row(ETH, "::/1", "::", GUARD_METRIC).ours(), "a guard on a real adapter would carry traffic");
     }
 
     #[test]
@@ -341,14 +512,15 @@ mod tests {
             row(ETH, "0.0.0.0/0", "10.0.0.1", 0),
             row(WLAN, "0.0.0.0/0", "10.1.0.1", 0),
             row(LO, "127.0.0.0/8", "0.0.0.0", 256),
-            row(LO, "::/1", "::", 57),
+            guard("::/1"),
             row(TUN, "0.0.0.0/1", "0.0.0.0", 57),
         ];
         let name = |luid| (luid != TUN).then(|| format!("if{}", luid >> 48));
         let routes = kernel_routes(&rows, &interfaces(), name);
         assert_eq!(routes.len(), 2, "disconnected, loopback and vanished adapters are left out: {routes:?}");
         assert_eq!((routes[0].metric, routes[0].gateway, routes[0].ours), (25, Some(ip("10.0.0.1")), false));
-        assert_eq!((&*routes[1].dev, routes[1].gateway, routes[1].ours), ("if24", None, true));
+        assert!(routes[1].ours && routes[1].unreachable && !routes[0].unreachable);
+        assert_eq!((routes[1].metric, routes[1].gateway), (80 + 58, None));
     }
 
     #[test]
@@ -359,17 +531,122 @@ mod tests {
             row(ETH, "6.6.6.6/32", "10.0.0.1", 57),
         ];
         let put = |k| plan_put(&rows, &interfaces(), &k).unwrap();
-        assert_eq!(put(key(WLAN, "5.5.5.5/32", "10.1.0.1")), Put { create: true, stale: vec![0] });
-        assert_eq!(put(key(ETH, "5.5.5.5/32", "10.0.0.1")), Put { create: false, stale: vec![] });
-        assert_eq!(ours_to(&rows, net("5.5.5.5/32"), None), [0]);
-        assert!(ours_to(&rows, net("5.5.5.0/24"), None).is_empty());
+        assert_eq!(put(key(WLAN, "5.5.5.5/32", "10.1.0.1")), Put { create: true, borrowed: false, stale: vec![0] });
+        assert_eq!(put(key(ETH, "5.5.5.5/32", "10.0.0.1")), Put { create: false, borrowed: false, stale: vec![] });
+        assert_eq!(ours_to(&rows, net("5.5.5.5/32"), false, None), [0]);
+        assert!(ours_to(&rows, net("5.5.5.5/32"), true, None).is_empty());
+        assert!(ours_to(&rows, net("5.5.5.0/24"), false, None).is_empty());
+    }
+
+    #[test]
+    fn a_tunnel_route_and_its_guard_stand_side_by_side() {
+        let rows = [guard("0.0.0.0/1"), row(TUN, "0.0.0.0/1", "0.0.0.0", METRIC)];
+        let total = |r| total_metric(r, &interfaces());
+        assert!(total(&rows[0]) > total(&rows[1]), "the guard must lose while the tunnel exists");
+        for r in &rows {
+            assert_eq!(
+                plan_put(&rows, &interfaces(), &r.key).unwrap(),
+                Put { create: false, borrowed: false, stale: vec![] }
+            );
+        }
+        assert_eq!(ours_to(&rows, net("0.0.0.0/1"), true, None), [0]);
+        assert_eq!(ours_to(&rows, net("0.0.0.0/1"), false, None), [1]);
+    }
+
+    /// Whether Windows would let a packet out: the heaviest matching filter wins.
+    fn allowed(filters: &[Filter], luid: u64, remote: &str, udp: Option<(u16, u16)>) -> bool {
+        let remote = ip(remote);
+        let holds = |c: &Condition| match c {
+            Condition::Loopback => is_loopback(luid),
+            Condition::Interface(i) => *i == luid,
+            Condition::Remote(n) => n.contains(&remote),
+            Condition::Protocol(p) => udp.is_some() && *p == 17,
+            Condition::LocalPort(p) => udp.is_some_and(|u| u.0 == *p),
+            Condition::RemotePort(p) => udp.is_some_and(|u| u.1 == *p),
+        };
+        let matching = filters.iter().filter(|f| f.ipv6 == remote.is_ipv6() && !f.inbound);
+        let matching: Vec<_> = matching.filter(|f| f.conditions.iter().all(holds)).collect();
+        let heaviest = matching.iter().map(|f| f.weight).max();
+        let deciding: Vec<bool> = matching.iter().filter(|f| Some(f.weight) == heaviest).map(|f| f.permit).collect();
+        assert!(deciding.windows(2).all(|w| w[0] == w[1]), "undecided for {remote}: {matching:?}");
+        deciding.first().copied().unwrap_or(true)
+    }
+
+    fn full_tunnel() -> Vec<Row> {
+        vec![
+            row(ETH, "0.0.0.0/0", "192.168.1.1", 0),
+            row(ETH, "192.168.1.0/24", "0.0.0.0", 256),
+            row(ETH, "192.168.1.7/32", "0.0.0.0", 256),
+            row(ETH, "fe80::/64", "::", 256),
+            row(ETH, "2001:db8:1::/64", "::", 256),
+            row(ETH, "5.5.5.5/32", "192.168.1.1", METRIC),
+            row(ETH, "198.51.100.0/24", "192.168.1.1", METRIC),
+            guard("0.0.0.0/1"),
+            guard("128.0.0.0/1"),
+            guard("::/1"),
+            guard("8000::/1"),
+            row(TUN, "0.0.0.0/1", "0.0.0.0", METRIC),
+            row(TUN, "128.0.0.0/1", "0.0.0.0", METRIC),
+        ]
+    }
+
+    #[test]
+    fn a_full_tunnel_leaves_no_way_around_it() {
+        let filters = fence(&full_tunnel(), &interfaces());
+        let ok = |luid, remote| allowed(&filters, luid, remote, None);
+        assert!(ok(TUN, "9.9.9.9") && ok(TUN, "200.1.1.1"));
+        assert!(!ok(ETH, "9.9.9.9") && !ok(ETH, "200.1.1.1") && !ok(WLAN, "9.9.9.9"));
+        assert!(!ok(ETH, "2606:4700::1111") && !ok(ETH, "2001:db8:1::5"));
+        assert!(!ok(TUN, "2606:4700::1111"), "this tunnel carries no IPv6");
+        assert!(ok(ETH, "5.5.5.5") && !ok(WLAN, "5.5.5.5"), "the server, on its own adapter only");
+        assert!(ok(ETH, "198.51.100.7"), "an excluded network");
+        assert!(ok(ETH, "192.168.1.20") && ok(ETH, "fe80::1") && !ok(ETH, "192.168.2.20") && !ok(ETH, "224.0.0.251"));
+        assert!(ok(LO, "127.0.0.1") && ok(LO, "::1"));
+        assert!(allowed(&filters, ETH, "255.255.255.255", Some((68, 67))));
+        assert!(!allowed(&filters, ETH, "255.255.255.255", Some((5000, 67))));
+        assert!(filters.iter().any(|f| f.inbound && !f.permit && !f.ipv6));
+    }
+
+    #[test]
+    fn everything_stays_blocked_without_the_tunnel() {
+        let mut rows = full_tunnel();
+        rows.retain(|r| r.key.luid != TUN);
+        let filters = fence(&rows, &interfaces());
+        assert!(!allowed(&filters, ETH, "9.9.9.9", None) && !allowed(&filters, TUN, "9.9.9.9", None));
+        assert!(allowed(&filters, ETH, "192.168.1.20", None));
+        // Pause and Disconnect take the guards away, and with them every filter.
+        rows.retain(|r| !r.guard());
+        assert!(fence(&rows, &interfaces()).is_empty());
+    }
+
+    #[test]
+    fn a_split_tunnel_fences_only_its_own_networks() {
+        let rows = [
+            row(ETH, "0.0.0.0/0", "192.168.1.1", 0),
+            row(ETH, "192.168.1.0/24", "0.0.0.0", 256),
+            row(ETH, "20.0.0.0/8", "0.0.0.0", 256),
+            guard("192.168.1.0/24"),
+            row(TUN, "192.168.1.0/24", "0.0.0.0", METRIC),
+            guard("20.0.0.0/8"),
+            row(TUN, "20.0.0.0/8", "0.0.0.0", METRIC),
+        ];
+        let filters = fence(&rows, &interfaces());
+        let ok = |luid, remote| allowed(&filters, luid, remote, None);
+        assert!(ok(ETH, "9.9.9.9") && ok(ETH, "2606:4700::1111"));
+        assert!(ok(TUN, "192.168.1.20") && !ok(ETH, "192.168.1.20"), "the tunnel wins over an equal local network");
+        assert!(!ok(ETH, "20.1.1.1"), "public addresses are never a local network");
+        assert_ne!(filters[0].tag(), filters[1].tag());
     }
 
     #[test]
     fn an_identical_foreign_route_is_used_only_if_it_wins() {
         let want = key(ETH, "5.5.5.5/32", "10.0.0.1");
         let mut rows = vec![row(ETH, "5.5.5.5/32", "10.0.0.1", 1)];
-        assert_eq!(plan_put(&rows, &interfaces(), &want).unwrap(), Put { create: false, stale: vec![] });
+        assert_eq!(
+            plan_put(&rows, &interfaces(), &want).unwrap(),
+            Put { create: false, borrowed: true, stale: vec![] }
+        );
+        assert!(with_borrowed(&rows, &[want])[0].ours() && !with_borrowed(&rows, &[])[0].ours());
         rows.push(row(TUN, "5.5.5.5/32", "0.0.0.0", 1));
         assert!(plan_put(&rows, &interfaces(), &want).is_err());
     }
