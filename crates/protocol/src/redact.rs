@@ -150,7 +150,7 @@ impl Redactor {
                 continue;
             }
             let end = start + value.len();
-            let placeholder = self.placeholder(kind, &line[start..end].to_owned());
+            let placeholder = self.placeholder(kind, &line[start..end]);
             line.replace_range(start..end, &placeholder);
             from = start + placeholder.len();
         }
