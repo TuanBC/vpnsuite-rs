@@ -21,6 +21,8 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - PKCS#12 (`.p12`) certificates, in the profile or in a file next to it. Checked by hand only.
 - A warning at import for profiles that weaken security, and `vpnctl leak-check` and `vpnctl status` report routes that
   lead past the tunnel (TunnelVision).
+- The first installation of the Linux package lets the account that installed it with `sudo` or `pkexec` control the VPN,
+  as the Windows installer does, and says so.
 - Linux package (`.deb`), tested as a sandboxed systemd service. It needs `nftables`. An upgrade does not restart a service
   that is protecting traffic. `vpn-daemon --recover` puts the network back if the service is gone.
 - Windows installer and portable version, experimental: tested by the CI on Windows, but not yet with a VPN server.

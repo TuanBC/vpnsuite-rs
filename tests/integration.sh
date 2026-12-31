@@ -457,7 +457,7 @@ test_blocked() {
     # An unattended upgrade must not open the network by restarting the service.
     mkdir "$work/stubs"
     printf '#!/bin/sh\necho "$*" >>%s\n' "$work/systemctl" >"$work/stubs/systemctl"
-    for name in getent groupadd useradd; do printf '#!/bin/sh\nexit 0\n' >"$work/stubs/$name"; done
+    for name in getent groupadd useradd usermod; do printf '#!/bin/sh\nexit 0\n' >"$work/stubs/$name"; done
     chmod +x "$work/stubs"/*
     ln -s "$bin/vpnctl" "$work/stubs/vpnctl"
     maintainer_script POSTINST | sed "s|/run/systemd/system|$work|" >"$work/postinst"
@@ -465,6 +465,11 @@ test_blocked() {
     mkdir "$work/no-filter"
     printf '#!/bin/sh\nexit 1\n' >"$work/no-filter/nft"
     chmod +x "$work/no-filter/nft"
+    printf '#!/bin/sh\necho "$*" >>"%s"\n' "$work/usermod" >"$work/stubs/usermod"
+    check "the package lets the installing user control the VPN" install_adds "-aG vpnsuite alice" SUDO_USER=alice
+    check "  not root" install_adds "" SUDO_USER=root
+    check "  nobody, if no user is known" install_adds "" SUDO_USER=
+    check "  and nobody on an upgrade" install_adds "" SUDO_USER=alice 0.0.1
     check "an upgrade restarts an idle service" upgrade_restarts
     check "  also one without a packet filter" upgrade_restarts "$work/no-filter:"
     connect full
@@ -489,6 +494,13 @@ upgrade_restarts() {
     : >"$work/systemctl"
     client env PATH="${1:-}$work/stubs:$PATH" sh "$work/postinst" configure || return 2
     grep -qx 'restart vpnsuite.service' "$work/systemctl"
+}
+
+# Whether installing the package makes this change to group memberships.
+install_adds() { # USERMOD_ARGUMENTS SUDO_USER=NAME [OLD_VERSION]
+    : >"$work/usermod"
+    client env -u PKEXEC_UID "$2" PATH="$work/stubs:$PATH" sh "$work/postinst" configure "${3:-}" >/dev/null || return 2
+    equal "$(cat "$work/usermod")" "$1"
 }
 
 # Containers, one on a bridge and one on a bare veth as Calico makes them, the

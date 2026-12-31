@@ -462,7 +462,8 @@ async fn run(cli: Cli) -> Result<()> {
     let address = transport::address();
     let mut client = Client::connect(&address).await.map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied => {
-            anyhow::anyhow!("not allowed to control the VPN; join the \"vpnsuite\" group and sign in again")
+            let how = if cfg!(unix) { " (sudo usermod -aG vpnsuite \"$USER\")" } else { "" };
+            anyhow::anyhow!("not allowed to control the VPN; join the \"vpnsuite\" group{how} and sign in again")
         }
         _ => anyhow::anyhow!("cannot reach the VPN service at {address}: {e}"),
     })?;

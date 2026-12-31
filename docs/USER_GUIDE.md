@@ -29,8 +29,18 @@ so it cannot prove who made them.
 
 ```bash
 sudo apt install ./vpnsuite_<version>_amd64.deb
-sudo usermod -aG vpnsuite "$USER"      # then sign out and in again
 ```
+
+Who may control the VPN are root and the members of the group `vpnsuite`. The first installation adds the account that ran
+`sudo apt install` (or `pkexec`) and says so; **sign out and in again** before you use it. Installing from a software center
+may not tell the package who you are. Then, and for other people:
+
+```bash
+sudo usermod -aG vpnsuite NAME     # then they sign out and in again
+sudo gpasswd -d NAME vpnsuite      # to take it back; an upgrade does not add it again
+```
+
+A member can change where all traffic of the computer goes, so add only people you trust with that.
 
 The service `vpnsuite` starts with the computer. It does **not** connect by itself. Open **VPN Suite** from the menu, or run
 `vpn-gui`; `vpn-gui --hidden` starts in the tray, if you want to add it to your desktop's autostart.

@@ -73,6 +73,13 @@ pub fn spawn(deliver: impl Fn(ToUi) + Send + Sync + Clone + 'static) -> Sender {
     tx
 }
 
+#[cfg(unix)]
+const NO_ACCESS: &str = "Your account may not control the VPN. An administrator can allow it with\n\n\
+                         sudo usermod -aG vpnsuite YOUR-NAME\n\nThen sign out and in again.";
+#[cfg(windows)]
+const NO_ACCESS: &str = "Your account may not control the VPN. Ask an administrator to add you to the \"vpnsuite\" \
+                         group, then sign out and in again.";
+
 async fn run(
     mut rx: mpsc::UnboundedReceiver<ToLink>,
     tx: Sender,
@@ -84,11 +91,7 @@ async fn run(
             Err(e) => e,
         };
         let (title, message) = match error.kind() {
-            std::io::ErrorKind::PermissionDenied => (
-                "No access to the VPN service",
-                "Your account may not control the VPN. Ask an administrator to add you to the \"vpnsuite\" group, then \
-                 sign out and in again.",
-            ),
+            std::io::ErrorKind::PermissionDenied => ("No access to the VPN service", NO_ACCESS),
             _ => (
                 "The VPN service is not running",
                 "It starts with the computer. If it was just installed or updated, wait a moment.",

@@ -121,6 +121,28 @@ if ! getent passwd vpnsuite-engine >/dev/null; then
     useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin vpnsuite-engine
 fi
 
+# The account behind "sudo apt install" or pkexec, if there is one besides root.
+installing_user() {
+    user=${SUDO_USER:-}
+    if [ -z "$user" ] && [ -n "${PKEXEC_UID:-}" ]; then
+        user=$(getent passwd "$PKEXEC_UID" | cut -d: -f1)
+    fi
+    [ -n "$user" ] && [ "$user" != root ] && getent passwd "$user" >/dev/null && printf '%s' "$user"
+}
+
+# Who may control the VPN. As on Windows, whoever installs it may, and is told.
+# Only at the first installation, so that taking somebody out again lasts.
+if [ "$1" = "configure" ] && [ -z "${2:-}" ]; then
+    if name=$(installing_user) && usermod -aG vpnsuite "$name"; then
+        echo "vpnsuite: $name may now control the VPN. Sign out and in again first."
+        echo "vpnsuite: to take that back: sudo gpasswd -d $name vpnsuite"
+    else
+        echo "vpnsuite: nobody but root may control the VPN yet. To let someone:"
+        echo "vpnsuite:     sudo usermod -aG vpnsuite NAME"
+        echo "vpnsuite: then they sign out and in again."
+    fi
+fi
+
 # The packet filter is there while traffic is protected. Versions before it show
 # that only in their status, which also names a pause that ends by itself.
 protecting() {
