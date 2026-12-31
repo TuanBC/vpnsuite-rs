@@ -8,6 +8,8 @@ use vpnsuite_protocol::{State, Status};
 const SLOW_RECONNECT: Duration = Duration::from_secs(20);
 /// How long before the end of a timed pause to say so.
 const PAUSE_WARNING: Duration = Duration::from_secs(60);
+/// How far apart two reports of the end of one pause may be.
+const PAUSE_JITTER: Duration = Duration::from_secs(3);
 /// Shorter pauses end without a warning.
 const WARNED_PAUSE: Duration = Duration::from_secs(120);
 /// How often to remind of a pause without an end.
@@ -72,6 +74,12 @@ pub struct Watcher {
 
 impl Watcher {
     pub fn status(&mut self, status: &Status, now: Duration) -> Option<Note> {
+        // A step on the way: what is news is where it ends, seen from where it began.
+        if status.state == State::Disconnecting {
+            self.pause = None;
+            self.reconnecting_since = None;
+            return None;
+        }
         let previous = std::mem::replace(&mut self.state, status.state);
         let name = status.profile_name.as_deref().unwrap_or("the VPN");
 
@@ -80,7 +88,8 @@ impl Watcher {
             let ends = status.pause_remaining_secs.map(|s| now + Duration::from_secs(s));
             match &mut self.pause {
                 // Another length counts as a new pause; the same one goes on.
-                Some(p) if p.ends.map(|e| e.as_secs() / 5) == ends.map(|e| e.as_secs() / 5) => {}
+                // The service gives whole seconds, so the end moves a little.
+                Some(p) if p.ends.zip(ends).map_or(p.ends == ends, |(a, b)| a.abs_diff(b) <= PAUSE_JITTER) => {}
                 _ => self.pause = Some(Pause { since: now, ends, warned: false, reminders: 0 }),
             }
         } else {
@@ -401,6 +410,25 @@ mod tests {
         assert_eq!(w.tick(secs(1040)), None);
         // It cannot resume.
         assert_eq!(titles([w.status(&status(State::Blocked, None), secs(1090))]), ["The VPN could not resume"]);
+    }
+
+    #[test]
+    fn a_report_a_moment_off_is_the_same_pause() {
+        let ms = Duration::from_millis;
+        let mut w = Watcher::default();
+        w.status(&status(State::Paused, Some(300)), ms(4_900));
+        // The end now reads 305.1 s instead of 304.9 s.
+        w.status(&status(State::Paused, Some(100)), ms(205_100));
+        assert_eq!(w.tick(secs(246)).and_then(|n| n.action), Some(Action::Resume));
+    }
+
+    #[test]
+    fn a_failed_resume_is_told_as_one() {
+        let mut w = Watcher::default();
+        w.status(&status(State::Paused, Some(600)), secs(0));
+        // The service ends the session first.
+        assert_eq!(w.status(&status(State::Disconnecting, None), secs(10)), None);
+        assert_eq!(titles([w.status(&status(State::Blocked, None), secs(11))]), ["The VPN could not resume"]);
     }
 
     #[test]
