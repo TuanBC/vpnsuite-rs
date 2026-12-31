@@ -462,10 +462,7 @@ impl<B: Backend> Controller<B> {
     }
 
     fn command(&mut self, command: Command) -> Result<Reply> {
-        // Only the name: the rest of a command can be secret.
-        let name: String = format!("{command:?}").chars().take_while(char::is_ascii_alphanumeric).collect();
-        let polled = ["Status", "Subscribe", "Logs", "ListProfiles", "TelemetryHistory"];
-        if !polled.contains(&name.as_str()) {
+        if let Some(name) = command_name(&command) {
             self.log(Severity::Debug, &format!("Command: {name}"));
         }
         Ok(match command {
@@ -1105,6 +1102,30 @@ fn servers(profile: &Profile) -> Vec<(String, u16, bool)> {
 const NO_NAME_SERVER: &str = "The VPN sent no name server. Name servers on the local network are refused while \
     connected, so names may not resolve. To choose one, add \"dhcp-option DNS <address>\" (OpenVPN) or \
     \"DNS = <address>\" (WireGuard) to the profile.";
+
+/// What a detailed log calls a command; `None` for those that clients repeat.
+/// Never formatted from the command itself: even a part of that would first copy
+/// all of it, private keys of an imported profile included, into memory that
+/// nothing wipes.
+fn command_name(command: &Command) -> Option<&'static str> {
+    Some(match command {
+        Command::Status
+        | Command::Subscribe
+        | Command::Logs { .. }
+        | Command::ListProfiles
+        | Command::TelemetryHistory => return None,
+        Command::ImportProfile { .. } => "ImportProfile",
+        Command::RemoveProfile { .. } => "RemoveProfile",
+        Command::Connect { .. } => "Connect",
+        Command::Disconnect => "Disconnect",
+        Command::Cancel => "Cancel",
+        Command::Respond { .. } => "Respond",
+        Command::Pause { .. } => "Pause",
+        Command::Resume => "Resume",
+        Command::LeakCheck => "LeakCheck",
+        Command::SetLogDetail { .. } => "SetLogDetail",
+    })
+}
 
 /// What a backend's event adds to a detailed log, if anything. Never the words
 /// of a question or anything of a sign-in.
