@@ -64,6 +64,9 @@ struct Session {
     stopping: Option<Instant>,
     /// The user wants it to end, so unprotected traffic is fine afterwards.
     wanted: bool,
+    /// Started while traffic was blocked, so however it ends, traffic stays
+    /// blocked unless the user asks otherwise.
+    held: bool,
     next_network_check: Instant,
 }
 
@@ -317,8 +320,17 @@ impl<B: Backend> Controller<B> {
         if info.needs_credentials && credentials.username.is_empty() {
             bail!("this profile needs a username and password");
         }
-        self.blocked = None;
-        self.net.recover().context("cannot clean up after the previous session")?;
+        // Only Pause and Disconnect open direct access, so a new attempt from
+        // Blocked keeps traffic held until its tunnel carries it.
+        let held = self.blocked.take();
+        let ready = match held {
+            Some(_) => self.net.release_previous(),
+            None => self.net.recover().map(drop),
+        };
+        if let Err(e) = ready {
+            self.blocked = held;
+            return Err(e.context("cannot clean up after the previous session"));
+        }
 
         self.last_error = None;
         self.auth_failed = false;
@@ -336,7 +348,16 @@ impl<B: Backend> Controller<B> {
             }
             let _ = tx.send(Msg::Backend { session: id, event });
         });
-        let backend = self.tunnels.start(profile, &credentials, events)?;
+        let backend = match self.tunnels.start(profile, &credentials, events) {
+            Ok(backend) => backend,
+            Err(e) => {
+                self.blocked = held;
+                return Err(e);
+            }
+        };
+        if held.is_some() {
+            self.log(Severity::Info, "Traffic stays blocked until the new connection is up");
+        }
         let now = Instant::now();
         self.next_tick = now;
         self.session = Some(Session {
@@ -354,6 +375,7 @@ impl<B: Backend> Controller<B> {
             auth_failed: false,
             stopping: None,
             wanted: false,
+            held: held.is_some(),
             next_network_check: now,
         });
         Ok(())
@@ -519,10 +541,11 @@ impl<B: Backend> Controller<B> {
         }
         // Anyone on the way to the server can end a session, for example with a
         // wrong certificate. That must not turn protected traffic into open traffic.
-        if !s.wanted && s.connected.is_some() && s.pause.is_none() && self.net.is_protecting() {
+        if !s.wanted && s.pause.is_none() && (s.held || s.connected.is_some() && self.net.is_protecting()) {
             self.last_error.get_or_insert_with(|| "The VPN connection ended".into());
             self.blocked = Some(s.profile);
-            match self.net.hold() {
+            // The server's exception closes too; nothing needs it any more.
+            match self.net.hold().and_then(|()| self.net.keep_protected(&[])) {
                 Ok(()) => self.log(Severity::Warning, "Traffic is blocked until you connect again or disconnect"),
                 Err(e) => self.log(Severity::Error, &format!("Traffic is blocked, with errors: {e:#}")),
             }
@@ -585,6 +608,12 @@ impl<B: Backend> Controller<B> {
         }
     }
 
+    /// Whether traffic is meant to be refused right now, with no tunnel to carry it.
+    fn holding(&self) -> bool {
+        self.blocked.is_some()
+            || self.session.as_ref().is_some_and(|s| s.held && s.pause.is_none() && !self.net.is_active())
+    }
+
     fn leak_check(&self) -> Result<LeakReport> {
         let convert = |e: Option<vpnsuite_core_net::Egress>| match e {
             None => Egress::Tunnel,
@@ -611,7 +640,7 @@ impl<B: Backend> Controller<B> {
                     problems.push(format!("DNS queries to {} leave through {dev} instead of the tunnel", d.server));
                 }
             }
-        } else if self.blocked.is_some() {
+        } else if self.holding() {
             if let Egress::Direct(dev) = &ipv4 {
                 problems.push(format!("traffic should be blocked, but leaves through {dev}"));
             }

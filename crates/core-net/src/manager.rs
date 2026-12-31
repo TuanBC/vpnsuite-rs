@@ -43,6 +43,21 @@ impl<B: Backend> NetManager<B> {
         Ok(true)
     }
 
+    /// Make room for a new session while traffic stays held: stop what is left
+    /// of the previous one, and close its way to the server. The refusing routes,
+    /// the excluded networks and the saved DNS settings stay until the new tunnel
+    /// replaces them.
+    pub fn release_previous(&mut self) -> Result<()> {
+        if let Some(engine) = self.journal.entries.engine.clone() {
+            self.backend.kill(&engine).context("cannot stop the previous VPN process")?;
+        }
+        self.journal.entries.engine = None;
+        let mut errors = Vec::new();
+        self.remove_interface(&mut errors);
+        self.finish(errors)?;
+        self.keep_protected(&[])
+    }
+
     pub fn set_engine(&mut self, engine: Option<ProcessRef>) -> Result<()> {
         self.journal.entries.engine = engine;
         self.journal.save()
@@ -161,13 +176,13 @@ impl<B: Backend> NetManager<B> {
         self.journal.entries.tunnel = both;
         self.journal.save()?;
         self.backend.put_routes(&wanted)?;
+        // Before the stale routes go: should this fail, more stays refused.
+        self.apply_dns(&config.dns, config.full_ipv4)?;
         let kind = |r: &Route| (r.dest, r.target == Target::Unreachable);
         let stale: Vec<Route> =
             previous.iter().filter(|old| !wanted.iter().any(|new| kind(new) == kind(old))).cloned().collect();
         self.backend.del_routes(&stale)?;
         self.journal.entries.tunnel = wanted;
-
-        self.apply_dns(&config.dns, config.full_ipv4)?;
         self.journal.save()?;
         self.active = Some(config.clone());
         Ok(())

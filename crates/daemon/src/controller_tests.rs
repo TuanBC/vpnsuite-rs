@@ -361,3 +361,79 @@ fn a_flood_of_log_lines_is_bounded() {
     }
     assert_eq!(lab.c.waiting_logs.load(Ordering::Relaxed), 0);
 }
+
+// Connecting again from Blocked must never open traffic.
+
+#[test]
+fn connecting_from_blocked_keeps_traffic_held_until_the_new_tunnel_is_up() {
+    let mut lab = Lab::new();
+    lab.blocked();
+    lab.connect().unwrap();
+    assert!(!lab.open(), "opened by connecting");
+    assert_eq!(lab.state(), State::Connecting);
+    lab.come_up();
+    assert!(!lab.open() && lab.state() == State::Connected);
+    // And from now on the session behaves as any other.
+    lab.exit(Some("gone"));
+    assert!(!lab.open() && lab.state() == State::Blocked);
+}
+
+#[test]
+fn a_failed_connect_from_blocked_stays_blocked() {
+    let mut lab = Lab::new();
+    lab.blocked();
+    lab.connect().unwrap();
+    lab.event(BackendEvent::Fatal(Failure { message: "wrong password".into(), credentials: true }));
+    lab.exit(None);
+    assert!(!lab.open(), "opened by a rejected password");
+    assert_eq!(lab.state(), State::Blocked);
+    assert!(lab.c.status().auth_failed);
+    // Again and again.
+    lab.connect().unwrap();
+    lab.exit(Some("the engine crashed"));
+    assert!(!lab.open() && lab.state() == State::Blocked);
+}
+
+#[test]
+fn a_session_that_cannot_start_from_blocked_stays_blocked() {
+    let mut lab = Lab::new();
+    lab.blocked();
+    lab.fakes.get().fail_start = true;
+    assert!(lab.connect().is_err());
+    assert!(!lab.open() && lab.state() == State::Blocked);
+    lab.tick();
+    assert!(!lab.open(), "opened by the timer");
+}
+
+#[test]
+fn a_tunnel_that_cannot_be_set_up_from_blocked_stays_blocked() {
+    let mut lab = Lab::new();
+    lab.blocked();
+    lab.connect().unwrap();
+    lab.net.world().fail_dns = true;
+    lab.come_up();
+    lab.exit(None);
+    assert!(!lab.open() && lab.state() == State::Blocked);
+}
+
+#[test]
+fn a_timed_out_connect_from_blocked_stays_blocked() {
+    let mut lab = Lab::new();
+    lab.blocked();
+    lab.connect().unwrap();
+    lab.c.session.as_mut().unwrap().started = Instant::now().checked_sub(CONNECT_TIMEOUT * 2).unwrap();
+    lab.tick();
+    lab.exit(None);
+    assert!(!lab.open() && lab.state() == State::Blocked);
+}
+
+#[test]
+fn disconnecting_a_connect_from_blocked_opens_traffic() {
+    let mut lab = Lab::new();
+    lab.blocked();
+    lab.connect().unwrap();
+    lab.command(Command::Disconnect).unwrap();
+    lab.exit(None);
+    assert!(lab.open() && lab.state() == State::Disconnected);
+    assert!(lab.net.ours().is_empty());
+}

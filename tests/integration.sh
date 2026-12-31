@@ -4,10 +4,10 @@
 #   cargo build --release && cmake --build engine/build/engine
 #
 #   tests/integration.sh           every group, in parallel, each in its own lab
-#   tests/integration.sh GROUP     one of: basics package pause network crash attacks old ipv6 wireguard
+#   tests/integration.sh GROUP     one of: basics package pause network crash blocked attacks old ipv6 wireguard
 set -uo pipefail
 
-groups=(basics package pause network crash attacks old ipv6 wireguard)
+groups=(basics package pause network crash blocked attacks old ipv6 wireguard)
 if (($# == 0)); then
     out="$(mktemp -d)"
     for group in "${groups[@]}"; do
@@ -110,6 +110,16 @@ unprivileged() { # PROGRAM
         /^CapPrm:/ && $2 ~ /^0+$/ {p=1} /^NoNewPrivs:/ && $2 {n=1} END {exit !(u && e && p && n)}' "/proc/$pid/status"
 }
 no_engine() { ! pgrep -x ovpn3-engine >/dev/null; }
+# Ask for web pages for a while, as a program would while the VPN changes, and
+# fail if a single one comes back over the normal network.
+nothing_leaks() { # SECONDS
+    local end=$(($(now_ms) + $1 * 1000)) seen=""
+    while (($(now_ms) < end)); do
+        seen+="$(web)"
+        sleep 0.05
+    done
+    equal "$seen" ""
+}
 
 connect() { echo "${2:-test}" | ctl connect "$1" -u "${3:-test}" --password-stdin >/dev/null; }
 
@@ -305,6 +315,46 @@ test_crash() {
     check "SIGTERM restores everything" clean
 }
 
+# Ends the session the way a failure would, and waits until traffic is blocked.
+crash_engine() {
+    pkill -KILL -x ovpn3-engine
+    until_true 5 is state blocked
+}
+
+# Only Pause and Disconnect may open direct traffic: not connecting again.
+test_blocked() {
+    connect full
+    check "a crashed engine blocks" crash_engine
+    check "  a reconnect with a wrong password is rejected" \
+        bash -c "! echo wrong | ip netns exec ovl-client '$bin/vpnctl' connect full -u test --password-stdin 2>$work/err"
+    check "  and traffic stays blocked" equal "$(web)" ""
+    check "  and the state is still blocked" equal "$(state)" blocked
+
+    "$lab" stop-server full >/dev/null 2>&1
+    ctl connect full -u test --password-stdin --no-wait <<<test >/dev/null
+    check "while connecting again, the server not answering" equal "$(state)" connecting
+    check "  nothing leaks" nothing_leaks 3
+    check "  leak check agrees" ctl leak-check
+    "$lab" start-server full >/dev/null 2>&1
+    check "  connects when the server answers" until_true 40 is state connected
+    check "  through the tunnel" in_tunnel
+
+    crash_engine
+    check "another profile connects from blocked" connect split
+    check "  its networks use the tunnel" bash -c "[[ '$(web)' == 10.8.2.* ]]"
+    check "  disconnect restores everything" ctl disconnect
+    check "    exactly" clean
+
+    connect full
+    crash_engine
+    "$lab" stop-server full >/dev/null 2>&1
+    ctl connect full -u test --password-stdin --no-wait <<<test >/dev/null
+    check "disconnecting while connecting from blocked opens traffic" ctl disconnect
+    check "  directly" equal "$(web)" 10.80.1.2
+    check "  and restores everything" clean
+    "$lab" start-server full >/dev/null 2>&1
+}
+
 # A server that somebody hostile runs: evil NAME PORT CONFIG-LINE...
 evil() {
     local name="$1" port="$2" pki="$lab_dir/pki"
@@ -458,6 +508,12 @@ test_ipv6() {
     check "  disconnect restores everything" clean
 }
 
+# Ends a WireGuard session the way a failure would.
+wg_crash() {
+    pkill -KILL -x wg-userspace || client ip link del vpnsuite0
+    until_true 5 is state blocked
+}
+
 test_wireguard() {
     if [[ ! -e /proc/net/if_inet6 ]] && ! ip link add wgtest type wireguard 2>/dev/null; then
         echo "SKIP  this kernel has neither WireGuard nor IPv6; use tests/vm.sh"
@@ -549,6 +605,25 @@ test_wireguard() {
     ctl resume >/dev/null
     check "  resume shakes hands again" until_true 5 wg_moved
 
+    # Connecting again from Blocked, after the session ended by itself.
+    check "a lost interface blocks" wg_crash
+    sed "s|^Endpoint = .*|Endpoint = nowhere.invalid:51820|" "$lab_dir/profiles/wg.conf" >"$work/nowhere.conf"
+    ctl import "$work/nowhere.conf" >/dev/null 2>&1
+    check "  a reconnect that fails is reported" bash -c "! ip netns exec ovl-client '$bin/vpnctl' connect nowhere 2>$work/err"
+    check "  and traffic stays blocked" equal "$(web)" ""
+    check "  state blocked" equal "$(state)" blocked
+    ctl connect wrongkey --no-wait >/dev/null
+    check "  while shaking hands in vain, nothing leaks" nothing_leaks 3
+    ((ipv6)) && check "  not over IPv6 either" equal "$(web6)" ""
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+    connect wg >/dev/null 2>&1
+    wg_crash
+    check "another profile connects from blocked" ctl connect chatty
+    check "  through the tunnel" wg_web
+    ctl disconnect >/dev/null
+
+    ctl connect chatty >/dev/null
     kill -KILL "$daemon"
     wait "$daemon" 2>/dev/null
     start_daemon
