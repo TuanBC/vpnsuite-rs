@@ -48,7 +48,7 @@ add() {
     if [[ "$file" == *.zst ]]; then zstd -dqc "$file"; else cat "$file"; fi >"$work/fs/modules/$name.ko"
 }
 [[ -f "$modules/modules.dep" ]] || depmod -b "$kernel_dir" "$(basename "$modules")"
-for m in 9pnet_virtio 9p overlay veth tun wireguard nf_tables nft_reject_inet; do add "$m"; done
+for m in 9pnet_virtio 9p overlay veth bridge tun wireguard nf_tables nft_reject_inet; do add "$m"; done
 
 {
     # shellcheck disable=SC2016 # expands inside the machine
@@ -62,6 +62,7 @@ $b mount -t tmpfs tmpfs /rw; $b mkdir /rw/up /rw/work
 $b mount -t overlay -o lowerdir=/host,upperdir=/rw/up,workdir=/rw/work overlay /new
 $b mount -t proc proc /new/proc; $b mount -t sysfs sys /new/sys; $b mount --move /dev /new/dev
 $b mkdir -p /new/dev/pts; $b mount -t devpts devpts /new/dev/pts
+$b ln -s /proc/self/fd /new/dev/fd # for <(...) in the tests
 $b mount -t tmpfs tmpfs /new/run; $b mount -t tmpfs tmpfs /new/tmp; $b cp /vm-* /new/tmp/
 $b ip link set lo up
 [ -e /systemd ] && $b chroot /new /bin/bash /tmp/vm-boot && exec $b chroot /new /sbin/init

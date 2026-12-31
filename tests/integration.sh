@@ -523,6 +523,10 @@ neighbours_up() {
 }
 neighbours_down() {
     kill "${resolvers[@]}" 2>/dev/null
+    # The links first: a deleted namespace takes its end with it only later, and
+    # what is compared with the next snapshot must be gone by now.
+    client ip link del pod-a
+    client ip link del cali-b
     ip netns del ovl-poda
     ip netns del ovl-podb
     client ip link del cni0
