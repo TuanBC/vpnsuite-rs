@@ -1,26 +1,22 @@
 //! What is specific to Windows: the service, its installation and its limits.
 //!
-//! The service runs as LocalSystem. It needs that for routes, DNS rules and the
-//! tunnel drivers. The programs it starts run with the same rights, because the
-//! tunnel adapters accept nobody else; see docs/PLAN.md.
+//! The service runs as LocalSystem. It needs that for routes, firewall filters, DNS
+//! rules and the tunnel drivers, and to start the engine as somebody else.
 
 #[path = "windows_security.rs"]
 pub mod security;
 
-use crate::controller::{OpenVpnDriver, Programs};
+use crate::controller::Programs;
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use vpnsuite_backend_openvpn::management::{Adapter, Options as OpenVpnOptions};
-use vpnsuite_core_net::NetManager;
-pub use vpnsuite_core_net::SystemBackend as System;
+use vpnsuite_core_net::{NetManager, SystemBackend};
 use vpnsuite_protocol::VERSION;
 use vpnsuite_protocol::transport::DEFAULT_ADDRESS;
 use windows_service::service::*;
@@ -45,10 +41,8 @@ const SERVICE: &str = "vpnsuite";
 const DISPLAY_NAME: &str = "VPN Suite";
 /// Members may control the VPN.
 const GROUP: &str = "vpnsuite";
-/// Made by the installer, for OpenVPN.
-const OPENVPN_ADAPTER: &str = "vpnsuite0";
-/// Made for each session. The name must differ: both can exist at once.
-const WIREGUARD_ADAPTER: &str = "vpnsuite-wg";
+/// The tunnel adapter. Both protocols make their own for each session.
+const ADAPTER: &str = "vpnsuite0";
 /// Recovery after a crash, or a session that has to end first.
 const SLOW_STEP: Duration = Duration::from_secs(30);
 
@@ -66,9 +60,6 @@ enum Action {
         /// Let this account control the VPN. It has to sign in again afterwards
         #[arg(long, value_name = "ACCOUNT")]
         allow: Option<String>,
-        /// Driver of the OpenVPN adapter. OpenVPN 2.7 no longer supports Wintun
-        #[arg(long, value_enum, default_value = "wintun")]
-        openvpn_adapter: AdapterChoice,
     },
     /// Stop the service, restore the network and remove the service
     Uninstall,
@@ -87,19 +78,10 @@ struct RunOptions {
     /// Profiles and the crash-recovery journal
     #[arg(long, requires = "console")]
     state_dir: Option<PathBuf>,
-    /// OpenVPN 2.6 or newer
+    /// Leave the OpenVPN engine administrator rights, which the service never does.
+    /// Without this, "--console" only works as LocalSystem
     #[arg(long, requires = "console")]
-    openvpn: Option<PathBuf>,
-    /// Driver of the OpenVPN adapter. OpenVPN 2.7 no longer supports Wintun
-    #[arg(long, value_enum, default_value = "wintun")]
-    openvpn_adapter: AdapterChoice,
-}
-
-#[derive(Clone, Copy, Default, ValueEnum)]
-enum AdapterChoice {
-    #[default]
-    Wintun,
-    Tap,
+    keep_administrator: bool,
 }
 
 pub fn main() -> Result<()> {
@@ -109,25 +91,13 @@ pub fn main() -> Result<()> {
         return Err(io::Error::last_os_error()).context("cannot restrict library loading");
     }
     match Arguments::parse().action {
-        Action::Install { allow, openvpn_adapter } => install(allow.as_deref(), openvpn_adapter),
+        Action::Install { allow } => install(allow.as_deref()),
         Action::Uninstall => uninstall(),
         Action::Run(options) if options.console => run(&options, end_of_console(), || println!("ready")),
-        Action::Run(options) => {
-            *OPTIONS.lock().expect("no other thread yet") = options;
-            service_dispatcher::start(SERVICE, service_entry)
-                .context("this command is for Windows; use \"install\", or \"run --console\" for tests")
-        }
+        Action::Run(_) => service_dispatcher::start(SERVICE, service_entry)
+            .context("this command is for Windows; use \"install\", or \"run --console\" for tests"),
     }
 }
-
-/// From the command line, for [`service_main`], which has no other way to get it.
-static OPTIONS: Mutex<RunOptions> = Mutex::new(RunOptions {
-    console: false,
-    pipe: None,
-    state_dir: None,
-    openvpn: None,
-    openvpn_adapter: AdapterChoice::Wintun,
-});
 
 define_windows_service!(service_entry, service_main);
 
@@ -149,7 +119,6 @@ fn serve() -> Result<()> {
     };
     let status = service_control_handler::register(SERVICE, handler).context("cannot register with Windows")?;
     report(&status, ServiceState::StartPending, 0)?;
-    let options = OPTIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let shutdown = async move {
         // Without a sender there is nobody left who could ask us to stop.
         if stopped.recv().await.is_none() {
@@ -162,7 +131,7 @@ fn serve() -> Result<()> {
             eprintln!("{e:#}");
         }
     };
-    let result = run(&options, shutdown, ready);
+    let result = run(&RunOptions::default(), shutdown, ready);
     // A code other than zero makes Windows start the service again.
     report(&status, ServiceState::Stopped, u32::from(result.is_err()))?;
     result
@@ -197,26 +166,19 @@ fn run(options: &RunOptions, shutdown: impl Future<Output = ()> + Send + 'static
     };
     security::make_private(&state_dir).with_context(|| format!("cannot prepare {}", state_dir.display()))?;
     let programs = Programs {
-        openvpn: OpenVpnDriver::Management(OpenVpnOptions {
-            program: match &options.openvpn {
-                Some(program) => program.clone(),
-                None => known_folder(&FOLDERID_ProgramFiles)?.join(r"OpenVPN\bin\openvpn.exe"),
-            },
-            dev: OPENVPN_ADAPTER.into(),
-            adapter: match options.openvpn_adapter {
-                AdapterChoice::Wintun => Adapter::Wintun,
-                AdapterChoice::Tap => Adapter::Tap,
-            },
-            runtime_dir: state_dir.clone(),
-        }),
+        openvpn: vpnsuite_backend_openvpn::Options {
+            program: program_directory()?.join("ovpn3-engine.exe"),
+            dev: ADAPTER.into(),
+            keep_administrator: options.keep_administrator,
+        },
         wireguard: vpnsuite_backend_wireguard::Options {
             library: program_directory()?.join("wireguard.dll"),
-            dev: WIREGUARD_ADAPTER.into(),
+            dev: ADAPTER.into(),
         },
     };
     let pipe = options.pipe.clone().unwrap_or_else(|| DEFAULT_ADDRESS.into());
     let listen = move || crate::ipc::bind(&pipe, GROUP);
-    crate::block_on_daemon(&state_dir, OPENVPN_ADAPTER, programs, listen, shutdown, ready)
+    crate::block_on_daemon(&state_dir, ADAPTER, programs, listen, shutdown, ready)
 }
 
 async fn end_of_console() {
@@ -291,11 +253,6 @@ pub fn make_private(dir: &Path) -> Result<()> {
     security::make_private(dir)
 }
 
-/// OpenVPN uses an adapter that the installer has made.
-pub fn create_tun(_: &mut NetManager<System>, _: u32) -> Result<()> {
-    bail!("not used on Windows")
-}
-
 /// The service has no window, so failures go to the Windows event log.
 fn report_failure(message: &str) {
     eprintln!("{message}");
@@ -318,7 +275,7 @@ fn error_code(e: &windows_service::Error) -> Option<u32> {
     }
 }
 
-fn install(allow: Option<&str>, adapter: AdapterChoice) -> Result<()> {
+fn install(allow: Option<&str>) -> Result<()> {
     let program = own_path()?.canonicalize()?;
     // Windows runs this file with full rights, so ordinary users must not be able
     // to replace it. Only here is that certain.
@@ -334,7 +291,7 @@ fn install(allow: Option<&str>, adapter: AdapterChoice) -> Result<()> {
 
     let access = ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE;
     let manager = ServiceManager::local_computer(None::<&OsStr>, access).context("cannot open the service manager")?;
-    let info = service_info(own_path()?, adapter);
+    let info = service_info(own_path()?);
     let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::START;
     let service = match manager.create_service(&info, access) {
         Err(e) if error_code(&e) == Some(ERROR_SERVICE_EXISTS) => {
@@ -361,8 +318,7 @@ fn install(allow: Option<&str>, adapter: AdapterChoice) -> Result<()> {
     Ok(())
 }
 
-fn service_info(program: PathBuf, adapter: AdapterChoice) -> ServiceInfo {
-    let adapter = adapter.to_possible_value().expect("none is hidden").get_name().to_owned();
+fn service_info(program: PathBuf) -> ServiceInfo {
     ServiceInfo {
         name: SERVICE.into(),
         display_name: DISPLAY_NAME.into(),
@@ -371,7 +327,7 @@ fn service_info(program: PathBuf, adapter: AdapterChoice) -> ServiceInfo {
         error_control: ServiceErrorControl::Normal,
         // The crate puts quotes around a path with spaces.
         executable_path: program,
-        launch_arguments: vec!["run".into(), "--openvpn-adapter".into(), adapter.into()],
+        launch_arguments: vec!["run".into()],
         // For routes, firewall filters and DNS rules.
         dependencies: ["Tcpip", "BFE", "Dnscache"].map(|s| ServiceDependency::Service(s.into())).to_vec(),
         account_name: None, // LocalSystem
@@ -406,7 +362,7 @@ fn uninstall() -> Result<()> {
     // start again, nobody else would ever undo its changes.
     let journal = data_directory()?.join("journal.json");
     if journal.exists() {
-        NetManager::new(System::default(), journal, OPENVPN_ADAPTER)?
+        NetManager::new(SystemBackend::default(), journal, ADAPTER)?
             .recover()
             .context("cannot restore all network settings")?;
     }
@@ -450,6 +406,7 @@ mod tests {
         let parse = |args: &str| Arguments::try_parse_from(args.split(' '));
         assert!(parse("vpn-daemon run").is_ok());
         assert!(parse("vpn-daemon run --state-dir x").is_err());
+        assert!(parse("vpn-daemon run --keep-administrator").is_err());
         assert!(parse("vpn-daemon run --console --state-dir x").is_ok());
         assert!(parse("vpn-daemon").is_err());
     }
@@ -457,10 +414,9 @@ mod tests {
     /// What Windows will start must be what this program understands.
     #[test]
     fn the_registered_command_line_is_valid() {
-        let info = service_info("x".into(), AdapterChoice::Tap);
-        let line = std::iter::once("vpn-daemon".into()).chain(info.launch_arguments);
+        let line = std::iter::once("vpn-daemon".into()).chain(service_info("x".into()).launch_arguments);
         let Action::Run(options) = Arguments::try_parse_from(line).unwrap().action else { panic!() };
-        assert!(!options.console && matches!(options.openvpn_adapter, AdapterChoice::Tap));
+        assert!(!options.console && !options.keep_administrator);
     }
 
     #[test]

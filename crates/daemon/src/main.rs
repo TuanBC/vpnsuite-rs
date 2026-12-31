@@ -13,16 +13,8 @@ use anyhow::{Context, Result};
 use controller::{Controller, Msg, Programs};
 use std::path::Path;
 use tokio::sync::{broadcast, mpsc};
-use vpnsuite_core_net::NetManager;
+use vpnsuite_core_net::{NetManager, SystemBackend};
 use vpnsuite_protocol::{Severity, VERSION};
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum WireGuardDriver {
-    /// The kernel's if it has one, else user space
-    Auto,
-    Kernel,
-    Userspace,
-}
 
 fn main() -> Result<()> {
     platform::main()
@@ -49,11 +41,10 @@ fn block_on_daemon(
         let lock = std::fs::File::create(state_dir.join("lock"))?;
         lock.try_lock().context("another vpn-daemon is already running")?;
 
-        let journal = state_dir.join("journal.json");
-        let open_net = Box::new(move |dev: &str| NetManager::new(platform::System::default(), journal.clone(), dev));
+        let net = NetManager::new(SystemBackend::default(), state_dir.join("journal.json"), dev)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(1024);
-        let mut controller = Controller::new(open_net, store, programs, dev.to_owned(), tx.clone(), events.clone())?;
+        let mut controller = Controller::new(net, store, programs, dev.to_owned(), tx.clone(), events.clone());
         controller.recover();
         controller.log(Severity::Info, &format!("vpn-daemon {VERSION} started"));
 

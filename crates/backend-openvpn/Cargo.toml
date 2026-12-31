@@ -1,6 +1,6 @@
 [package]
 name = "vpnsuite-backend-openvpn"
-description = "OpenVPN sessions through ovpn3-engine or OpenVPN 2.6"
+description = "OpenVPN sessions through the ovpn3-engine helper"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,16 +18,9 @@ serde_json.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-rustix.workspace = true
-
 [target.'cfg(windows)'.dependencies]
-getrandom.workspace = true
-windows-sys = { workspace = true, features = ["Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
-
-[dev-dependencies]
-getrandom.workspace = true
-tempfile.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_Threading"] }
 
 [lints]
 workspace = true

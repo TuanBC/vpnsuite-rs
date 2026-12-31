@@ -8,15 +8,16 @@ rules:
       - pattern: Command::new(...)
       - pattern: std::process::Command::new(...)
       - pattern: tokio::process::Command::new(...)
+      - pattern: CreateProcessW(...)
+      - pattern: CreateProcessAsUserW(...)
     paths:
       include: [/crates]
       exclude:
         - /crates/core-net/src/linux.rs
         - /crates/core-net/src/windows.rs
         - /crates/core-net/tests/windows_live.rs
-        - /crates/backend-openvpn/src/engine.rs
-        - /crates/backend-openvpn/src/management.rs
-        - /crates/backend-openvpn/src/channel.rs # its test starts openvpn
+        - /crates/backend-openvpn/src/unix.rs
+        - /crates/backend-openvpn/src/windows.rs
         - /crates/backend-wireguard/src/session.rs
 
   - id: no-shell
