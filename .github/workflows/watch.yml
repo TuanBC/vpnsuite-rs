@@ -1,7 +1,8 @@
 name: Watch
 
 # What changes without a commit: newer versions of what is pinned by hand, and
-# vulnerabilities found in what has been published. Findings become an issue.
+# vulnerabilities found in what has been published. Also the slow checks that run
+# too long for every push. Findings become an issue.
 # Dependabot (.github/dependabot.yml) proposes updates for the rest.
 on:
   schedule:
@@ -57,9 +58,47 @@ jobs:
         if: ${{ !cancelled() }}
         run: scripts/security-scan.sh sbom
 
+  sanitize:
+    name: The engine with sanitizers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libxkbcommon-dev pkg-config \
+            cmake ninja-build g++ libasio-dev libssl-dev liblz4-dev libxxhash-dev libjsoncpp-dev \
+            openvpn wireguard-tools iproute2 iperf3 dnsutils jq
+      - run: rustup toolchain install
+      - name: Build, the engine with AddressSanitizer and UndefinedBehaviorSanitizer
+        run: |
+          scripts/fetch-openvpn3-core.sh
+          cmake -S engine -B engine/build/sanitize -G Ninja -DCMAKE_BUILD_TYPE=Release -DENGINE_SANITIZE=ON
+          cmake --build engine/build/sanitize
+          cargo build --locked --release --workspace
+          cargo build --locked --release -p ovpn-engine --example connect
+      - name: End-to-end tests with it
+        run: |
+          sudo sysctl -q vm.mmap_rnd_bits=28 # more confuses AddressSanitizer on some kernels
+          sudo VPNSUITE_STRICT=1 ENGINE="$PWD/engine/build/sanitize/ovpn3-engine" \
+            tests/integration.sh basics pause network crash attacks old
+      # An error at the very end of a session would fail no test.
+      - name: Look for findings
+        if: ${{ !cancelled() }}
+        run: |
+          shopt -s nullglob
+          findings=(/tmp/ovpn3-sanitizer.*)
+          ((${#findings[@]} == 0)) || { sudo cat "${findings[@]}"; exit 1; }
+
   # The only job that may write. It runs no code from the repository.
   report:
-    needs: [updates, published]
+    needs: [updates, published, sanitize]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -71,6 +110,7 @@ jobs:
       RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       UPDATES: ${{ needs.updates.result }}
       PUBLISHED: ${{ needs.published.result }}
+      SANITIZE: ${{ needs.sanitize.result }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.updates.result == 'success'
@@ -82,6 +122,7 @@ jobs:
             [[ "$UPDATES" == success ]] || echo "The check for newer versions failed."
             [[ "$PUBLISHED" == success ]] ||
               echo "Something published, or OpenVPN 3 Core, has a finding, or could not be checked."
+            [[ "$SANITIZE" == success ]] || echo "The engine with sanitizers failed."
             cat updates.md 2>/dev/null || true
           } >findings.md
           [[ -s findings.md ]] || exit 0

@@ -61,6 +61,18 @@ else()
         -ftrivial-auto-var-init=zero -fstrict-flex-arrays=3 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -D_GLIBCXX_ASSERTIONS)
     target_link_options(ovpn3-engine PRIVATE -Wl,-z,relro,-z,now,-z,noexecstack)
 endif()
+# For tests: find memory errors and undefined behaviour while the engine runs.
+option(ENGINE_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+if(ENGINE_SANITIZE)
+    if(MSVC OR MINGW)
+        message(FATAL_ERROR "ENGINE_SANITIZE is for Linux")
+    endif()
+    target_sources(ovpn3-engine PRIVATE cpp/sanitizer.cpp)
+    # The fortified functions would hide some errors from AddressSanitizer.
+    target_compile_options(ovpn3-engine PRIVATE
+        -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -U_FORTIFY_SOURCE)
+    target_link_options(ovpn3-engine PRIVATE -fsanitize=address,undefined -static-libasan -static-libubsan)
+endif()
 add_core_dependencies(ovpn3-engine)
 if(WIN32)
     # The core asks for Windows Vista. We need functions of Windows 10.
