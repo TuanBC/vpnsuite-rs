@@ -1,0 +1,96 @@
+name: Watch
+
+# What changes without a commit: newer versions of what is pinned by hand, and
+# vulnerabilities found in what has been published. Findings become an issue.
+# Dependabot (.github/dependabot.yml) proposes updates for the rest.
+on:
+  schedule:
+    - cron: "37 5 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: watch
+  cancel-in-progress: false
+
+jobs:
+  updates:
+    name: Newer versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/check-updates.sh | tee updates.md
+        shell: bash # with pipefail, so that a failed check fails the step
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: updates
+          path: updates.md
+          retention-days: 5
+
+  published:
+    name: Vulnerabilities in what is published
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: OpenVPN 3 Core and its CVEs
+        run: scripts/security-scan.sh core
+      # The bills of materials of the newest release and the newest nightly.
+      - name: Get what was published
+        if: ${{ !cancelled() }}
+        run: |
+          scripts/previous-release.sh dist/release '*.cdx.json'
+          scripts/previous-release.sh --nightly dist/release-windows '*.cdx.json'
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Scan it
+        if: ${{ !cancelled() }}
+        run: scripts/security-scan.sh sbom
+
+  # The only job that may write. It runs no code from the repository.
+  report:
+    needs: [updates, published]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      UPDATES: ${{ needs.updates.result }}
+      PUBLISHED: ${{ needs.published.result }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.updates.result == 'success'
+        with:
+          name: updates
+      - name: Open an issue, or update the open one
+        run: |
+          {
+            [[ "$UPDATES" == success ]] || echo "The check for newer versions failed."
+            [[ "$PUBLISHED" == success ]] ||
+              echo "Something published, or OpenVPN 3 Core, has a finding, or could not be checked."
+            cat updates.md 2>/dev/null || true
+          } >findings.md
+          [[ -s findings.md ]] || exit 0
+          printf '\nFrom %s\n' "$RUN" >>findings.md
+          title="Updates and findings"
+          number="$(gh issue list --state open --limit 100 --json number,title \
+            -q "[.[] | select(.title == \"$title\") | .number] | first // \"\"")"
+          if [[ -n "$number" ]]; then
+            gh issue edit "$number" --body-file findings.md
+          else
+            gh issue create --title "$title" --body-file findings.md
+          fi
