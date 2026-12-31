@@ -10,8 +10,14 @@ rules:
       - pattern: tokio::process::Command::new(...)
     paths:
       include: [/crates]
-      exclude: [/crates/core-net/src/linux.rs, /crates/backend-openvpn/src/engine.rs, /crates/backend-openvpn/src/management.rs,
-                /crates/backend-openvpn/src/channel.rs, /crates/backend-wireguard/src/session.rs]
+      exclude:
+        - /crates/core-net/src/linux.rs
+        - /crates/core-net/src/windows.rs
+        - /crates/core-net/tests/windows_live.rs
+        - /crates/backend-openvpn/src/engine.rs
+        - /crates/backend-openvpn/src/management.rs
+        - /crates/backend-openvpn/src/channel.rs # its test starts openvpn
+        - /crates/backend-wireguard/src/session.rs
 
   - id: no-shell
     languages: [rust]

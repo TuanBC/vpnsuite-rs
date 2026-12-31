@@ -358,7 +358,7 @@ test_attacks() {
     took=$(($(now_ms) - start))
     check "  are applied and removed quickly ($took ms)" test "$took" -lt 3000
     check "  completely" clean
-    for ((i = 0; i < 300; i++)); do lines+=("push \"route 12.0.$((i % 256)).$((i / 256 * 128)) 255.255.255.128\""); done
+    for ((i = 0; i < 300; i++)); do lines+=("push \"route 12.0.$((i % 256)).$(((i >> 8) * 128)) 255.255.255.128\""); done
     evil many 1302 "${lines[@]}"
     check "too many routes are refused" bash -c "! echo x | ip netns exec ovl-client '$bin/vpnctl' connect many -u x --password-stdin 2>$work/err"
     check "  with the reason" grep -q "at most" "$work/err"

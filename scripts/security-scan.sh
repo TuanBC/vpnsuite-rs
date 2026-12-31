@@ -5,6 +5,9 @@
 #
 # Source checks: inventory semgrep trivy secrets dependencies workflows cpp shell core
 # After a build:  binaries   hardening of the release programs
+#                 clang      Clang's static analyzer on the engine
+#
+# Only free and open-source tools.
 #
 # Scanners are downloaded to target/tools and checked against the hashes below.
 # Every check fails if its scanner covered nothing: silence is not a result.
@@ -178,6 +181,19 @@ check_binaries() {
         fi
         echo "$file: hardened"
     done
+}
+
+# Follows every path through the engine: leaks, null pointers, use after free.
+check_clang() {
+    local database=engine/build/engine/compile_commands.json
+    [[ -f "$database" ]] || fail "build the engine first"
+    clang-tidy --version | grep -i version
+    clang-tidy -p "$(dirname "$database")" --quiet --warnings-as-errors='*' \
+        --checks='-*,clang-analyzer-*,bugprone-*,cert-*,concurrency-*,-bugprone-easily-swappable-parameters' \
+        --header-filter='engine/src/.*' engine/src/main.cpp 2>"$reports/clang.txt" || {
+        tail -5 "$reports/clang.txt"
+        fail "clang-tidy reported findings or could not run"
+    }
 }
 
 (($#)) || set -- inventory semgrep trivy secrets dependencies workflows cpp shell core

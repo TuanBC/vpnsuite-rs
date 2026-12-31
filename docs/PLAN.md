@@ -14,7 +14,7 @@ vpn-daemon (root / Windows service)                                         │
    ├── controller   one task, owns the session; all changes are sequential ◄┘
    ├── core-net     routes, DNS, IPv6 guard, crash journal
    └── backend      asks for changes, never makes them
-         ├── OpenVPN     ovpn3-engine, a process without privileges
+         ├── OpenVPN     ovpn3-engine, a process without privileges; OpenVPN 2.6 on Windows
          └── WireGuard   the kernel, or wg-userspace, also without privileges
 ```
 
@@ -51,16 +51,41 @@ restores the network.
 | **M3** Slint UI: four views, tray, `AboutSlint` | **done** on Linux. The file dialogs (import, export) are not tested: they need a desktop portal |
 | **M4** Packages, soak tests | `.deb` **done**, tested as a sandboxed service under systemd. Wi-Fi/LAN switch, forced kill and 200 pause/resume cycles pass. **Open:** a soak test over days, other distributions |
 | VPN Gate | Tested against SoftEther, the server software VPN Gate runs, with an original VPN Gate client certificate. All 97 profiles listed on 2026-12-31 import. **Open:** a session with a public server; the cloud container only lets web traffic out |
-| Windows: service, named pipe, routes, DNS, engine | **open**; `vpnctl` and `vpn-gui` compile. Needs a real Windows machine to verify |
+| Windows: routes, DNS, IPv6 guard, firewall filters | **built**: compiles, and its logic has tests, but it has never run on Windows. Needs Windows 10 2004 or newer |
+| OpenVPN 2.6 through its management interface | **done** on Linux (`--openvpn-driver management`): passes the same end-to-end tests as the engine |
+| Windows: service, named pipe, OpenVPN, WireGuardNT | **built**: compiles; under Wine the pipe works and OpenVPN for Windows starts, but it has never run on Windows |
+| Windows: installer, CI job | written, never built or run. `tests/windows-package.ps1` checks an installation |
 
 Known gaps: the UI uses about 30 MB of memory, above the 9–17 MB goal. One-time codes, browser sign-in, proxies, tap and
 PKCS#12 are not supported.
+
+### OpenVPN 2.6 through its management interface
+
+OpenVPN 3 Core has no Windows build here, so Windows uses the official `openvpn.exe`. It normally sets addresses, routes and
+DNS itself. Here it runs with `--ifconfig-noexec --route-noexec --script-security 0`, and pull filters drop every pushed option
+that would change the system. The daemon reads the `PUSH_REPLY` from OpenVPN's log and applies it through `core-net`. The
+configuration goes in through standard input, so no key touches the disk. OpenVPN connects to the daemon, not the other way
+round, and both sides check who they talk to (`channel.rs`).
+
+Limits: server names are looked up only when connecting. Profiles that OpenVPN 2.6 finds invalid but OpenVPN 3 accepts fail.
+
+### Windows service
+
+- **LocalSystem**, because the tunnel drivers, routes and filters need it. OpenVPN runs with the same rights, which is worse
+  than on Linux: a flaw in it leads to full control. Lowering them needs tests on Windows. **Open.**
+- **Who may control it:** administrators and the group `vpnsuite`, as on Linux. "Everyone at the keyboard" would let one user
+  of a shared computer redirect the others' traffic. The price: the user has to sign in again after the installation.
+- **Adapters:** the installer makes `vpnsuite0` for OpenVPN, with Wintun, or with tap-windows6 if OpenVPN 2.7 is installed.
+  ovpn-dco cannot carry the old ciphers of VPN Gate. WireGuard makes `vpnsuite-wg` for each session.
+- **`wireguard-nt` crate reviewed and not used:** version 0.5.0 panics on peers without an endpoint, prints private keys with
+  `Debug`, and cannot change a peer without ending its session. The five functions of `wireguard.dll` are bound directly.
 
 ### Security checks
 
 `scripts/security-scan.sh` runs the same checks locally and in CI, on every push and weekly: Semgrep (public rules plus
 `.semgrep/rules.yml` for this project's own), Trivy, cargo-deny, gitleaks, zizmor, cppcheck, ShellCheck, and searches for
-binaries, invisible characters and unsafe downloads. CodeQL runs on GitHub only. Actions are pinned to commits, scanners to
+binaries, invisible characters and unsafe downloads. Clang's static analyzer checks the engine. All of them are free and
+open source, and `scripts/ci.sh` runs everything without GitHub. Actions are pinned to commits, scanners to
 checksums. Every check was tried against a planted problem.
 
 **Attack review (2026-12-31).** An independent review attacked the code with proofs of concept and about 27 million fuzzing
@@ -137,9 +162,15 @@ session code allows for all three. The Windows driver needs Windows.
 ### Licences and attribution
 
 - The project is GPLv3 (`LICENSE`). OpenVPN 3 Core is MPL-2.0 or AGPLv3, Slint is used under GPLv3, `boringtun` is BSD-3.
-- **Check before shipping Windows builds:** the prebuilt `wireguard.dll` and `wintun.dll` come under their own binary licence,
-  not the GPL. Confirm that it can be combined with this project's GPLv3, or add a linking exception.
-- Bundle those DLLs only from the official downloads, and verify hash and signature in the installer build.
+- **Decide before shipping Windows builds:** `wireguard.dll` may be distributed unchanged, beside software that uses only the
+  functions of `wireguard.h`. But its licence forbids reverse engineering and other uses, and GPLv3 allows no such extra
+  restrictions on a combined work; the source is GPLv2 only, which does not fit GPLv3 either. Loading a library into the
+  daemon probably makes it one work. The copyright holder of this project can solve that with an additional permission under
+  section 7 of the GPLv3 that names `wireguard.dll`. Without it, leave WireGuard out of the Windows package. This is not legal
+  advice.
+- OpenVPN (GPLv2) is a separate program, installed from its unchanged installer, so its licence does not affect ours. Whoever
+  distributes the package must also offer its source code.
+- Third-party files come only from the official downloads. `packaging/windows/hashes.iss` pins their SHA-256.
 - README and About dialog must state: *WireGuard is a registered trademark of Jason A. Donenfeld.* OpenVPN is a trademark of
   OpenVPN Inc. The project is affiliated with neither.
 - The app is called **VPN Suite**, like the repository, because it covers more than OpenVPN.

@@ -13,11 +13,12 @@ scripts/fetch-openvpn3-core.sh                # once: pinned OpenVPN 3 Core into
 cmake -S engine -B engine/build/engine -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build engine/build/engine
 cargo build --release
 cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
-cargo check -p vpnctl -p vpn-gui --target x86_64-pc-windows-gnu   # the daemon is Linux-only so far
+cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings          # Windows: compiles only
 tests/integration.sh                          # root; all groups in parallel, about 30 s
 tests/integration.sh network                  # one group: basics, pause, network, crash, attacks, ipv6, wireguard
 packaging/linux/build-deb.sh                  # dist/vpnsuite_*.deb
 scripts/package.sh                            # all files of a release, in dist/release
+OPENVPN_DRIVER=management tests/integration.sh # the same with OpenVPN 2.6, as on Windows
 KERNEL_DIR=... tests/vm.sh tests/integration.sh ipv6                                         # IPv6 in a VM
 KERNEL_DIR=... tests/vm.sh tests/integration.sh wireguard                                    # and WG_DRIVER=userspace
 KERNEL_DIR=... PREPARE=tests/package-prepare.sh tests/vm.sh --systemd tests/package.sh       # installed package
@@ -28,8 +29,9 @@ group runs in private namespaces and never touches the host's network. If the ke
 `tests/vm.sh`; it boots a stock kernel in about 5 s (see its header). Engine build packages: `cmake ninja-build g++
 libasio-dev libssl-dev liblz4-dev libxxhash-dev libjsoncpp-dev`. Rust 1.95 or newer.
 
-Security checks: `scripts/security-scan.sh` (all source checks, as in CI) and `scripts/security-scan.sh binaries` after a
-release build. CI repeats them weekly. A finding is fixed; if it truly does not apply, the exception goes next to the code
+`scripts/ci.sh` runs the whole CI locally, `scripts/ci.sh quick` the part without packaging and end-to-end tests. Security
+checks alone: `scripts/security-scan.sh`, and `scripts/security-scan.sh binaries clang` after a build. CI uses only free and
+open-source tools: no paid services, no CodeQL, no attestations. A finding is fixed; if it truly does not apply, the exception goes next to the code
 with its reason. A scanner that covered nothing must fail, never pass.
 
 ## Rules that must hold
@@ -47,7 +49,8 @@ with its reason. A scanner that covered nothing must fail, never pass.
 - **Pause never ends the session** and never causes another sign-in.
 - **Helpers run without privileges** and give them up before they read any input.
 - **The daemon runs on one thread.** The engine is killed when the thread that spawned it ends.
-- **Only delete our own routes**: metric 57 or 58, protocol 157.
+- **Only delete our own routes**: metric 57 or 58, protocol 157 (Windows: protocol NETMGMT, and firewall
+  filters of our provider).
 
 ## Conventions
 

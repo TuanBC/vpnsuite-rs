@@ -178,6 +178,9 @@ impl Ui {
             self.samples.clear();
         }
         // A rejected password: ask again instead of only showing an error.
+        if self.status.state == State::Blocked && status.state == State::Disconnected {
+            state.set_error(SharedString::new()); // the user has dealt with it
+        }
         let over = |s: State| matches!(s, State::Disconnected | State::Blocked);
         let ended = !over(self.status.state) && over(status.state);
         let retry = self.profiles.iter().find(|p| Some(&p.id) == self.status.profile_id.as_ref());
@@ -185,7 +188,9 @@ impl Ui {
             (Some(error), Some(profile)) if ended && status.auth_failed => {
                 self.ask(profile, Credentials { username: state.get_username().into(), ..Default::default() }, error);
             }
-            (Some(error), _) if self.dismissed.as_ref() != Some(error) => state.set_error(error.as_str().into()),
+            (Some(error), _) if self.dismissed.as_ref() != Some(error) => {
+                state.set_error(link::capitalize(error).into())
+            }
             (None, _) => self.dismissed = None,
             _ => {}
         }

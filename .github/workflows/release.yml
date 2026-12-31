@@ -33,7 +33,6 @@ jobs:
     needs: check
     permissions:
       contents: read
-      security-events: write
     uses: ./.github/workflows/security.yml
 
   package:
@@ -49,8 +48,6 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
-      id-token: write # attestation
-      attestations: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -59,11 +56,6 @@ jobs:
         with:
           name: release
           path: release
-      # GitHub offers attestations for free only in public repositories.
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        if: ${{ !github.event.repository.private }}
-        with:
-          subject-path: release/*
       - name: Publish
         run: |
           (cd release && sha256sum -c SHA256SUMS)

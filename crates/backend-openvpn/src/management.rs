@@ -798,9 +798,14 @@ impl State {
             return None;
         };
         let commands = match wanted {
-            "'Auth' username/password" => command("username", "Auth", &credentials.username).and_then(|u| {
-                Some(Zeroizing::new(format!("{}{}", *u, *command("password", "Auth", &credentials.password.0)?)))
-            }),
+            "'Auth' username/password" => {
+                let username = command("username", "Auth", &credentials.username);
+                let password = command("password", "Auth", &credentials.password.0);
+                username.zip(password).map(|(mut both, password)| {
+                    both.push_str(&password);
+                    both
+                })
+            }
             "'Private Key' password" if credentials.key_passphrase.0.is_empty() => {
                 self.fail("The private key needs a passphrase", true);
                 return None;

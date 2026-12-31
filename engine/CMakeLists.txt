@@ -21,6 +21,7 @@ set(CORE_DIR "${OVPN3_CORE_DIR}")
 list(APPEND CMAKE_MODULE_PATH "${CORE_DIR}/cmake")
 include(findcoredeps)
 
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON) # for clang-tidy
 add_executable(ovpn3-engine src/main.cpp)
 
 # USE_TUN_BUILDER routes the core through the TunBuilder interface

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Turned on with: git config core.hooksPath .githooks
+set -euo pipefail
+while read -r _ _ remote_ref _; do
+    if [[ "$remote_ref" == refs/heads/main ]]; then
+        echo "main only changes through pull requests" >&2
+        exit 1
+    fi
+done
+exec scripts/ci.sh quick </dev/null

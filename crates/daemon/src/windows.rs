@@ -269,8 +269,15 @@ fn data_directory() -> Result<PathBuf> {
     Ok(known_folder(&FOLDERID_ProgramData)?.join(DISPLAY_NAME))
 }
 
+/// Windows itself answers this. It could still be a copy elsewhere, or a link, so
+/// [`install`] accepts nothing outside of Program Files.
+fn own_path() -> io::Result<PathBuf> {
+    // nosemgrep: rust.lang.security.current-exe.current-exe
+    std::env::current_exe()
+}
+
 fn program_directory() -> Result<PathBuf> {
-    let program = std::env::current_exe()?;
+    let program = own_path()?;
     Ok(program.parent().context("the program has no directory")?.to_owned())
 }
 
@@ -312,7 +319,7 @@ fn error_code(e: &windows_service::Error) -> Option<u32> {
 }
 
 fn install(allow: Option<&str>, adapter: AdapterChoice) -> Result<()> {
-    let program = std::env::current_exe()?.canonicalize()?;
+    let program = own_path()?.canonicalize()?;
     // Windows runs this file with full rights, so ordinary users must not be able
     // to replace it. Only here is that certain.
     if !program.starts_with(known_folder(&FOLDERID_ProgramFiles)?.canonicalize()?) {
@@ -327,7 +334,7 @@ fn install(allow: Option<&str>, adapter: AdapterChoice) -> Result<()> {
 
     let access = ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE;
     let manager = ServiceManager::local_computer(None::<&OsStr>, access).context("cannot open the service manager")?;
-    let info = service_info(std::env::current_exe()?, adapter);
+    let info = service_info(own_path()?, adapter);
     let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::START;
     let service = match manager.create_service(&info, access) {
         Err(e) if error_code(&e) == Some(ERROR_SERVICE_EXISTS) => {

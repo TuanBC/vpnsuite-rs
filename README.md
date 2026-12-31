@@ -10,7 +10,7 @@ signed in, so resuming takes milliseconds and never asks for your password. Paus
 - Full tunnels cover DNS, and block IPv6 when the VPN cannot carry it. `vpnctl leak-check` shows where traffic goes.
 - After a crash or `kill -9`, routes and DNS are restored when the service restarts.
 
-**Status:** Linux works. On Windows only the user interface and command-line tool compile; the service is not written yet.
+**Status:** Linux works. The Windows version is written and compiles, but has never run on Windows.
 
 ## Install on Ubuntu 24.04
 
