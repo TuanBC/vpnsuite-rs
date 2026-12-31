@@ -34,6 +34,9 @@ remap="$target_dir/remap-rustc"
 } >"$remap"
 chmod +x "$remap"
 export RUSTC_WRAPPER="$remap"
+# Cargo does not see the wrapper, and would reuse what a plain build left. This flag,
+# the same everywhere, keeps the two apart.
+export RUSTFLAGS="${RUSTFLAGS:-} -Cmetadata=vpnsuite-package"
 export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$PWD=/vpnsuite -ffile-prefix-map=$target_dir=/target"
 
 if command -v dpkg >/dev/null; then
