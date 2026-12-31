@@ -1,12 +1,14 @@
 // ovpn3-engine: runs one OpenVPN 3 Core session for vpn-daemon.
 //
-// The engine owns the protocol and the tun file descriptor. It never touches
+// The engine owns the protocol and the tun device. It never touches
 // addresses, routes or DNS: it hands the pushed configuration to the daemon and
 // waits for an acknowledgement, so the daemon's journal covers every change
 // made to the system.
 //
-// It starts as root only to open the tun device, and gives up all privileges
-// before it reads any input: ovpn3-engine DEV UID GID
+// It starts with full rights only to open the tun device, and gives them up before
+// it reads any input. How is up to tun_linux.hpp and tun_windows.hpp:
+//   Linux    ovpn3-engine DEV UID GID
+//   Windows  ovpn3-engine DEV
 //
 // Protocol: one JSON object per line.
 //   stdin   {"cmd":"start","config":..,"username":..,"password":..,
@@ -24,130 +26,33 @@
 // Must come before any other openvpn/ include, as in the core's own client.
 #include <client/ovpncli.cpp> // NOLINT(bugprone-suspicious-include): the core is built this way
 
-#include <openvpn/common/jsonlib.hpp>
-#include <openvpn/tun/builder/capture.hpp>
+#include "protocol.hpp"
+#ifdef _WIN32
+#include "tun_windows.hpp"
+#else
+#include "tun_linux.hpp"
+#endif
 
 #include <atomic>
-#include <cerrno>
 #include <chrono>
-#include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
-#include <map>
-#include <mutex>
+#include <optional>
 #include <string>
-#include <system_error>
 #include <thread>
-
-#include <fcntl.h>
-#include <grp.h>
-#include <linux/if.h>
-#include <linux/if_tun.h>
-#include <sys/ioctl.h>
-#include <sys/prctl.h>
-#include <csignal>
-#include <unistd.h>
-
-#ifndef HAVE_JSON
-#error "ovpn3-engine needs jsoncpp"
-#endif
 
 namespace {
 
 using namespace std::chrono_literals;
 namespace api = openvpn::ClientAPI;
 
-constexpr auto ACK_TIMEOUT = 30s;
 constexpr auto STATS_INTERVAL = 250ms;
 
-void emit(const Json::Value &message)
-{
-    static std::mutex mutex;
-    static const Json::StreamWriterBuilder builder = []
-    {
-        Json::StreamWriterBuilder b;
-        b["indentation"] = "";
-        return b;
-    }();
-    const std::string line = Json::writeString(builder, message) + "\n";
-    std::lock_guard<std::mutex> lock(mutex);
-    std::cout << line << std::flush;
-    if (!std::cout)
-        _exit(1); // the daemon is gone
-}
-
-void emit_log(const std::string &text)
-{
-    Json::Value m;
-    m["t"] = "log";
-    m["text"] = text;
-    emit(m);
-}
-
-void emit_exit(bool error, const std::string &message)
-{
-    Json::Value m;
-    m["t"] = "exit";
-    m["error"] = error;
-    m["message"] = message;
-    emit(m);
-}
-
-// Unlike strerror(), safe with several threads.
-std::string last_error()
-{
-    return std::error_code(errno, std::generic_category()).message();
-}
-
-// Requests that block a core callback until the daemon answers.
-class Acks
+class EngineClient : public platform::Client
 {
   public:
-    bool request(Json::Value message)
-    {
-        std::unique_lock<std::mutex> lock(mutex_);
-        const int id = next_id_++;
-        message["id"] = id;
-        emit(message);
-        const bool answered = cv_.wait_for(lock, ACK_TIMEOUT, [&]
-                                           { return closed_ || results_.count(id) != 0; });
-        if (!answered || closed_)
-            return false;
-        const bool ok = results_[id];
-        results_.erase(id);
-        return ok;
-    }
-
-    void resolve(int id, bool ok)
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        results_[id] = ok;
-        cv_.notify_all();
-    }
-
-    // Release every waiter; called when stopping.
-    void close()
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        closed_ = true;
-        cv_.notify_all();
-    }
-
-  private:
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    std::map<int, bool> results_;
-    int next_id_ = 1;
-    bool closed_ = false;
-};
-
-class EngineClient : public api::OpenVPNClient
-{
-  public:
-    EngineClient(Acks &acks, std::string dev, int tun_fd)
-        : acks_(acks), dev_(std::move(dev)), tun_fd_(tun_fd)
-    {
-    }
+    using platform::Client::Client;
 
     void event(const api::Event &ev) override
     {
@@ -206,143 +111,7 @@ class EngineClient : public api::OpenVPNClient
         m["ip"] = remote;
         return acks_.request(m);
     }
-
-    bool tun_builder_new() override
-    {
-        capture_.reset(new openvpn::TunBuilderCapture());
-        return true;
-    }
-
-    int tun_builder_establish() override
-    {
-        Json::Value m;
-        m["t"] = "tun";
-        m["dev"] = dev_;
-        m["config"] = capture_->to_json();
-        if (!acks_.request(m))
-            return -1;
-
-        // The core closes the descriptor it is given on every reconnect. Handing
-        // out duplicates keeps the interface, and so the daemon's routes, alive
-        // until this process exits.
-        return ::fcntl(tun_fd_, F_DUPFD_CLOEXEC, 0);
-    }
-
-    bool tun_builder_set_layer(int layer) override
-    {
-        return capture_->tun_builder_set_layer(layer);
-    }
-    bool tun_builder_set_remote_address(const std::string &address, bool ipv6) override
-    {
-        return capture_->tun_builder_set_remote_address(address, ipv6);
-    }
-    bool tun_builder_add_address(const std::string &address, int prefix, const std::string &gateway, bool ipv6, bool net30) override
-    {
-        return capture_->tun_builder_add_address(address, prefix, gateway, ipv6, net30);
-    }
-    bool tun_builder_set_route_metric_default(int metric) override
-    {
-        return capture_->tun_builder_set_route_metric_default(metric);
-    }
-    bool tun_builder_reroute_gw(bool ipv4, bool ipv6, unsigned int flags) override
-    {
-        return capture_->tun_builder_reroute_gw(ipv4, ipv6, flags);
-    }
-    bool tun_builder_add_route(const std::string &address, int prefix, int metric, bool ipv6) override
-    {
-        return capture_->tun_builder_add_route(address, prefix, metric, ipv6);
-    }
-    bool tun_builder_exclude_route(const std::string &address, int prefix, int metric, bool ipv6) override
-    {
-        return capture_->tun_builder_exclude_route(address, prefix, metric, ipv6);
-    }
-    bool tun_builder_set_dns_options(const openvpn::DnsOptions &dns) override
-    {
-        return capture_->tun_builder_set_dns_options(dns);
-    }
-    bool tun_builder_set_mtu(int mtu) override
-    {
-        return capture_->tun_builder_set_mtu(mtu);
-    }
-    bool tun_builder_set_session_name(const std::string &name) override
-    {
-        return capture_->tun_builder_set_session_name(name);
-    }
-    bool tun_builder_set_allow_family(int af, bool allow) override
-    {
-        return capture_->tun_builder_set_allow_family(af, allow);
-    }
-    // Accepted but unused on Linux.
-    bool tun_builder_add_proxy_bypass(const std::string &) override
-    {
-        return true;
-    }
-    bool tun_builder_set_proxy_auto_config_url(const std::string &) override
-    {
-        return true;
-    }
-    bool tun_builder_set_proxy_http(const std::string &, int) override
-    {
-        return true;
-    }
-    bool tun_builder_set_proxy_https(const std::string &, int) override
-    {
-        return true;
-    }
-    bool tun_builder_add_wins_server(const std::string &) override
-    {
-        return true;
-    }
-
-  private:
-    Acks &acks_;
-    std::string dev_;
-    const int tun_fd_;
-    openvpn::TunBuilderCapture::Ptr capture_;
 };
-
-// Returns -1 after reporting the reason.
-int open_tun(const char *dev)
-{
-    const int fd = ::open("/dev/net/tun", O_RDWR | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0)
-    {
-        emit_exit(true, std::string("cannot open /dev/net/tun: ") + last_error());
-        return -1;
-    }
-    struct ifreq ifr = {};
-    ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
-    std::strncpy(ifr.ifr_name, dev, IFNAMSIZ - 1);
-    if (::ioctl(fd, TUNSETIFF, &ifr) < 0)
-    {
-        emit_exit(true, std::string("cannot create ") + dev + ": " + last_error());
-        ::close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-// Become an ordinary user for good. Everything after this point handles data
-// from the network, so a flaw there must not lead to root.
-// Returns the step that failed, or nullptr.
-const char *drop_privileges(const char *uid_text, const char *gid_text)
-{
-    const long uid = std::strtol(uid_text, nullptr, 10);
-    const long gid = std::strtol(gid_text, nullptr, 10);
-    if (uid <= 0 || gid <= 0)
-        return "account";
-    if (::setgroups(0, nullptr) != 0)
-        return "setgroups";
-    if (::setresgid(gid, gid, gid) != 0)
-        return "setresgid";
-    if (::setresuid(uid, uid, uid) != 0) // also clears all capabilities
-        return "setresuid";
-    if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
-        return "no_new_privs";
-    if (::setuid(0) == 0)
-        return "still able to become root";
-    return nullptr;
-}
 
 bool read_command(Json::Value &out)
 {
@@ -358,10 +127,10 @@ bool read_command(Json::Value &out)
     return true;
 }
 
-int run(const std::string &dev, int tun_fd)
+int run(platform::Device &device)
 {
     Json::Value start;
-    if (!read_command(start) || start["cmd"].asString() != "start")
+    if (!read_command(start) || start["cmd"] != "start")
     {
         emit_exit(true, "expected a start command");
         return 2;
@@ -382,7 +151,7 @@ int run(const std::string &dev, int tun_fd)
     }
 
     Acks acks;
-    EngineClient client(acks, dev, tun_fd);
+    EngineClient client(acks, device);
 
     const api::EvalConfig eval = client.eval_config(config);
     if (eval.error)
@@ -410,8 +179,8 @@ int run(const std::string &dev, int tun_fd)
         Json::Value m;
         while (read_command(m))
         {
-            const std::string cmd = m["cmd"].asString();
-            if (cmd == "ack")
+            const std::string cmd = m["cmd"].isString() ? m["cmd"].asString() : "";
+            if (cmd == "ack" && m["id"].isInt() && m["ok"].isBool())
                 acks.resolve(m["id"].asInt(), m["ok"].asBool());
             else if (cmd == "reconnect")
                 client.reconnect(0);
@@ -457,12 +226,9 @@ int run(const std::string &dev, int tun_fd)
     _exit(failed ? 1 : 0);
 }
 
-} // namespace
-
-namespace {
-
 int start(int argc, char *argv[])
 {
+    platform::set_up_process();
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0)
     {
         std::cout << "ovpn3-engine " << OVPN3_ENGINE_VERSION
@@ -470,27 +236,36 @@ int start(int argc, char *argv[])
                   << api::OpenVPNClientHelper::copyright() << '\n';
         return 0;
     }
-    if (argc != 4)
+    int result = 0;
+    if (platform::other_command(argc, argv, result))
+        return result;
+    if (!platform::valid_arguments(argc, argv) || argv[1][0] == '-')
     {
-        std::cerr << "usage: " << argv[0] << " --version | DEV UID GID\n"
+        std::cerr << "usage: " << argv[0] << " --version | " << platform::USAGE << '\n'
                   << "Started by vpn-daemon; speaks JSON lines on stdin and stdout.\n";
         return 2;
     }
-    if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR)
-        return 1;
-    const int tun_fd = open_tun(argv[1]);
-    if (tun_fd < 0)
-        return 1;
-    if (const char *step = drop_privileges(argv[2], argv[3]))
+    // Lives until the process ends: routes depend on the interface.
+    static std::optional<platform::Device> device;
+    try
     {
-        emit_exit(true, std::string("cannot give up root privileges: ") + step + ": " + last_error());
+        device.emplace(argv);
+    }
+    catch (const std::exception &e)
+    {
+        emit_exit(true, e.what());
         return 1;
     }
-    // Changing the user resets both of these. Die with the daemon, even if it is
-    // killed; if it is already gone, standard input is closed and run() ends.
-    ::prctl(PR_SET_PDEATHSIG, SIGKILL);
-    ::prctl(PR_SET_DUMPABLE, 0); // holds credentials: no core dumps or ptrace
-    return run(argv[1], tun_fd);
+    try
+    {
+        platform::drop_privileges(argc, argv);
+    }
+    catch (const std::exception &e)
+    {
+        emit_exit(true, std::string("cannot give up privileges: ") + e.what());
+        return 1;
+    }
+    return run(*device);
 }
 
 } // namespace

@@ -1,0 +1,19 @@
+{
+    "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+    "name": "ovpn3-engine",
+    "version-string": "0.1.0",
+    "description": "Libraries for building with MSVC. scripts/build-engine-windows.sh does the same for MinGW.",
+    "builtin-baseline": "9eec002df1cd109f8f104cd966a763daf9751489",
+    "dependencies": [
+        "asio",
+        "jsoncpp",
+        "lz4",
+        "openssl",
+        "tap-windows6",
+        "xxhash",
+        {
+            "name": "pkgconf",
+            "host": true
+        }
+    ]
+}
