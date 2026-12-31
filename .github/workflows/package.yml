@@ -148,7 +148,8 @@ jobs:
           cache-on-failure: true # the libraries are fine even if our code is not
       # vcpkg itself decides whether a library in there still fits: it compares the
       # sources, the options and the compiler. OpenSSL alone takes six minutes.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vcpkg
         if: inputs.cache
         with:
           path: ${{ runner.temp }}/vcpkg-libraries
@@ -177,6 +178,11 @@ jobs:
               -DPKG_CONFIG_EXECUTABLE="$PWD/engine/build/windows/vcpkg_installed/x64-windows/tools/pkgconf/pkgconf.exe"
           cmake --build engine/build/windows --config Release
           engine/build/windows/Release/ovpn3-engine.exe --version
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: inputs.cache && steps.vcpkg.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/vcpkg-libraries
+          key: ${{ steps.vcpkg.outputs.cache-primary-key }}
       - name: Build the installer and the portable version
         id: files
         run: INNO_SETUP_DIR="$RUNNER_TEMP/inno-setup" scripts/package-windows.sh $CHANNEL
