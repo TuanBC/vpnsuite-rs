@@ -12,8 +12,19 @@ mod path;
 #[cfg(target_os = "linux")]
 mod linux;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+mod windows_filter;
+/// Decisions of the Windows backend, free of system calls so that they are
+/// tested on every platform.
+#[cfg(any(windows, test))]
+mod windows_logic;
+
 #[cfg(target_os = "linux")]
 pub use linux::LinuxBackend as SystemBackend;
+#[cfg(windows)]
+pub use windows::WindowsBackend as SystemBackend;
 
 pub use journal::{ProcessRef, write_atomic};
 pub use manager::{NetManager, NetworkChange};
@@ -97,6 +108,26 @@ pub enum DnsBackup {
         path: std::path::PathBuf,
         original: FileState,
     },
+    /// Rules in the Windows name resolution policy table, which are recognised
+    /// by their fixed identifiers, and static settings of the tunnel adapter.
+    #[cfg(windows)]
+    Nrpt {
+        dev: String,
+        /// The adapter's GUID; its name could belong to a new adapter later.
+        adapter: String,
+        ipv4: AdapterDns,
+        ipv6: AdapterDns,
+        /// Whether the registry key for local rules was there before.
+        had_table: bool,
+    },
+}
+
+/// Static DNS settings of a Windows adapter, as stored in the registry.
+#[cfg(windows)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterDns {
+    pub servers: String,
+    pub search: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
