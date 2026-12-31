@@ -71,7 +71,7 @@ and static-key profiles are refused at import with the reason. The group `old` i
 `scripts/security-scan.sh` runs the same checks locally and in CI, on every push and weekly: Semgrep (public rules plus
 `.semgrep/rules.yml` for this project's own), Trivy, cargo-deny, gitleaks, zizmor, cppcheck, ShellCheck, and searches for
 binaries, invisible characters and unsafe downloads. Clang's static analyzer checks the engine. All of them are free and
-open source, and `scripts/ci.sh` runs everything without GitHub. Actions are pinned to commits, scanners to
+open source, and `scripts/ci.sh` runs the Linux checks without GitHub. Actions are pinned to commits, scanners to
 checksums. Every check was tried against a planted problem.
 
 The C libraries and drivers that ship are in no lock file, so releases and nightlies scan their SBOMs with grype, and the

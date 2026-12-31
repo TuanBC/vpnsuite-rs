@@ -34,7 +34,7 @@ group runs in private namespaces and never touches the host's network. If the ke
 libasio-dev libssl-dev liblz4-dev libxxhash-dev libjsoncpp-dev`. `rust-toolchain.toml` pins the compiler; `Cargo.toml`
 names the oldest that must work. `scripts/fetch-test-kernel.sh` gets a kernel for `tests/vm.sh`.
 
-`scripts/ci.sh` runs the whole CI locally, `scripts/ci.sh quick` the part without packaging and end-to-end tests. Security
+`scripts/ci.sh` runs the Linux part of CI locally, `scripts/ci.sh quick` without packaging and end-to-end tests. Security
 checks alone: `scripts/security-scan.sh`, after a build also `scripts/security-scan.sh binaries clang auditable`, and
 `sbom` after packaging. CI uses only free and
 open-source tools: no paid services, no CodeQL, no attestations. A finding is fixed; if it truly does not apply, the exception goes next to the code

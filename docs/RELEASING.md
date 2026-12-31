@@ -13,11 +13,13 @@ Both contain:
 
 | File | |
 | :--- | :--- |
-| `vpnsuite_..._amd64.deb` | Ubuntu 24.04 |
-| `vpnsuite-...-windows-x64-setup.exe` | Windows installer (experimental) |
-| `vpnsuite-...-windows-x64-portable.zip` | Windows without installing (experimental) |
-| `*.cdx.json`, `*-windows.cdx.json` | SBOMs: what is inside, including the C libraries and drivers |
+| `vpnsuite_<version>_amd64.deb` | Ubuntu 24.04 |
+| `vpnsuite-<version>-setup.exe` | Windows installer, 64-bit (experimental) |
+| `vpnsuite-<version>-portable.zip` | Windows without installing, 64-bit (experimental) |
+| `vpnsuite_<version>.cdx.json`, `vpnsuite-<version>-windows.cdx.json` | SBOMs: what is inside, including the C libraries and drivers |
 | `SHA256SUMS`, `SHA256SUMS-windows` | Checksums of the Linux and Windows files |
+
+For a release candidate `0.2.0-rc.1`, the Linux names say `0.2.0.rc.1` and the Windows names `0.2.0-rc.1`.
 
 A release is only published if every job succeeded, the Windows ones included. Windows is marked experimental because
 the CI installs and runs it but has no VPN server there; what runs a session with a server is the Windows engine under
@@ -46,16 +48,30 @@ Choose the number by what changes for users: `0.1.1` for fixes, `0.2.0` for new 
 
 ## Without GitHub Actions
 
-`scripts/ci.sh` does what the Linux jobs do, on your computer and for free, and leaves the files in `dist/release`:
+`scripts/ci.sh` does on your computer, for free, most of what the Linux jobs do, and leaves the files in `dist/release`.
+For a release, give it a kernel, so that it also installs, upgrades and removes the package in a virtual machine:
 
 ```bash
-scripts/ci.sh
+scripts/fetch-test-kernel.sh target/kernel
+KERNEL_DIR="$PWD/target/kernel" scripts/ci.sh
+```
+
+Read the `NOT CHECKED` lines at the end: what needs a tool or a login that is missing is left out. That is lintian, the
+upgrade from the last release (`gh`), and the Windows engine under Wine. Nothing that runs on Windows is checked at all:
+no tests of the Windows code, and nothing of the installer or the portable version. The package job's list of system
+packages is in `.github/workflows/package.yml`.
+
+On a release commit whose tag exists (`scripts/release.sh tag`):
+
+```bash
 scripts/release-notes.sh 0.2.0 >notes.md
 gh release create v0.2.0 --verify-tag --draft --notes-file notes.md dist/release/*
 ```
 
 Look at the draft on GitHub, then publish it there. The Windows files are built by `scripts/package-windows.sh`, only on
-Windows, into `dist/release-windows`: programs cross-compiled on Linux crashed there.
+Windows, into `dist/release-windows`: programs cross-compiled on Linux crashed there. To publish them too, run
+`tests/windows-package.ps1` and `tests/windows-portable.ps1` there, copy the folder to the Linux computer, scan its SBOM
+with `scripts/security-scan.sh sbom`, and add the files to the draft before you publish it.
 
 ## Watching what was published
 
