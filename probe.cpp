@@ -132,8 +132,8 @@ int wmain(int argc, wchar_t **argv)
     if (argc == 3) return child(argv[2]);
     whoami("parent");
     load(); { H a = create(L"setup", L"VPN", nullptr); say("installer step", a != nullptr); if (a) closeA(a); }
-    spawn(L"create", true);
-    spawn(L"create", true);
+    H held = create(L"probe0", L"VPN", nullptr); say("helper creates the adapter", held != nullptr);
+    if (held) { spawn(L"open", true); spawn(L"open", true); closeA(held); say("helper closes it", true); }
     fprintf(out, "FINISHED\n"); fclose(out);
     return 0;
 }
