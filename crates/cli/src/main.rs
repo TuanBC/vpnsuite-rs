@@ -387,10 +387,12 @@ async fn connect_and_wait(
 }
 
 /// After an update, this program and the service can be of different versions.
-async fn version_mismatch(client: &mut Client) -> Result<Option<String>> {
-    match call(client, Command::Status).await? {
-        Reply::Status(status) => Ok(status.mismatch()),
-        _ => bail!("unexpected reply"),
+/// A status that cannot be read is no reason to stop: the command that was asked
+/// for, such as disconnecting, may still be understood.
+async fn version_mismatch(client: &mut Client) -> Option<String> {
+    match client.call(Command::Status).await {
+        Ok(Reply::Status(status)) => status.mismatch(),
+        _ => None,
     }
 }
 
@@ -407,7 +409,7 @@ async fn run(cli: Cli) -> Result<()> {
         _ => anyhow::anyhow!("cannot reach the VPN service at {address}: {e}"),
     })?;
     // Only a warning: disconnecting must work all the same.
-    if let Some(message) = version_mismatch(&mut client).await? {
+    if let Some(message) = version_mismatch(&mut client).await {
         eprintln!("vpnctl: warning: {message}");
     }
     let reply = match cli.action {
@@ -666,7 +668,7 @@ mod tests {
                 writer // open until the client has read
             });
             let mut client = Client::connect(path.to_str().unwrap()).await.unwrap();
-            let found = version_mismatch(&mut client).await.unwrap();
+            let found = version_mismatch(&mut client).await;
             match expected {
                 None => assert_eq!(found, None),
                 Some(words) => assert!(found.as_ref().is_some_and(|m| m.contains(words) && m.contains("9.9"))),
@@ -674,6 +676,36 @@ mod tests {
             drop(daemon.await.unwrap());
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// A status in a form that this program does not know must not keep it from
+    /// disconnecting.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_status_does_not_stop_the_next_command() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("vpnctl-test-{}-unreadable", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("socket");
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut requests = tokio::io::BufReader::new(reader).lines();
+            requests.next_line().await.unwrap().unwrap();
+            writer.write_all(b"{\"type\":\"from the future\"}\n").await.unwrap();
+            let request = requests.next_line().await.unwrap().unwrap();
+            let id = serde_json::from_str::<serde_json::Value>(&request).unwrap()["id"].as_u64().unwrap();
+            let reply = ServerMsg::Reply { id, reply: Reply::Ok };
+            writer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await.unwrap();
+            writer
+        });
+        let mut client = Client::connect(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(version_mismatch(&mut client).await, None);
+        assert!(matches!(call(&mut client, Command::Disconnect).await, Ok(Reply::Ok)));
+        drop(daemon.await.unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
