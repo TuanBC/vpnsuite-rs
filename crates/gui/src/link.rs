@@ -352,10 +352,12 @@ async fn session(
                         }
                     }
                     ToLink::Connect(profile) if !profile.needs_credentials && !profile.needs_key_passphrase => {
+                        state.pending = None; // of an attempt that was given up
                         let credentials = Credentials::default();
                         client.send(Command::Connect { profile_id: profile.id, credentials }).await.map_err(lost)?;
                     }
                     ToLink::Connect(profile) => {
+                        state.pending = None;
                         let (tx, deliver) = (tx.clone(), deliver.clone());
                         tokio::spawn(async move {
                             match keychain::load(&profile.id).await {
