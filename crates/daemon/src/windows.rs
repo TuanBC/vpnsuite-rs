@@ -24,14 +24,18 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 use windows_sys::Win32::Foundation::{
-    ERROR_ALIAS_EXISTS, ERROR_MEMBER_IN_ALIAS, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
-    ERROR_SERVICE_NOT_ACTIVE,
+    ERROR_ALIAS_EXISTS, ERROR_MEMBER_IN_ALIAS, ERROR_MEMBER_NOT_IN_ALIAS, ERROR_SERVICE_DOES_NOT_EXIST,
+    ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE,
 };
 use windows_sys::Win32::NetworkManagement::NetManagement::*;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::EventLog::*;
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
+use windows_sys::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSDomainName, WTSFreeMemory, WTSQuerySessionInformationW,
+    WTSUserName,
+};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, FOLDERID_ProgramFiles, SHGetKnownFolderPath};
@@ -57,9 +61,13 @@ struct Arguments {
 enum Action {
     /// Register the service, so that it starts with Windows, and start it
     Install {
-        /// Let this account control the VPN. It has to sign in again afterwards
+        /// Let this account, and whoever is at the screen, control the VPN
         #[arg(long, value_name = "ACCOUNT")]
         allow: Option<String>,
+        /// Let everyone who signs in to this computer control the VPN. Without
+        /// this, an earlier such permission is withdrawn
+        #[arg(long)]
+        allow_everyone: bool,
     },
     /// Stop the service, restore the network and remove the service
     Uninstall,
@@ -91,7 +99,7 @@ pub fn main() -> Result<()> {
         return Err(io::Error::last_os_error()).context("cannot restrict library loading");
     }
     match Arguments::parse().action {
-        Action::Install { allow } => install(allow.as_deref()),
+        Action::Install { allow, allow_everyone } => install(allow.as_deref(), allow_everyone),
         Action::Uninstall => uninstall(),
         Action::Run(options) if options.console => run(&options, end_of_console(), || println!("ready")),
         Action::Run(_) => service_dispatcher::start(SERVICE, service_entry)
@@ -275,7 +283,7 @@ fn error_code(e: &windows_service::Error) -> Option<u32> {
     }
 }
 
-fn install(allow: Option<&str>) -> Result<()> {
+fn install(allow: Option<&str>, allow_everyone: bool) -> Result<()> {
     let program = own_path()?.canonicalize()?;
     // Windows runs this file with full rights, so ordinary users must not be able
     // to replace it. Only here is that certain.
@@ -286,7 +294,13 @@ fn install(allow: Option<&str>) -> Result<()> {
     add_group()?;
     if let Some(account) = allow {
         add_member(account)?;
+        // With somebody else's administrator password, `allow` names that
+        // administrator and not the person who is installing.
+        if let Some(user) = session_user() {
+            add_member(&user)?;
+        }
     }
+    set_everyone(allow_everyone)?;
     security::make_private(&data_directory()?)?;
 
     let access = ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE;
@@ -314,7 +328,7 @@ fn install(allow: Option<&str>) -> Result<()> {
     if service.query_status()?.current_state == ServiceState::Stopped {
         service.start::<&OsStr>(&[]).context("cannot start the service; see the event log")?;
     }
-    println!("The service is installed. Members of the group \"{GROUP}\" can use it after signing in again.");
+    println!("The service is installed. Members of the group \"{GROUP}\" can use it.");
     Ok(())
 }
 
@@ -394,6 +408,48 @@ fn add_member(account: &str) -> Result<()> {
     match unsafe { NetLocalGroupAddMembers(null(), security::wide(GROUP).as_ptr(), 3, (&raw const info).cast(), 1) } {
         ERROR_MEMBER_IN_ALIAS => Ok(()),
         code => net_result(code).with_context(|| format!("cannot add \"{account}\" to the group \"{GROUP}\"")),
+    }
+}
+
+/// Who is signed in to the screen this program was started from. Elevation keeps
+/// the screen, even with another account's password. `None` for services.
+fn session_user() -> Option<String> {
+    let query = |class| {
+        let mut text = null_mut();
+        let mut size = 0;
+        // SAFETY: on success the result is a string that ends in zero, ours to free.
+        unsafe {
+            if WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, class, &mut text, &mut size)
+                == 0
+            {
+                return None;
+            }
+            let units = std::slice::from_raw_parts(text, (0..).take_while(|i| *text.add(*i) != 0).count());
+            let result = String::from_utf16(units).ok();
+            WTSFreeMemory(text.cast());
+            result.filter(|s| !s.is_empty())
+        }
+    };
+    Some(format!("{}\\{}", query(WTSDomainName)?, query(WTSUserName)?))
+}
+
+/// Put INTERACTIVE, which is everyone who signs in here, into the group or take
+/// it out. By its SID, because its name depends on the language of Windows.
+fn set_everyone(everyone: bool) -> Result<()> {
+    let sid = security::Sid::parse("S-1-5-4")?;
+    let info = LOCALGROUP_MEMBERS_INFO_0 { lgrmi0_sid: sid.as_ptr() };
+    let group = security::wide(GROUP);
+    // SAFETY: level 0 takes this structure; the SID and the name outlive the calls.
+    let code = unsafe {
+        if everyone {
+            NetLocalGroupAddMembers(null(), group.as_ptr(), 0, (&raw const info).cast(), 1)
+        } else {
+            NetLocalGroupDelMembers(null(), group.as_ptr(), 0, (&raw const info).cast(), 1)
+        }
+    };
+    match code {
+        ERROR_MEMBER_IN_ALIAS | ERROR_MEMBER_NOT_IN_ALIAS => Ok(()),
+        code => net_result(code).context("cannot change who may use the VPN"),
     }
 }
 

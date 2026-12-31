@@ -15,8 +15,17 @@ function Check([string] $Name, [scriptblock] $Test) {
     try { $ok = [bool](& $Test | Select-Object -Last 1); $why = '' } catch { $ok = $false; $why = "$_" }
     if ($ok) { Write-Host "PASS  $Name" } else { $script:failed++; Write-Host "FAIL  $Name  $why" }
 }
-function Start-Setup([string] $File) {
-    (Start-Process $File -Wait -PassThru -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', "/LOG=`"$log`"").ExitCode
+function Start-Setup([string] $File, [string] $More = '') {
+    (Start-Process $File -Wait -PassThru -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART $More", "/LOG=`"$log`"").ExitCode
+}
+# Whether the service's pipe lets this user or group in by name.
+function Test-PipeAllows([string] $Sid) {
+    $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', 'vpnsuite', 'InOut')
+    try {
+        $pipe.Connect(5000)
+        $acl = if ($PSVersionTable.PSEdition -eq 'Core') { [IO.Pipes.PipesAclExtensions]::GetAccessControl($pipe) } else { $pipe.GetAccessControl() }
+        [bool]($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $Sid })
+    } finally { $pipe.Dispose() }
 }
 # Routes with our mark, as in crates/core-net.
 function Get-OurRoutes { Get-NetRoute -ErrorAction SilentlyContinue | Where-Object RouteMetric -In 57, 58 }
@@ -36,6 +45,10 @@ Check 'ordinary users have no access to the data' {
     $ids = $acl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }
     $acl.AreAccessRulesProtected -and -not ($ids | Where-Object { $_ -notin 'S-1-5-18', 'S-1-5-32-544' })
 }
+Check 'the installing account needs no new sign-in' {
+    Test-PipeAllows ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+}
+Check '  and not everyone is let in' { -not (Test-PipeAllows 'S-1-5-4') }
 Check 'vpnctl reaches the service' { & $ctl status | Out-Host; $LASTEXITCODE -eq 0 }
 Check 'the pipe name cannot be taken' {
     try { [IO.Pipes.NamedPipeServerStream]::new('vpnsuite', 'InOut', 1).Dispose(); $false } catch { $true }
@@ -106,6 +119,11 @@ Check 'Windows starts the service again after a crash' {
 }
 Check '  none of our routes are left' { -not (Get-OurRoutes) }
 $listener.Stop()
+
+Check 'it can be installed for everyone' { (Start-Setup $Setup '/VPNUSERS=everyone') -eq 0 }
+Check '  everyone is let in' { Test-PipeAllows 'S-1-5-4' }
+Check '  an update keeps the choice' { (Start-Setup $Setup) -eq 0 -and (Test-PipeAllows 'S-1-5-4') }
+Check '  and it can be taken back' { (Start-Setup $Setup '/VPNUSERS=me') -eq 0 -and -not (Test-PipeAllows 'S-1-5-4') }
 
 Check 'it can be removed' { (Start-Setup (Get-ChildItem "$app\unins*.exe").FullName) -eq 0 }
 Start-Sleep 3 # the uninstaller works on from a copy of itself

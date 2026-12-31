@@ -77,6 +77,36 @@ Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\EventLog\Application\VPN 
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\EventLog\Application\VPN Suite"; ValueType: dword; ValueName: "TypesSupported"; ValueData: "7"
 
 [Code]
+var
+  Who: TInputOptionWizardPage;
+
+// "me" or "everyone": from /VPNUSERS=..., or else as last time.
+function Users: String;
+begin
+  if Who.SelectedValueIndex = 1 then
+    Result := 'everyone'
+  else
+    Result := 'me';
+end;
+
+procedure InitializeWizard;
+begin
+  Who := CreateInputOptionPage(wpLicense, 'Who may use the VPN?',
+    'The program is installed for the whole computer, because its service directs all traffic.',
+    'Choose who can connect and disconnect:', True, False);
+  Who.Add('Only me');
+  Who.Add('Everyone who signs in to this computer (any of them can change where all traffic goes)');
+  if ExpandConstant('{param:VPNUSERS|' + GetPreviousData('Users', 'me') + '}') = 'everyone' then
+    Who.SelectedValueIndex := 1
+  else
+    Who.SelectedValueIndex := 0;
+end;
+
+procedure RegisterPreviousData(PreviousDataKey: Integer);
+begin
+  SetPreviousData(PreviousDataKey, 'Users', Users);
+end;
+
 function Run(FileName, Parameters: String; var Code: Integer): Boolean;
 begin
   Log('Running ' + FileName + ' ' + Parameters);
@@ -109,13 +139,18 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Everyone: String;
 begin
   if CurStep <> ssPostInstall then
     exit;
   // Once with full rights: the engine has fewer when it runs.
   MustRun('Installing the network driver', ExpandConstant('{app}\ovpn3-engine.exe'), '--install-driver');
+  Everyone := '';
+  if Users = 'everyone' then
+    Everyone := ' --allow-everyone';
   MustRun('Installing the service', ExpandConstant('{app}\vpn-daemon.exe'),
-    'install --allow "' + ExpandConstant('{username}') + '"');
+    'install --allow "' + ExpandConstant('{username}') + '"' + Everyone);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

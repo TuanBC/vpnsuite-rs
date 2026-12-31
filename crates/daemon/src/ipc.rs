@@ -194,7 +194,7 @@ mod unix {
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use crate::platform::security::{Descriptor, local_group, pipe_client};
+    use crate::platform::security::{Descriptor, local_group, local_group_members, pipe_client};
     use anyhow::Context;
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
     use vpnsuite_protocol::transport::CLIENT_ACCESS;
@@ -207,8 +207,8 @@ mod windows {
         next: NamedPipeServer,
     }
 
-    /// Who may use the pipe: the system, administrators and the members of
-    /// `group`, but nobody over the network. Administrators own it, which clients
+    /// Who may use the pipe: the system, administrators and `allowed` (the group
+    /// and its members), but nobody over the network. Administrators own it, which clients
     /// check.
     ///
     /// The group mirrors Linux. "Everyone at the keyboard" would be simpler, but
@@ -217,8 +217,8 @@ mod windows {
     /// Members get [`CLIENT_ACCESS`] and not "generic write", which contains the
     /// right to create further instances of the pipe. With it, one member could
     /// pose as the service and collect the passwords of others.
-    fn access(group: Option<&str>) -> String {
-        let members = group.map_or(String::new(), |sid| format!("(A;;{CLIENT_ACCESS:#x};;;{sid})"));
+    fn access(allowed: &[String]) -> String {
+        let members: String = allowed.iter().map(|sid| format!("(A;;{CLIENT_ACCESS:#x};;;{sid})")).collect();
         format!("O:BAD:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA){members}")
     }
 
@@ -231,11 +231,20 @@ mod windows {
     }
 
     pub fn bind(name: &str, group: &str) -> Result<Listener> {
-        let sid = local_group(group);
-        if sid.is_none() {
-            eprintln!("group \"{group}\" does not exist: only administrators can control the VPN");
+        let mut allowed = Vec::new();
+        match local_group(group) {
+            Some(sid) => {
+                allowed.push(sid);
+                // Read once: who is added later gets in with the group, after
+                // signing in again.
+                allowed.extend(local_group_members(group));
+            }
+            None => eprintln!(
+                "no group \"{group}\" on this computer, so only administrators can control the VPN \
+                 (this is normal for the portable version)"
+            ),
         }
-        let descriptor = Descriptor::parse(&access(sid.as_deref()))?;
+        let descriptor = Descriptor::parse(&access(&allowed))?;
         // Fails if the name is taken, whoever took it.
         let next = create(name, &descriptor, true).with_context(|| format!("cannot listen on {name}"))?;
         Ok(Listener { name: name.to_owned(), descriptor, next })
@@ -273,8 +282,12 @@ mod windows {
         fn members_cannot_create_pipes() {
             const FILE_CREATE_PIPE_INSTANCE: u32 = 4;
             const { assert!(CLIENT_ACCESS & FILE_CREATE_PIPE_INSTANCE == 0) };
-            assert!(Descriptor::parse(&access(Some("S-1-5-32-545"))).is_ok());
-            assert!(!access(None).contains("BU"));
+            let two = ["S-1-5-32-545".to_owned(), "S-1-5-21-1-2-3-1001".to_owned()];
+            assert!(Descriptor::parse(&access(&two)).is_ok());
+            assert!(access(&two).contains("S-1-5-21-1-2-3-1001"));
+            assert!(!access(&[]).contains("BU"));
+            assert!(local_group_members("Administrators").iter().any(|sid| sid.starts_with("S-1-5-")));
+            assert!(local_group_members("no such group").is_empty());
         }
 
         fn name(test: &str) -> String {
@@ -304,7 +317,7 @@ mod windows {
                 let mut client = Client::connect(&name).await.unwrap();
                 assert!(matches!(client.call(Command::Resume).await.unwrap(), Reply::Ok));
             }
-            let server = create(&format!("{name}-2"), &Descriptor::parse(&access(None)).unwrap(), true).unwrap();
+            let server = create(&format!("{name}-2"), &Descriptor::parse(&access(&[])).unwrap(), true).unwrap();
             let client = std::fs::File::options().read(true).write(true).open(format!("{name}-2")).unwrap();
             server.connect().await.unwrap();
             assert!(pipe_client(&server).unwrap().starts_with("S-1-"));

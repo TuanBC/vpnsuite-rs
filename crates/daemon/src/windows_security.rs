@@ -9,6 +9,9 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::NetworkManagement::NetManagement::{
+    LOCALGROUP_MEMBERS_INFO_0, MAX_PREFERRED_LENGTH, NetApiBufferFree, NetLocalGroupGetMembers,
+};
 use windows_sys::Win32::Security::Authorization::*;
 use windows_sys::Win32::Security::*;
 use windows_sys::Win32::Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT};
@@ -71,6 +74,25 @@ impl Descriptor {
     }
 }
 
+/// A user or group id in its binary form.
+pub struct Sid(Local);
+
+impl Sid {
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut sid = null_mut();
+        // SAFETY: the text ends in zero; the result is ours to free.
+        if unsafe { ConvertStringSidToSidW(wide(text).as_ptr(), &mut sid) } == 0 {
+            return Err(io::Error::last_os_error()).context("invalid user id");
+        }
+        Ok(Self(Local(sid)))
+    }
+
+    /// Valid for as long as `self`.
+    pub fn as_ptr(&self) -> PSID {
+        self.0.0
+    }
+}
+
 /// `sid` must be valid.
 unsafe fn sid_to_string(sid: PSID) -> Option<String> {
     let mut text = null_mut();
@@ -105,6 +127,41 @@ pub fn local_group(name: &str) -> Option<String> {
     };
     // SAFETY: the call succeeded, so the buffer holds a SID.
     (ok != 0 && kind == SidTypeAlias).then(|| unsafe { sid_to_string(sid.as_mut_ptr().cast()) })?
+}
+
+/// The accounts that are in a group on this computer.
+///
+/// Someone who was just added does not have the group in their token until they
+/// sign in again, but they do have their own SID.
+pub fn local_group_members(name: &str) -> Vec<String> {
+    let mut buffer = null_mut();
+    let (mut read, mut total) = (0, 0);
+    // SAFETY: level 0 returns an array of LOCALGROUP_MEMBERS_INFO_0, ours to free.
+    let code = unsafe {
+        NetLocalGroupGetMembers(
+            null(),
+            wide(name).as_ptr(),
+            0,
+            &mut buffer,
+            MAX_PREFERRED_LENGTH,
+            &mut read,
+            &mut total,
+            null_mut(),
+        )
+    };
+    let mut members = Vec::new();
+    if !buffer.is_null() {
+        if code == 0 {
+            // SAFETY: the call succeeded, so the buffer holds `read` entries with valid SIDs.
+            unsafe {
+                let entries = std::slice::from_raw_parts(buffer.cast::<LOCALGROUP_MEMBERS_INFO_0>(), read as usize);
+                members.extend(entries.iter().filter_map(|e| sid_to_string(e.lgrmi0_sid)));
+            }
+        }
+        // SAFETY: allocated by the call above.
+        unsafe { NetApiBufferFree(buffer.cast()) };
+    }
+    members
 }
 
 /// The user at the other end of a pipe.

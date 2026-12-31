@@ -18,6 +18,7 @@ export struct LogRow { time: string, severity: int, message: string }
 // the values; the views only read them and raise callbacks.
 export global AppState {
     in property <bool> service-available;
+    in property <string> service-title;
     in property <string> service-message;
 
     in property <Phase> phase;

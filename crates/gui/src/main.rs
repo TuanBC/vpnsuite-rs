@@ -101,8 +101,9 @@ impl Ui {
                 self.set_status(*status);
                 self.show_speed();
             }
-            ToUi::Unavailable(message) => {
+            ToUi::Unavailable { title, message } => {
                 self.state().set_service_available(false);
+                self.state().set_service_title(title.into());
                 self.state().set_service_message(message.into());
                 self.set_profiles(vec![]);
                 self.set_status(Status::default());

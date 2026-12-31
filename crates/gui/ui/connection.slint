@@ -260,7 +260,7 @@ export component ConnectionView inherits VerticalLayout {
         VerticalLayout {
             padding: 18px;
             spacing: 8px;
-            Text { text: "The VPN service is not running"; color: Theme.text; font-size: 16px; font-weight: 600; wrap: word-wrap; }
+            Text { text: AppState.service-title; color: Theme.text; font-size: 16px; font-weight: 600; wrap: word-wrap; }
             Text { text: AppState.service-message; color: Theme.text-soft; font-size: 13px; wrap: word-wrap; }
         }
     }
