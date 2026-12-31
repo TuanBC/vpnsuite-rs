@@ -54,6 +54,7 @@ with its reason. A scanner that covered nothing must fail, never pass.
 
 ## Conventions
 
+- OpenVPN means OpenVPN 3 Core, on every platform. Do not add OpenVPN 2.x to the product; it is only the test server.
 - Backends report events; only the controller decides. OS-specific code stays behind `core_net::Backend`.
 - UI: colors only in `gui/ui/theme.slint`, state only through the `AppState` global, no blocking calls on the UI thread. A
   status is never shown by color alone. Logs use `ListView`.
