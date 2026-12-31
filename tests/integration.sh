@@ -394,6 +394,10 @@ test_blocked() {
 
 # What routes alone cannot hold, and the firewall must.
 test_filter() {
+    # A public network on the local link, as a hostile network may claim it.
+    client ip addr add 192.0.2.2/24 dev eth0
+    ip -n ovl-gw1 addr add 192.0.2.1/24 dev to-client
+    original="$(snapshot)"
     check "without the VPN a bound socket goes out directly" equal "$(bound_web)" 10.80.1.2
 
     connect full
@@ -410,6 +414,8 @@ test_filter() {
     check "  over TLS too" not may_send 10.80.1.1 853
     check "  the local network itself stays usable" may_send 10.80.1.1 9999
 
+    check "a public network on the link is routed into the tunnel" bash -c "ip netns exec ovl-client ip route get 192.0.2.1 | grep -q vpnsuite0"
+    check "  and cannot be reached past it" not client ping -c1 -W1 -I eth0 192.0.2.1
 
     client nft flush ruleset
     check "rules that another program flushes come back" until_true 15 filtered

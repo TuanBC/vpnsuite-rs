@@ -1,6 +1,6 @@
 use crate::journal::{Journal, ProcessRef};
 use crate::path::direct_route;
-use crate::{Backend, DnsConfig, Egress, Firewall, Helper, Route, Server, Target, TunnelConfig, is_local};
+use crate::{Backend, DnsConfig, Egress, Firewall, Helper, KernelRoute, Route, Server, Target, TunnelConfig, is_local};
 use anyhow::{Context, Result, anyhow, bail};
 use ipnet::IpNet;
 use std::net::IpAddr;
@@ -19,6 +19,8 @@ const MAX_ROUTES: usize = 1000;
 /// Servers that can be excepted from the tunnel at once: more than the peers a
 /// profile may name, and few enough that a flood of addresses opens little.
 const MAX_PINS: usize = 128;
+/// Public networks on the local link that are pulled into a full tunnel.
+const MAX_PUBLIC_LINKS: usize = 32;
 
 pub struct NetManager<B: Backend> {
     backend: B,
@@ -354,6 +356,24 @@ impl<B: Backend> NetManager<B> {
         } else if ipv6 && config.blocks_ipv6() {
             plan.extend(halves(true).map(|dest| Route { dest, target: Target::Unreachable }));
         }
+        // A network on the local link is more specific than those halves and
+        // would be reached directly. Only private ones are local: what else the
+        // link claims goes the way of everything else, in halves of its own.
+        for v6 in [false, true] {
+            let tunneled = if v6 { ipv6 && config.full_ipv6 } else { config.full_ipv4 };
+            let refused = v6 && ipv6 && config.blocks_ipv6();
+            if !tunneled && !refused {
+                continue;
+            }
+            for net in self.public_links(&self.backend.routes(v6)?) {
+                for half in net.subnets(net.prefix_len() + 1).into_iter().flatten() {
+                    plan.push(match tunneled {
+                        true => into_tunnel(half),
+                        false => Route { dest: half, target: Target::Unreachable },
+                    });
+                }
+            }
+        }
         // The interface itself only gets host addresses; see the Linux backend.
         let subnets = config.addresses.iter().filter(|a| a.prefix_len() < a.max_prefix_len());
         for dest in subnets.chain(&config.routes).filter(|r| ipv6 || r.addr().is_ipv4()) {
@@ -385,6 +405,23 @@ impl<B: Backend> NetManager<B> {
         let mut all: Vec<Route> = guards.collect();
         all.extend(unique);
         Ok(all)
+    }
+
+    /// Networks on a link, other than the tunnel, that are neither private nor
+    /// meant for the link only.
+    fn public_links(&self, routes: &[KernelRoute]) -> Vec<IpNet> {
+        let mut nets: Vec<IpNet> = routes
+            .iter()
+            .filter(|r| !r.ours && !r.unreachable && r.gateway.is_none() && r.dev != self.dev)
+            .map(|r| r.dest.trunc())
+            // Shorter than /8 is a default route by another name.
+            .filter(|net| (8..net.max_prefix_len()).contains(&net.prefix_len()))
+            .filter(|net| !is_local(net) && !net.addr().is_multicast() && !net.addr().is_loopback())
+            .collect();
+        nets.sort();
+        nets.dedup();
+        nets.truncate(MAX_PUBLIC_LINKS);
+        nets
     }
 
     fn apply_dns(&mut self, dns: &DnsConfig, full: bool) -> Result<()> {
@@ -480,13 +517,21 @@ impl<B: Backend> NetManager<B> {
         }
         if let Some(config) = self.active.clone() {
             let dns_lost = self.journal.entries.dns.as_ref().is_some_and(|b| !self.backend.dns_intact(b));
-            if change == NetworkChange::Moved || dns_lost || !self.routes_present()? {
+            if change == NetworkChange::Moved || dns_lost || !self.routes_present()? || self.plan_changed(&config)? {
                 self.try_activate(&config)?;
             } else {
                 self.sync_firewall()?;
             }
         }
         Ok(change)
+    }
+
+    /// Whether the network now calls for other routes, as when an interface with
+    /// public addresses appears.
+    fn plan_changed(&self, config: &TunnelConfig) -> Result<bool> {
+        let now = self.plan(config)?;
+        let routed = &self.journal.entries.tunnel;
+        Ok(now.len() != routed.len() || now.iter().any(|r| !routed.contains(r)))
     }
 
     fn routes_present(&self) -> Result<bool> {
@@ -527,7 +572,7 @@ fn halves(v6: bool) -> [IpNet; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DnsBackup, DnsServer, FileState, KernelRoute};
+    use crate::{DnsBackup, DnsServer, FileState};
     use std::sync::{Arc, Mutex};
 
     /// An in-memory system that can fail, or "crash", at the Nth change.
@@ -1019,6 +1064,43 @@ mod tests {
         assert!(filter.refused.iter().all(|n| n.prefix_len() > 1), "{filter:?}");
         m.deactivate().unwrap();
         assert_eq!(s.world().firewall, None);
+    }
+
+    #[test]
+    fn public_networks_on_the_link_go_through_a_full_tunnel() {
+        let s = Setup::new();
+        let link = |dest: &str| KernelRoute {
+            dest: dest.parse().unwrap(),
+            dev: "eth0".into(),
+            gateway: None,
+            metric: 100,
+            unreachable: false,
+            ours: false,
+        };
+        let public = ["203.0.113.0/24", "2001:db8:5::/64"];
+        let local = ["192.168.1.0/24", "169.254.0.0/16", "224.0.0.0/4", "fe80::/64", "fd00:1::/64"];
+        s.fake.0.lock().unwrap().routes.extend(public.iter().chain(&local).map(|d| link(d)));
+        let mut m = s.manager();
+        m.activate(&full()).unwrap();
+        let halves = ["203.0.113.0/25 tun", "203.0.113.128/25 tun", "203.0.113.0/25 block", "203.0.113.128/25 block"];
+        for half in halves.iter().chain(&["2001:db8:5::/65 block", "2001:db8:5:0:8000::/65 block"]) {
+            assert!(s.ours().contains(&(*half).to_owned()), "{half} in {:?}", s.ours());
+        }
+        let kept = |r: &String| ["192.168.1", "169.254", "224.", "fe80", "fd00"].iter().any(|p| r.starts_with(p));
+        assert!(!s.ours().iter().any(kept), "{:?}", s.ours());
+
+        // An interface with another one appears while connected.
+        s.fake.0.lock().unwrap().routes.push(link("198.51.100.0/24"));
+        m.check_network().unwrap();
+        assert!(s.ours().contains(&"198.51.100.0/25 tun".to_owned()));
+
+        m.deactivate().unwrap();
+        assert!(s.ours().is_empty(), "{:?}", s.ours());
+
+        // A split tunnel has no say about them.
+        let split = TunnelConfig { full_ipv4: false, dns: DnsConfig::default(), ..full() };
+        m.activate(&split).unwrap();
+        assert!(!s.ours().iter().any(|r| r.starts_with("203.0.113") || r.starts_with("198.51")));
     }
 
     #[test]
