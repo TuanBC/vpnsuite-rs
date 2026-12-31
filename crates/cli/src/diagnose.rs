@@ -4,7 +4,7 @@
 
 use crate::{all_logs, call, format_log};
 use anyhow::{Context, Result};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vpnsuite_protocol::redact::Redactor;
@@ -33,6 +33,35 @@ impl Report {
     fn file(&mut self, path: &Path) {
         let title = path.display().to_string();
         match std::fs::read(path) {
+            Ok(content) => self.add(&title, &String::from_utf8_lossy(&content)),
+            Err(e) => self.add(&title, &format!("cannot read: {e}")),
+        }
+    }
+
+    /// A file in a directory that its user controls, while this may run with
+    /// `sudo`: only an ordinary file of bounded size, never what a link or a pipe
+    /// in its place leads to.
+    fn record(&mut self, path: &Path) {
+        let Ok(found) = std::fs::symlink_metadata(path) else { return };
+        let title = path.display().to_string();
+        let read = || {
+            let file = std::fs::File::open(path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let opened = file.metadata()?;
+                if (opened.dev(), opened.ino()) != (found.dev(), found.ino()) {
+                    return Err(std::io::Error::other("changed while it was read"));
+                }
+            }
+            let mut content = Vec::new();
+            file.take(SECTION_BYTES as u64).read_to_end(&mut content)?;
+            Ok::<_, std::io::Error>(content)
+        };
+        if !found.is_file() {
+            return self.add(&title, "not an ordinary file: left out");
+        }
+        match read() {
             Ok(content) => self.add(&title, &String::from_utf8_lossy(&content)),
             Err(e) => self.add(&title, &format!("cannot read: {e}")),
         }
@@ -157,9 +186,7 @@ fn records(report: &mut Report) {
     for (dir, program) in found {
         let Some(dir) = dir else { continue };
         for path in [crash::record(&dir, program), crash::seen(&dir, program)] {
-            if path.exists() {
-                report.file(&path);
-            }
+            report.record(&path);
         }
     }
     if let Some(dir) = system.filter(|_| cfg!(windows)) {
@@ -201,6 +228,8 @@ pub async fn run(output: Option<PathBuf>, redact: bool) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true);
     // A name the user chose may be replaced; one of ours never is.
+    #[cfg(unix)]
+    let ours = output.is_none();
     let path = match output {
         Some(path) => {
             options.create(true).truncate(true);
@@ -214,7 +243,18 @@ pub async fn run(output: Option<PathBuf>, redact: bool) -> Result<()> {
     };
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let written = options.open(&path).and_then(|mut file| file.write_all(report.as_bytes()));
+    let written = options.open(&path).and_then(|mut file| {
+        // With `sudo`, the report is for the one who asked: else they could not
+        // read or attach it. Only for a file that was just created here.
+        #[cfg(unix)]
+        if ours {
+            let id = |name| std::env::var(name).ok()?.parse::<u32>().ok();
+            if let (Some(uid), Some(gid)) = (id("SUDO_UID"), id("SUDO_GID")) {
+                let _ = std::os::unix::fs::fchown(&file, Some(uid), Some(gid));
+            }
+        }
+        file.write_all(report.as_bytes())
+    });
     written.with_context(|| format!("cannot write {}", path.display()))?;
     println!("Saved {}. Nothing was sent anywhere.", path.display());
     Ok(())
@@ -229,6 +269,22 @@ mod tests {
         let mut report = Report::default();
         report.add("t", &format!("start{}end", "é".repeat(SECTION_BYTES)));
         assert!(report.0.len() <= SECTION_BYTES + 10 && report.0.ends_with("end\n") && !report.0.contains("start"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_a_record_is_not_followed() {
+        let dir = std::env::temp_dir().join(format!("vpnctl-test-{}-record", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("secret"), "root:hash").unwrap();
+        std::os::unix::fs::symlink(dir.join("secret"), dir.join("vpnctl-crash.txt")).unwrap();
+        let mut report = Report::default();
+        report.record(&dir.join("vpnctl-crash.txt"));
+        report.record(&dir.join("absent"));
+        assert!(!report.0.contains("hash") && report.0.contains("left out") && !report.0.contains("absent"));
+        report.record(&dir.join("secret"));
+        assert!(report.0.contains("root:hash"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Without a service it still says something, and it takes names out.
