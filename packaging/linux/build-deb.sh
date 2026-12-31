@@ -60,6 +60,7 @@ install -m 0644 "$SCRIPT_DIR/$PKG.service" "$STAGE/lib/systemd/system/$PKG.servi
 # For the same reason as in postinst: no unattended restarts after library updates.
 mkdir -p "$STAGE/etc/needrestart/conf.d"
 printf '%s\n' '$nrconf{override_rc}{qr(^vpnsuite\.service$)} = 0;' >"$STAGE/etc/needrestart/conf.d/$PKG.conf"
+printf '/etc/needrestart/conf.d/%s.conf\n' "$PKG" >"$STAGE/DEBIAN/conffiles"
 install -m 0644 "$SCRIPT_DIR/$PKG.desktop" "$STAGE/usr/share/applications/$PKG.desktop"
 install -m 0644 "$SCRIPT_DIR/$PKG.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/$PKG.svg"
 
