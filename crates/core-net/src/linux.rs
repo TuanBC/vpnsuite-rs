@@ -139,6 +139,11 @@ fn ruleset(firewall: &Firewall) -> Result<String> {
     ))
 }
 
+/// Whether /proc/net/if_inet6 lists an address anywhere but on loopback.
+fn beyond_loopback(table: &str) -> bool {
+    table.lines().any(|line| line.split_whitespace().nth(5).is_some_and(|dev| dev != "lo"))
+}
+
 /// The networks of the addresses in the output of `ip -o addr show`.
 fn parse_local_networks(text: &str) -> Vec<(IpNet, String)> {
     let parse = |line: &str| {
@@ -430,6 +435,12 @@ impl Backend for LinuxBackend {
             && !fs::read_to_string("/proc/sys/net/ipv6/conf/all/disable_ipv6").is_ok_and(|v| v.trim() == "1")
     }
 
+    /// "all/disable_ipv6" does not tell: interfaces can be turned on again one
+    /// by one. Their addresses do.
+    fn ipv6_exposed(&self) -> bool {
+        fs::read_to_string("/proc/net/if_inet6").is_ok_and(|table| beyond_loopback(&table))
+    }
+
     fn dns_backup(&self, dev: &str) -> Result<DnsBackup> {
         let stub_link = fs::read_link(&self.resolv_conf).is_ok_and(|t| t.ends_with("stub-resolv.conf"));
         let servers = parse_nameservers(&fs::read_to_string(&self.resolv_conf).unwrap_or_default());
@@ -610,6 +621,14 @@ mod tests {
         let split = Firewall { block_dns: false, ..firewall.clone() };
         assert!(!ruleset(&split).unwrap().contains("53, 853"));
         assert!(ruleset(&Firewall { tunnel: "a*".into(), ..firewall }).is_err());
+    }
+
+    #[test]
+    fn sees_ipv6_on_any_interface_but_loopback() {
+        let lo = "00000000000000000000000000000001 01 80 10 80       lo\n";
+        let eth = "fe800000000000000000000000000001 02 40 20 80     eth0\n";
+        assert!(!beyond_loopback("") && !beyond_loopback(lo));
+        assert!(beyond_loopback(&format!("{lo}{eth}")));
     }
 
     #[test]

@@ -633,6 +633,17 @@ test_ipv6() {
     check "split tunnel leaves IPv6 alone" equal "$(web6)" fd80:1::2
     ctl disconnect >/dev/null
     check "  disconnect restores everything" clean
+
+    # IPv6 turned off everywhere and then on again for one interface.
+    client sysctl -qw net.ipv6.conf.all.disable_ipv6=1
+    client sysctl -qw net.ipv6.conf.eth0.disable_ipv6=0
+    "$lab" uplink eth0 up >/dev/null
+    check "IPv6 on one interface only works directly" until_true 10 is web6 fd80:1::2
+    connect full
+    check "  and a full tunnel refuses it" equal "$(web6)" ""
+    check "  with refusing routes" bash -c "ip netns exec ovl-client ip -6 route show | grep -q '^unreachable ::/1 '"
+    ctl disconnect >/dev/null
+    check "  until disconnected" until_true 10 is web6 fd80:1::2
 }
 
 # Ends a WireGuard session the way a failure would.

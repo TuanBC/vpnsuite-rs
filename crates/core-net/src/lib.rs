@@ -219,7 +219,12 @@ pub trait Backend: Send {
     fn tunnel_needs_gateway(&self) -> bool {
         false
     }
+    /// Whether the tunnel can carry IPv6.
     fn ipv6_available(&self) -> bool;
+    /// Whether anything can send IPv6, even if the tunnel cannot.
+    fn ipv6_exposed(&self) -> bool {
+        self.ipv6_available()
+    }
     fn dns_backup(&self, dev: &str) -> Result<DnsBackup>;
     fn dns_apply(&mut self, backup: &DnsBackup, dns: &DnsConfig, full_tunnel: bool) -> Result<()>;
     /// Whether settings from `dns_apply` are still in effect.

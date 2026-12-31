@@ -359,22 +359,28 @@ impl<B: Backend> NetManager<B> {
                     .copied(),
             },
         };
+        // Whether the tunnel can carry IPv6, and whether anything could send it
+        // past the tunnel. The second can be true without the first.
         let ipv6 = self.backend.ipv6_available();
+        let exposed = ipv6 || self.backend.ipv6_exposed();
+        // What a full tunnel does not carry is refused.
+        let refuse_v6 = !(ipv6 && config.full_ipv6) && (config.blocks_ipv6() || config.full_ipv6);
+        let refuse = |dest| Route { dest, target: Target::Unreachable };
         let mut plan: Vec<Route> = Vec::new();
         if config.full_ipv4 {
             plan.extend(halves(false).map(into_tunnel));
         }
         if ipv6 && config.full_ipv6 {
             plan.extend(halves(true).map(into_tunnel));
-        } else if ipv6 && config.blocks_ipv6() {
-            plan.extend(halves(true).map(|dest| Route { dest, target: Target::Unreachable }));
+        } else if exposed && refuse_v6 {
+            plan.extend(halves(true).map(refuse));
         }
         // A network on the local link is more specific than those halves and
         // would be reached directly. Only private ones are local: what else the
         // link claims goes the way of everything else, in halves of its own.
         for v6 in [false, true] {
             let tunneled = if v6 { ipv6 && config.full_ipv6 } else { config.full_ipv4 };
-            let refused = v6 && ipv6 && config.blocks_ipv6();
+            let refused = v6 && exposed && refuse_v6;
             if !tunneled && !refused {
                 continue;
             }
@@ -382,15 +388,19 @@ impl<B: Backend> NetManager<B> {
                 for half in net.subnets(net.prefix_len() + 1).into_iter().flatten() {
                     plan.push(match tunneled {
                         true => into_tunnel(half),
-                        false => Route { dest: half, target: Target::Unreachable },
+                        false => refuse(half),
                     });
                 }
             }
         }
         // The interface itself only gets host addresses; see the Linux backend.
         let subnets = config.addresses.iter().filter(|a| a.prefix_len() < a.max_prefix_len());
-        for dest in subnets.chain(&config.routes).filter(|r| ipv6 || r.addr().is_ipv4()) {
-            plan.push(into_tunnel(dest.trunc()));
+        for dest in subnets.chain(&config.routes) {
+            if ipv6 || dest.addr().is_ipv4() {
+                plan.push(into_tunnel(dest.trunc()));
+            } else if exposed {
+                plan.push(refuse(dest.trunc()));
+            }
         }
         for dest in &config.excluded {
             let routes = self.backend.routes(dest.addr().is_ipv6())?;
@@ -648,6 +658,8 @@ mod tests {
         changes_left: Option<usize>,
         interface: Option<String>,
         no_ipv6: bool,
+        /// Some interface has IPv6 although the tunnel cannot.
+        ipv6_exposed: bool,
         killed: Vec<u32>,
         firewall: Option<Firewall>,
         local: Vec<(IpNet, String)>,
@@ -709,6 +721,9 @@ mod tests {
         }
         fn ipv6_available(&self) -> bool {
             !self.0.lock().unwrap().no_ipv6
+        }
+        fn ipv6_exposed(&self) -> bool {
+            self.0.lock().unwrap().ipv6_exposed
         }
         fn dns_backup(&self, _: &str) -> Result<DnsBackup> {
             let content = serde_json::to_string(&self.0.lock().unwrap().dns)?;
@@ -1056,6 +1071,26 @@ mod tests {
         );
         assert!(v6(&TunnelConfig { full_ipv4: false, ..full() }, false).is_empty());
         assert!(v6(&full(), true).is_empty());
+    }
+
+    #[test]
+    fn ipv6_that_is_only_on_some_interfaces_is_refused() {
+        let s = Setup::new();
+        {
+            let mut w = s.fake.0.lock().unwrap();
+            w.no_ipv6 = true;
+            w.ipv6_exposed = true;
+        }
+        let pushed: IpNet = "2001:db8:7::/48".parse().unwrap();
+        for config in [full(), TunnelConfig { full_ipv6: true, routes: vec![pushed], ..full() }] {
+            let mut m = s.manager();
+            m.activate(&config).unwrap();
+            let v6: Vec<String> = s.ours().into_iter().filter(|r| r.contains("::")).collect();
+            assert!(v6.iter().all(|r| r.ends_with("block")), "{v6:?}");
+            assert!(v6.contains(&"::/1 block".into()) && v6.contains(&"8000::/1 block".into()), "{v6:?}");
+            assert_eq!(v6.len() - 2, config.routes.iter().filter(|r| r.addr().is_ipv6()).count());
+            m.teardown().unwrap();
+        }
     }
 
     #[test]
