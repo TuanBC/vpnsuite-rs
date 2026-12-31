@@ -15,6 +15,10 @@ on:
       cache:
         type: boolean
         default: false
+      # Before something is published: scan the bills of materials, too.
+      gate:
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -36,7 +40,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev pkg-config
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+        run: rustup toolchain install # the version of rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: inputs.cache
         with:
@@ -47,6 +51,15 @@ jobs:
         if: ${{ !cancelled() }}
       - run: cargo test --locked --workspace
         if: ${{ !cancelled() }}
+      - name: Try the release scripts
+        if: ${{ !cancelled() }}
+        run: tests/release-scripts.sh
+      - name: Check with the oldest Rust that must work
+        if: ${{ !cancelled() }}
+        run: |
+          msrv="$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)"
+          rustup toolchain install "$msrv" --profile minimal
+          cargo "+$msrv" check --locked --workspace --all-targets
 
   linux:
     name: Linux
@@ -65,9 +78,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libfontconfig1-dev libxkbcommon-dev pkg-config \
             cmake ninja-build g++ libasio-dev libssl-dev liblz4-dev libxxhash-dev libjsoncpp-dev \
-            clang-tidy openvpn wireguard-tools iproute2 iperf3 dnsutils jq
+            clang-tidy openvpn wireguard-tools iproute2 iperf3 dnsutils jq lintian
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: inputs.cache
         with:
@@ -76,14 +89,19 @@ jobs:
         run: |
           scripts/fetch-openvpn3-core.sh
           scripts/security-scan.sh trivy
-          scripts/package.sh $CHANNEL
+          scripts/package.sh ${CHANNEL:+"$CHANNEL"}
         env:
           CHANNEL: ${{ inputs.nightly && 'nightly' || '' }}
       # On the very files that were just packaged.
       - name: Check program hardening and analyze the engine
-        run: scripts/security-scan.sh binaries clang
+        run: scripts/security-scan.sh binaries clang auditable
+      - name: Check the package
+        run: lintian --fail-on error dist/release/*.deb
       - name: End-to-end tests
-        run: sudo tests/integration.sh
+        run: sudo VPNSUITE_STRICT=1 tests/integration.sh
+      # The other way to run WireGuard, for hosts without the kernel's.
+      - name: End-to-end tests with WireGuard in user space
+        run: sudo VPNSUITE_STRICT=1 WG_DRIVER=userspace tests/integration.sh wireguard
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
@@ -91,9 +109,77 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
+  # The .deb installed as a service under systemd, in a virtual machine: upgraded
+  # from the last release, used, removed and purged.
+  installed-package:
+    name: Installed package
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist/release
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static cpio zstd \
+            openvpn wireguard-tools iproute2 dnsutils jq openssl systemd-resolved xvfb xauth
+          # What the package needs: the machine uses the files of this computer.
+          sudo apt-get satisfy -y --no-install-recommends "$(dpkg-deb -f dist/release/*.deb Depends)"
+      - name: Get the version to upgrade from, and a kernel
+        run: |
+          scripts/previous-release.sh dist/previous '*.deb'
+          scripts/fetch-test-kernel.sh "$RUNNER_TEMP/kernel"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Upgrade, use, remove and purge it
+        run: sudo KERNEL_DIR="$RUNNER_TEMP/kernel" PREPARE=tests/package-prepare.sh tests/vm.sh --systemd tests/package.sh
+
+  # The engine built for Windows, with a real server. The job on Windows cannot run
+  # one; this runs it under Wine with a stand-in for wintun.dll.
+  windows-engine:
+    name: Windows engine under Wine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build perl \
+            g++-mingw-w64-x86-64-posix gcc-mingw-w64-x86-64-posix wine wine64 openvpn iproute2 dnsutils openssl
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: libraries
+        if: inputs.cache
+        with:
+          path: engine/third_party/windows
+          key: mingw-${{ hashFiles('scripts/build-engine-windows.sh', 'scripts/fetch-openvpn3-core.sh', 'engine/cmake/mingw-w64.cmake') }}
+      - name: Build the engine with MinGW
+        run: |
+          scripts/fetch-openvpn3-core.sh
+          scripts/build-engine-windows.sh
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: inputs.cache && steps.libraries.outputs.cache-hit != 'true'
+        with:
+          path: engine/third_party/windows
+          key: ${{ steps.libraries.outputs.cache-primary-key }}
+      - name: Connect to a server
+        run: sudo tests/windows-engine/run.sh
+
   windows-code:
     name: Windows code
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 45
     permissions:
       contents: read
@@ -107,7 +193,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: inputs.cache
         with:
@@ -125,7 +211,7 @@ jobs:
 
   windows:
     name: Windows
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 60
     permissions:
       contents: read
@@ -141,7 +227,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0 # tags decide the version of a nightly
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: inputs.cache
         with:
@@ -185,14 +271,21 @@ jobs:
           key: ${{ steps.vcpkg.outputs.cache-primary-key }}
       - name: Build the installer and the portable version
         id: files
-        run: INNO_SETUP_DIR="$RUNNER_TEMP/inno-setup" scripts/package-windows.sh $CHANNEL
+        run: INNO_SETUP_DIR="$RUNNER_TEMP/inno-setup" scripts/package-windows.sh ${CHANNEL:+"$CHANNEL"}
         env:
           CHANNEL: ${{ inputs.nightly && 'nightly' || '' }}
+      - name: Get the installer to upgrade from
+        if: ${{ !cancelled() && steps.files.outcome == 'success' }}
+        run: scripts/previous-release.sh dist/previous '*-setup.exe'
+        env:
+          GH_TOKEN: ${{ github.token }}
       # The very files that people download.
-      - name: Install, use and remove it
+      - name: Install, upgrade, use and remove it
         if: ${{ !cancelled() && steps.files.outcome == 'success' }}
         shell: pwsh
-        run: tests/windows-package.ps1 (Get-ChildItem dist/release-windows/*-setup.exe).FullName
+        run: |
+          $previous = Get-ChildItem dist/previous/*-setup.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          tests/windows-package.ps1 (Get-ChildItem dist/release-windows/*-setup.exe).FullName -Previous "$($previous.FullName)"
       - name: Use the portable version
         if: ${{ !cancelled() && steps.files.outcome == 'success' }}
         shell: pwsh
@@ -203,3 +296,26 @@ jobs:
           path: dist/release-windows
           if-no-files-found: error
           retention-days: 5
+
+  # OpenSSL and the other C libraries in these files are in no lock file.
+  sbom:
+    name: Scan what ships
+    needs: [linux, windows]
+    if: inputs.gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows
+          path: dist/release-windows
+      - run: scripts/security-scan.sh sbom

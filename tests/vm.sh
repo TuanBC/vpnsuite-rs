@@ -78,6 +78,7 @@ if ((systemd)); then
     cat >"$work/fs/vm-boot" <<BOOT
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 cp /tmp/vm-command /root/vm-command # systemd mounts a new /tmp
+: >/etc/fstab # the disks of the host are not here
 cd $(printf '%q' "$root")
 ${PREPARE:+bash $PREPARE}
 cat >/etc/systemd/system/vm-test.target <<UNIT
