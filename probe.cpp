@@ -1,5 +1,6 @@
 // Which Wintun calls work with rights that are only lent to a thread?
 #include <windows.h>
+#include <sddl.h>
 #include <cstdio>
 #include <cwchar>
 #include <string>
@@ -32,12 +33,48 @@ static void load()
 }
 static void whoami(const char *when)
 {
-    HANDLE t; char n[64] = "?"; DWORD s; SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous; bool lent = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t);
+    HANDLE t; char n[64] = "?"; DWORD s; SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous; bool lent = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, FALSE, &t);
     if (!lent) OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t);
     BYTE b[256]; char d[64]; DWORD ns = 64, ds = 64; SID_NAME_USE u;
     GetTokenInformation(t, TokenUser, b, 256, &s); LookupAccountSidA(nullptr, reinterpret_cast<TOKEN_USER *>(b)->User.Sid, n, &ns, d, &ds, &u);
     if (lent) GetTokenInformation(t, TokenImpersonationLevel, &level, sizeof level, &s);
     fprintf(out, "  %s: %s, %s token, level %d\n", when, n, lent ? "lent" : "own", (int)level); fflush(out);
+}
+static void groups()
+{
+    HANDLE t; if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, FALSE, &t)) { say("open the lent token", false); return; }
+    std::vector<BYTE> b(65536); DWORD s; char *x;
+    GetTokenInformation(t, TokenGroups, b.data(), (DWORD)b.size(), &s); auto *g = reinterpret_cast<TOKEN_GROUPS *>(b.data());
+    for (DWORD i = 0; i < g->GroupCount; i++) { ConvertSidToStringSidA(g->Groups[i].Sid, &x); fprintf(out, "    group %s %lx\n", x, g->Groups[i].Attributes); }
+    GetTokenInformation(t, TokenIntegrityLevel, b.data(), (DWORD)b.size(), &s); ConvertSidToStringSidA(reinterpret_cast<TOKEN_MANDATORY_LABEL *>(b.data())->Label.Sid, &x); fprintf(out, "    integrity %s\n", x);
+}
+static void mutex(const char *what, LPCWSTR name, LPCWSTR sddl)
+{
+    SECURITY_ATTRIBUTES a = {sizeof a, nullptr, FALSE};
+    if (sddl && !ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, &a.lpSecurityDescriptor, nullptr)) { say("sddl", false); return; }
+    HANDLE m = CreateMutexW(sddl ? &a : nullptr, FALSE, name); say(what, m != nullptr); if (m) CloseHandle(m);
+}
+static void mutexes()
+{
+    const wchar_t *BA = L"O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NWNRNX;;;HI)";
+    mutex("mutex: unnamed, no descriptor", nullptr, nullptr);
+    mutex("mutex: unnamed, wintun's", nullptr, BA);
+    mutex("mutex: named, no descriptor", L"Global\\p1", nullptr);
+    mutex("mutex: named, wintun's", L"Global\\p2", BA);
+    mutex("mutex: named, no label", L"Global\\p3", L"O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    mutex("mutex: named, no owner", L"Global\\p4", L"D:P(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NWNRNX;;;HI)");
+    mutex("mutex: named, owner system", L"Global\\p5", L"O:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    for (const wchar_t *d : {BA, L"O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)", L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;LS)"})
+    {
+        SECURITY_ATTRIBUTES a = {sizeof a, nullptr, FALSE}; ConvertStringSecurityDescriptorToSecurityDescriptorW(d, 1, &a.lpSecurityDescriptor, nullptr);
+        BYTE sid[68]; DWORD n = sizeof sid; CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sid, &n);
+        HANDLE b = CreateBoundaryDescriptorW(L"probe", 0); AddSIDToBoundaryDescriptor(&b, sid);
+        fprintf(out, "   namespace with %ls\n", d);
+        HANDLE ns = CreatePrivateNamespaceW(&a, b, L"probe"); say("namespace", ns != nullptr); if (!ns) continue;
+        mutex("mutex in it: wintun's", L"probe\\m1", BA);
+        mutex("mutex in it: no descriptor", L"probe\\m2", nullptr);
+        ClosePrivateNamespace(ns, PRIVATE_NAMESPACE_FLAG_DESTROY); DeleteBoundaryDescriptor(b);
+    }
 }
 static void use(H a)
 {
@@ -50,7 +87,9 @@ static void use(H a)
 }
 static int child(const std::wstring &mode)
 {
-    whoami("start"); load();
+    whoami("start");
+    if (mode == L"mutex") { groups(); mutexes(); return 0; }
+    load();
     H a = mode == L"create" ? create(L"probe0", L"VPN", nullptr) : openA(L"probe0");
     say(mode == L"create" ? "create the adapter" : "open the adapter", a != nullptr);
     if (a) use(a);
@@ -76,11 +115,8 @@ int wmain(int argc, wchar_t **argv)
     out = fopen("C:\\probe\\log.txt", "a"); if (!out) return 3;
     if (argc == 3) return child(argv[2]);
     whoami("parent");
-    spawn(L"create", false);
-    spawn(L"create", true);
-    load();
-    H a = create(L"probe0", L"VPN", nullptr); say("parent creates the adapter", a != nullptr);
-    if (a) { spawn(L"open", true); spawn(L"open", true); closeA(a); }
+    spawn(L"mutex", false);
+    spawn(L"mutex", true);
     fprintf(out, "FINISHED\n"); fclose(out);
     return 0;
 }
