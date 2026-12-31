@@ -33,8 +33,8 @@ resolvectl dns up0 203.0.113.53
 sleep 1
 
 # Upgrade while connected, from the version that package-prepare.sh installed.
-new="$(cat /root/vpnsuite-new)" && [[ -f "$new" ]] ||
-    { echo "package-prepare.sh did not run: see tests/vm.sh"; exit 1; }
+new="$(cat /root/vpnsuite-new 2>/dev/null)"
+[[ -f "$new" ]] || { echo "package-prepare.sh did not run: see tests/vm.sh"; exit 1; }
 old_version="$(dpkg-query -W -f='${Version}' vpnsuite)"
 new_version="$(dpkg-deb -f "$new" Version)"
 check "the old version runs ($old_version)" systemctl is-active vpnsuite
