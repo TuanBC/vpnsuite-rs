@@ -108,8 +108,18 @@ const IGNORED: &[&str] = &[
 ];
 
 /// Material that may appear as an inline `<tag>` block.
-const INLINE: &[&str] =
-    &["ca", "cert", "crl-verify", "extra-certs", "key", "peer-fingerprint", "tls-auth", "tls-crypt", "tls-crypt-v2"];
+const INLINE: &[&str] = &[
+    "ca",
+    "cert",
+    "crl-verify",
+    "extra-certs",
+    "key",
+    "peer-fingerprint",
+    "pkcs12",
+    "tls-auth",
+    "tls-crypt",
+    "tls-crypt-v2",
+];
 
 /// OpenVPN 2 reads config files in 256-byte chunks. A longer line would be
 /// split there, and its tail could be read as a closing tag.
@@ -162,7 +172,6 @@ fn refusal(name: &str) -> Option<&'static str> {
             "this profile uses \"x509-username-field\", which OpenVPN 3 does not support, so the server certificate \
              would not be checked as it asks; ask for a profile without it"
         }
-        "pkcs12" => "PKCS#12 bundles are not supported; convert the profile to PEM ca, cert and key",
         "cryptoapicert" => "certificates from the Windows certificate store are not supported",
         "pkcs11-id" | "pkcs11-id-management" => "certificates on smart cards and tokens (PKCS#11) are not supported",
         _ => return None,
@@ -317,6 +326,21 @@ fn render_items(items: &[Item]) -> String {
 fn block_content<'a>(tag: &str, lines: impl Iterator<Item = &'a str>) -> Result<Vec<String>, ProfileError> {
     let mut kept = Vec::new();
     let mut inside = false;
+    if tag == "pkcs12" {
+        // The bundle itself, in base64. The engine reads it.
+        let base64 = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=');
+        for line in lines.map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
+            if !line.chars().all(base64) {
+                return err("pkcs12 is damaged");
+            }
+            kept.push(line.to_owned());
+        }
+        // Every bundle is a DER sequence, which begins like this.
+        if !kept.first().is_some_and(|line| line.starts_with('M')) {
+            return err("pkcs12 contains no PKCS#12 bundle");
+        }
+        return Ok(kept);
+    }
     for line in lines.map(str::trim) {
         if tag == "peer-fingerprint" {
             if !line.is_empty() && line.chars().all(|c| c.is_ascii_hexdigit() || c == ':') {
@@ -351,7 +375,7 @@ fn block_content<'a>(tag: &str, lines: impl Iterator<Item = &'a str>) -> Result<
 
 /// Read a file that a profile refers to. The profile may be hostile, so only
 /// ordinary files next to it or below are read, and never more than fits.
-fn read_beside(base_dir: &Path, name: &str) -> Result<String, String> {
+fn read_beside(base_dir: &Path, name: &str) -> Result<Vec<u8>, String> {
     let base = base_dir.canonicalize().map_err(|e| e.to_string())?;
     let path = base.join(name).canonicalize().map_err(|e| e.to_string())?;
     if !path.starts_with(&base) {
@@ -360,14 +384,25 @@ fn read_beside(base_dir: &Path, name: &str) -> Result<String, String> {
     if !path.is_file() {
         return Err("it is not an ordinary file".into());
     }
-    let mut text = String::new();
+    let mut content = Vec::new();
     let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-    let read = file.take(MAX_PROFILE_BYTES as u64 + 1).read_to_string(&mut text);
-    read.map_err(|_| "it is not a text (PEM) file".to_owned())?;
-    if text.len() > MAX_PROFILE_BYTES {
+    file.take(MAX_PROFILE_BYTES as u64 + 1).read_to_end(&mut content).map_err(|e| e.to_string())?;
+    if content.len() > MAX_PROFILE_BYTES {
         return Err("it is too large".into());
     }
-    Ok(text)
+    Ok(content)
+}
+
+/// A file as the lines of its inline block.
+fn inline_lines(tag: &str, content: Vec<u8>) -> Result<Vec<String>, String> {
+    if tag == "pkcs12" {
+        // The one binary file. Base64 lines of the usual length.
+        let text = base64::engine::general_purpose::STANDARD.encode(content);
+        let lines = text.as_bytes().chunks(64).map(|line| String::from_utf8_lossy(line).into_owned());
+        return Ok(lines.collect());
+    }
+    let text = String::from_utf8(content).map_err(|_| "it is not a text (PEM) file".to_owned())?;
+    Ok(text.lines().map(str::to_owned).collect())
 }
 
 /// Replace `ca ca.crt`-style references with inline blocks.
@@ -392,12 +427,14 @@ pub fn inline_external_files(text: &str, base_dir: &Path) -> Result<String, Prof
             out.push(item);
             continue;
         };
-        let content =
-            read_beside(base_dir, file).map_err(|e| ProfileError(format!("{tag}: cannot use {file}: {e}")))?;
+        let lines = read_beside(base_dir, file)
+            .and_then(|content| inline_lines(tag, content))
+            .map_err(|e| ProfileError(format!("{tag}: cannot use {file}: {e}")))?;
         if let Some(direction) = tokens.get(2).filter(|_| tag == "tls-auth") {
             out.push(Item::Directive(vec!["key-direction".into(), direction.clone()]));
         }
-        out.push(Item::Inline { tag: tag.to_owned(), lines: block_content(tag, content.lines())? });
+        let lines = block_content(tag, lines.iter().map(String::as_str))?;
+        out.push(Item::Inline { tag: tag.to_owned(), lines });
     }
     Ok(render_items(&out))
 }
@@ -498,6 +535,10 @@ impl Profile {
         }
 
         let profile = Self { items };
+        let bundles = profile.items.iter().filter(|i| matches!(i, Item::Inline { tag, .. } if tag == "pkcs12")).count();
+        if bundles > 1 || bundles == 1 && (profile.has_inline("cert") || profile.has_inline("key")) {
+            return err("use either one \"pkcs12\" bundle or \"cert\" and \"key\"");
+        }
         if profile.render().lines().any(|l| l.len() > MAX_LINE) {
             return err(format!("the profile has a line longer than {MAX_LINE} characters"));
         }
@@ -638,8 +679,11 @@ impl Profile {
         })
     }
 
+    /// A PKCS#12 bundle always counts: only reading it would tell whether its
+    /// passphrase is empty, which can simply be entered.
     pub fn needs_key_passphrase(&self) -> bool {
         self.items.iter().any(|i| match i {
+            Item::Inline { tag, .. } if tag == "pkcs12" => true,
             Item::Inline { tag, lines } if tag == "key" => {
                 lines.iter().any(|l| l.contains("ENCRYPTED PRIVATE KEY") || l.starts_with("Proc-Type: 4,ENCRYPTED"))
             }
@@ -819,9 +863,14 @@ mod tests {
     #[test]
     fn a_client_certificate_elsewhere_is_not_silently_left_out() {
         for (extra, want) in [
-            ("pkcs12 me.p12\n", "PKCS#12"),
-            ("pkcs12 [inline]\n", "PKCS#12"),
-            ("<pkcs12>\nQUJD\n</pkcs12>\n", "PKCS#12"),
+            ("pkcs12 me.p12\n", "separate file"),
+            ("<pkcs12>\nQUJD\n</pkcs12>\n", "no PKCS#12 bundle"),
+            ("<pkcs12>\nMIIB setenv\n</pkcs12>\n", "damaged"),
+            ("<pkcs12>\nMIIB\n</pkcs12>\n<pkcs12>\nMIIB\n</pkcs12>\n", "either"),
+            (
+                "<pkcs12>\nMIIB\n</pkcs12>\n<key>\n-----BEGIN PRIVATE KEY-----\nQUJD\n-----END PRIVATE KEY-----\n</key>\n",
+                "either",
+            ),
             ("cryptoapicert \"SUBJ:me\"\n", "Windows certificate store"),
             ("pkcs11-providers /x.so\npkcs11-id 'vendor/1'\n", "PKCS#11"),
             ("pkcs11-id-management\n", "PKCS#11"),
@@ -883,6 +932,23 @@ mod tests {
         for fine in ["tls-version-min 1.2\n", "tls-cert-profile preferred\n", "cipher AES-128-CBC\nauth SHA1\n"] {
             assert!(weak(&format!("{checked}{fine}")).is_empty(), "{fine}");
         }
+    }
+
+    #[test]
+    fn pkcs12_bundles_are_read_and_kept_as_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        // Binary, as such files are.
+        let bundle = [&[0x30, 0x82, 0x01, 0x00][..], &[0xff; 100]].concat();
+        std::fs::write(dir.path().join("me.p12"), bundle).unwrap();
+        let text = inline_external_files("client\nremote a\npkcs12 me.p12\n", dir.path()).unwrap();
+        let (profile, warnings) = Profile::parse(&text).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(profile.has_inline("pkcs12") && profile.needs_key_passphrase());
+        assert!(profile.render().contains("<pkcs12>\nMIIBAP//"), "{}", profile.render());
+
+        std::fs::write(dir.path().join("me.p12"), "-----BEGIN CERTIFICATE-----\n").unwrap();
+        let wrong = inline_external_files("remote a\npkcs12 me.p12\n", dir.path()).unwrap_err();
+        assert!(wrong.0.contains("no PKCS#12 bundle"), "{wrong:?}");
     }
 
     #[test]

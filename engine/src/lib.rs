@@ -259,7 +259,7 @@ impl Engine {
         let session = Self { requests, process, pid };
         let mut profile = config.profile.clone();
         let has = |tag: &str| profile.lines().any(|l| l.trim_start().starts_with(tag));
-        if !has("<cert>") && !has("<key>") {
+        if !has("<cert>") && !has("<key>") && !has("<pkcs12>") {
             // Otherwise the core expects an external certificate store.
             profile.push_str("\nsetenv CLIENT_CERT 0\n");
         }
@@ -534,6 +534,7 @@ fn progress(name: &str, info: &str, fatal: bool) -> Vec<Event> {
                 false,
             ),
             "AUTH_FAILED" => ("The server rejected the username or password".to_owned(), true),
+            "PKCS12_PASSPHRASE" => ("The passphrase of the PKCS#12 bundle is wrong".to_owned(), true),
             // Only happens with `auth-nocache`, set by the profile or the server.
             "NEED_CREDS" => (
                 "The connection was lost, and this VPN does not allow keeping the password. Sign in again.".to_owned(),
@@ -661,6 +662,7 @@ mod tests {
             })
         };
         assert!(failure("AUTH_FAILED").unwrap().credentials);
+        assert!(failure("PKCS12_PASSPHRASE").unwrap().credentials);
         let cipher = progress("AUTH_FAILED", "Data channel cipher negotiation failed (no shared cipher)", true);
         assert!(
             cipher.iter().any(|e| matches!(e, Event::Fatal(f) if !f.credentials && f.message.contains("outdated")))

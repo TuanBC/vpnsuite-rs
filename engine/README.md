@@ -16,12 +16,15 @@ compiles and was partly run under Wine, but never on Windows.
 See the documentation at the top of [src/lib.rs](src/lib.rs), and [examples/connect.rs](examples/connect.rs) for a small
 client:
 
-One-time codes work: give the answer to `static-challenge` in `Config::response`, and handle `Event::Challenge` for what the
-server asks (`CRV1` and `CR_TEXT`).
-
 ```bash
 sudo VPN_PASSWORD=... target/debug/examples/connect build/ovpn3-engine office.ovpn alice
 ```
+
+A `<pkcs12>` block in the profile (the bundle in base64) is read by the helper; its passphrase goes in
+`Config::key_passphrase`.
+
+One-time codes work: give the answer to `static-challenge` in `Config::response`, and handle `Event::Challenge` for what the
+server asks (`CRV1` and `CR_TEXT`).
 
 ## Build the program
 

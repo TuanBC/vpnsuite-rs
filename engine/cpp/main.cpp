@@ -27,6 +27,7 @@
 // Must come before any other openvpn/ include, as in the core's own client.
 #include <client/ovpncli.cpp> // NOLINT(bugprone-suspicious-include): the core is built this way
 
+#include "pkcs12.hpp"
 #include "protocol.hpp"
 #ifdef _WIN32
 #include "tun_windows.hpp"
@@ -154,6 +155,25 @@ int run(platform::Device &device)
         // Only for profiles that name such a cipher themselves.
         config.enableNonPreferredDCAlgorithms = true;
         config.tlsCertProfileOverride = "legacy-default";
+    }
+
+    const Pkcs12 bundle = expand_pkcs12(config.content, config.privateKeyPassword);
+    if (bundle == Pkcs12::wrong_passphrase)
+    {
+        // As an event too, so that the daemon asks for the passphrase again.
+        Json::Value m;
+        m["t"] = "event";
+        m["name"] = "PKCS12_PASSPHRASE";
+        m["info"] = "";
+        m["fatal"] = true;
+        emit(m);
+        emit_exit(true, "The passphrase of the PKCS#12 bundle is wrong");
+        return 1;
+    }
+    if (bundle != Pkcs12::ok)
+    {
+        emit_exit(true, "The PKCS#12 bundle cannot be read; it is damaged or uses encryption that is not supported");
+        return 1;
     }
 
     Acks acks;
