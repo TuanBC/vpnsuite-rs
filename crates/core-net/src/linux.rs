@@ -2,8 +2,8 @@
 
 use crate::journal::write_atomic;
 use crate::{
-    Backend, DnsBackup, DnsConfig, DnsServer, Egress, FWMARK, FileState, Firewall, KernelRoute, Neighbors,
-    ProcessRef, Route, Target, TunnelConfig, is_local,
+    Backend, DnsBackup, DnsConfig, DnsServer, Egress, FWMARK, FileState, Firewall, KernelRoute, Neighbors, ProcessRef,
+    Route, Target, TunnelConfig, is_local,
 };
 use anyhow::{Context, Result, bail};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
