@@ -8,7 +8,10 @@
 | GitHub shows it as | Pre-release | Latest. `v1.2.3-rc.1` is a pre-release |
 | Checks | Tests | Tests, all security checks, and the tag must match `Cargo.toml` and be on `main` |
 
-Both contain the `.deb`, an SBOM (the list of everything inside) and `SHA256SUMS`.
+Both contain the `.deb`, an SBOM (the list of everything inside) and `SHA256SUMS`. Nightlies also contain the Windows
+installer (`-setup.exe`) and the portable version (`-portable.zip`). Releases do not yet, because the Windows version has
+never been tried on Windows; the files of every run are in its artifact `windows`. To change that, download that artifact in
+`release.yml` as `nightly.yml` does.
 
 ## Make a release
 
@@ -37,6 +40,9 @@ gh release create v0.2.0 --verify-tag --draft --generate-notes dist/release/*
 ```
 
 Look at the draft on GitHub, then publish it there.
+
+The Windows files: `scripts/package-windows.sh`, on Linux, into `dist/release-windows`. They are not signed, so Windows warns
+about an unknown publisher; that takes a code-signing certificate.
 
 ## Why it works this way
 

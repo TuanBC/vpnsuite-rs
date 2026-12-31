@@ -1,0 +1,25 @@
+VPN Suite, portable version for Windows 10 (2004 or later) and 11, 64-bit
+=========================================================================
+
+THIS HAS NOT BEEN TRIED ON A REAL WINDOWS COMPUTER YET. Save your work first. If the
+network does not work afterwards, restart Windows; that removes the changes to routes
+and the firewall. If names still cannot be resolved, start and close VPN Suite once more.
+
+1. Unpack the whole ZIP file into a folder. Do not start it from inside the ZIP file.
+2. Double-click "Start VPN Suite.cmd" and allow administrator rights.
+3. To end it, close the window called "VPN Suite". That also disconnects.
+
+The installer is the better choice for daily use:
+
+- It protects you better. Installed, the part that talks to VPN servers has almost no
+  rights. The portable version leaves it administrator rights.
+- Keep this folder where other people cannot change it: whoever can replace a file here
+  gets administrator rights the next time you start it.
+- Nothing starts with Windows, and nothing repairs the network after a crash until you
+  start VPN Suite again.
+
+Imported profiles, with their keys, are stored in C:\ProgramData\VPN Suite and not in
+this folder. Delete that folder to remove them. The Wintun network driver stays in
+Windows; "ovpn3-engine.exe --remove-driver" removes it.
+
+Windows may warn about an unknown publisher, because the files are not signed.

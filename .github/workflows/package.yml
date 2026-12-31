@@ -54,3 +54,40 @@ jobs:
           path: dist/release
           if-no-files-found: error
           retention-days: 5
+
+  # Cross-compiled, so it needs none of the more expensive Windows machines. The
+  # Windows job of the CI tests a build of its own.
+  windows:
+    name: Windows files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install packages
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++-mingw-w64-x86-64-posix pkg-config libfontconfig1-dev \
+            wine wine32:i386 wine64 xvfb xauth zip unzip jq
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
+          rustup default stable
+      - name: Build the installer and the portable version
+        run: |
+          scripts/fetch-openvpn3-core.sh
+          scripts/package-windows.sh $CHANNEL
+        env:
+          CHANNEL: ${{ inputs.nightly && 'nightly' || '' }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: dist/release-windows
+          if-no-files-found: error
+          retention-days: 5

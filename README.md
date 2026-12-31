@@ -12,6 +12,12 @@ signed in, so resuming takes milliseconds and never asks for your password. Paus
 
 **Status:** Linux works. The Windows version is written and compiles, but has never run on Windows.
 
+## Windows (not tried on a real computer yet)
+
+There is an installer and a portable version, which needs no installation but administrator rights at every start. The
+installer is the better choice: only then does the part that talks to VPN servers give up its rights. To build both, run
+`scripts/package-windows.sh` on Linux.
+
 ## Install on Ubuntu 24.04
 
 ```bash
