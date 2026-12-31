@@ -65,10 +65,15 @@ fn block_on_daemon(
         let (events, _) = broadcast::channel(1024);
         let tunnels = Box::new(programs);
         let mut controller = Controller::new(net, store, tunnels, dev.to_owned(), tx.clone(), events.clone());
+        // A Windows service has no journal that keeps what it says.
+        if cfg!(windows) {
+            controller.persist_logs(&state_dir.join("daemon.log"));
+        }
         controller.recover();
         controller.log(Severity::Info, &format!("vpn-daemon {VERSION} started"));
         if let Some((what, file)) = crash::take_new(state_dir, "vpn-daemon") {
             controller.log(Severity::Warning, &format!("Earlier, {what}. Details are in {}", file.display()));
+            platform::record_event(platform::Event::Warning, "The VPN Suite service had crashed. Its log says more.");
         }
 
         let listener = listen()?;
@@ -78,7 +83,10 @@ fn block_on_daemon(
             let _ = tx.send(Msg::Shutdown);
         });
         ready();
+        // Every user of the computer can read the event log: no names, no addresses.
+        platform::record_event(platform::Event::Information, &format!("VPN Suite service {VERSION} started"));
         controller.run(rx).await;
+        platform::record_event(platform::Event::Information, "VPN Suite service stopped");
         Ok(())
     })
 }

@@ -20,6 +20,8 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - `vpnctl` is on the `PATH` on Windows.
 - The app and `vpnctl` say so when the service is of a version that does not fit, as after an update. About shows the
   service's version.
+- On Windows the service writes its log to a file of bounded size that only administrators can read, and notes its
+  starts and stops in the event log.
 - A crash of the service, the app or `vpnctl` is recorded in a local file and mentioned at the next start.
 - `vpnctl log-detail` records details for a limited time.
 - Third-party licence notices in every package, and a bill of materials (SBOM) for the Linux and Windows files.

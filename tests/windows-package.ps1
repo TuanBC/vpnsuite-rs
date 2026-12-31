@@ -74,6 +74,14 @@ Check 'ordinary users have no access to the data' {
     $ids = $acl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }
     $acl.AreAccessRulesProtected -and -not ($ids | Where-Object { $_ -notin 'S-1-5-18', 'S-1-5-32-544' })
 }
+Check 'the service keeps a log file' { (Get-Content "$data\daemon.log" | Out-String) -match 'vpn-daemon .* started' }
+Check '  which only the system and administrators may read' {
+    $ids = (Get-Acl "$data\daemon.log").Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }
+    $ids -and -not ($ids | Where-Object { $_ -notin 'S-1-5-18', 'S-1-5-32-544' })
+}
+Check '  and notes its start in the event log' {
+    Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'VPN Suite' } | Where-Object { $_.Properties[0].Value -match 'started' }
+}
 Check 'the installing account needs no new sign-in' {
     Test-PipeAllows ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
 }

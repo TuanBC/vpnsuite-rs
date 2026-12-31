@@ -37,7 +37,7 @@ leave it.
 | Crash-recovery journal: routes (with the VPN server's address), the DNS settings to restore, the engine's process id | `/var/lib/vpnsuite/journal.json` | `C:\ProgramData\VPN Suite\journal.json` |
 | Saved sign-in, only if you tick "Remember in the system keychain": user name, password, key passphrase | Your Secret Service keyring (GNOME Keyring, KWallet, KeePassXC) | Windows Credential Manager |
 | Crash records (only after a crash): version, error message, call trace | `/var/lib/vpnsuite/`, and `~/.local/state/vpnsuite/` for the app and `vpnctl` | `C:\ProgramData\VPN Suite\`, and `%LOCALAPPDATA%\VPN Suite\` for the app and `vpnctl` |
-| Logs | The systemd journal | Not written to disk; only a failure of the service goes to the event log |
+| Logs | The systemd journal | `C:\ProgramData\VPN Suite\daemon.log`, `.1` and `.2`, at most 1 MiB each, system and administrators only; the service's starts, stops and failures, without names or addresses, also in the Application event log |
 
 - Profiles are **not encrypted** by VPN Suite; file permissions protect them. A private key that had a passphrase keeps it.
 - Only the settings VPN Suite understands are kept. Comments, commands, and a user name or password written into the file

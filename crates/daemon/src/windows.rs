@@ -271,13 +271,31 @@ pub fn make_private(dir: &Path) -> Result<()> {
 /// The service has no window, so failures go to the Windows event log.
 fn report_failure(message: &str) {
     eprintln!("{message}");
+    write_event(EVENTLOG_ERROR_TYPE, message);
+}
+
+pub enum Event {
+    Information,
+    Warning,
+}
+
+/// A step in the service's life, in the Windows event log.
+pub fn record_event(kind: Event, message: &str) {
+    let kind = match kind {
+        Event::Information => EVENTLOG_INFORMATION_TYPE,
+        Event::Warning => EVENTLOG_WARNING_TYPE,
+    };
+    write_event(kind, message);
+}
+
+fn write_event(kind: REPORT_EVENT_TYPE, message: &str) {
     let text = security::wide(message);
     // SAFETY: the strings end in zero and outlive the calls. The handle is
     // checked and closed.
     unsafe {
         let log = RegisterEventSourceW(null(), security::wide(DISPLAY_NAME).as_ptr());
         if !log.is_null() {
-            ReportEventW(log, EVENTLOG_ERROR_TYPE, 0, 1, null_mut(), 1, 0, &text.as_ptr(), null());
+            ReportEventW(log, kind, 0, 1, null_mut(), 1, 0, &text.as_ptr(), null());
             DeregisterEventSource(log);
         }
     }

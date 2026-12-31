@@ -264,6 +264,13 @@ impl<B: Backend> Controller<B> {
         self.log_flush.get_or_insert_with(|| Instant::now() + LOG_FLUSH_DELAY);
     }
 
+    /// Keep a copy of the log in `path`.
+    pub fn persist_logs(&mut self, path: &std::path::Path) {
+        if let Err(e) = self.logs.persist_to(path) {
+            self.log(Severity::Warning, &format!("Cannot write a log file: {e}"));
+        }
+    }
+
     /// Undo what a crashed predecessor left behind. Runs before serving clients.
     pub fn recover(&mut self) {
         match self.net.recover() {

@@ -101,6 +101,14 @@ fn find_account(name: &str) -> Option<Account> {
     (account.uid != 0 && account.gid != 0).then_some(account)
 }
 
+pub enum Event {
+    Information,
+    Warning,
+}
+
+/// The journal keeps the log, so there is nothing to add.
+pub fn record_event(_: Event, _: &str) {}
+
 /// Time since boot, including time spent asleep, unaffected by clock changes.
 pub fn boot_clock() -> Duration {
     let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
