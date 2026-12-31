@@ -15,6 +15,7 @@ struct World {
     dns: Vec<IpAddr>,
     interface: Option<String>,
     fail_configure: bool,
+    portal: bool,
     fail_dns: bool,
     fail_revert: bool,
     /// Routes can be added only if they refuse the two halves of everything.
@@ -100,6 +101,9 @@ impl Backend for Net {
     }
     fn ipv6_available(&self) -> bool {
         true
+    }
+    fn captive_portal(&self) -> bool {
+        self.world().portal
     }
     fn dns_backup(&self, _: &str) -> Result<DnsBackup> {
         let content = self.world().dns.iter().map(|d| format!("nameserver {d}\n")).collect();
@@ -932,4 +936,33 @@ fn behind_a_proxy_the_filter_opens_the_way_to_the_proxy() {
     let firewall = lab.net.world().firewall.clone().unwrap();
     let servers: Vec<_> = firewall.servers.iter().map(|s| (s.ip.to_string(), s.port, s.tcp)).collect();
     assert_eq!(servers, [("6.6.6.6".to_owned(), 3128, true)]);
+}
+
+#[test]
+fn a_failed_first_connect_behind_a_portal_says_so() {
+    let mut lab = Lab::new();
+    lab.net.world().portal = true;
+    lab.connect().unwrap();
+    lab.exit(Some("no answer"));
+    let error = lab.c.status().last_error.unwrap();
+    assert!(error.starts_with("no answer. This network seems to want a sign-in"), "{error}");
+    // Held traffic gets nowhere anyway, and a user who gave up knows why.
+    lab.net.world().portal = false;
+    lab.blocked();
+    lab.net.world().portal = true;
+    lab.connect().unwrap();
+    lab.exit(Some("no answer"));
+    assert_eq!(lab.c.status().last_error.as_deref(), Some("no answer"));
+}
+
+#[test]
+fn a_split_tunnel_that_takes_over_all_lookups_warns() {
+    let warned = |full_ipv4: bool| {
+        let mut lab = Lab::new();
+        lab.connect().unwrap();
+        lab.event(BackendEvent::Tunnel { id: 2, config: Box::new(TunnelConfig { full_ipv4, ..full() }) });
+        lab.c.status().session.unwrap().warnings.iter().any(|w| w == ALL_LOOKUPS)
+    };
+    assert!(warned(false));
+    assert!(!warned(true));
 }

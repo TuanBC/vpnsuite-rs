@@ -1166,6 +1166,7 @@ test_options() {
     check "  connects with them" connect split
     check "  the MTU is set" bash -c "ip -n ovl-client link show vpnsuite0 | grep -q 'mtu 1300'"
     check "  the name server is in use" equal "$(ctl --json status | jq -r '.session.dns[]')" 10.8.2.1
+    check "  and the user is told that it gets all lookups" bash -c "ip netns exec ovl-client '$bin/vpnctl' status | grep -q 'all name lookups'"
     check "  and reached through the tunnel" bash -c "ip netns exec ovl-client ip route get 10.8.2.1 | grep -q vpnsuite0"
     check "  TLS 1.3 is used" bash -c "ip netns exec ovl-client '$bin/vpnctl' --json status | jq -e '.session.control_cipher | contains(\"TLSv1.3\")'"
     ctl disconnect >/dev/null

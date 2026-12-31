@@ -107,6 +107,9 @@ The journal contains the addresses of VPN servers and your DNS settings. Remove 
 
 ## The connection does not come up
 
+- **Hotel, train or café network:** many want a sign-in on a web page first. Open any page in your browser, sign in, then
+  connect. If you were **Blocked**, choose the normal connection first. On Linux with NetworkManager's connectivity check,
+  the error says when such a page seems to be in the way.
 - **"The server did not respond in time"**: nothing was established within a minute. Check the server name and port, and that
   your network allows them. With WireGuard, check the keys too (next point).
 - **WireGuard shows "Securing the connection", then ends with the message above**: a WireGuard server does not say why it
@@ -186,6 +189,13 @@ past it.
 `vpnctl disconnect`, then restart the service: on start it restores whatever its journal lists. On Windows a restart of the
 computer removes VPN Suite's routes, filters and DNS rules; with the portable version, start and close it once more
 afterwards.
+
+## A split tunnel sends every name lookup to the VPN
+
+Without systemd-resolved, Linux has one set of name servers for everything. If a split tunnel brings its own, all lookups go
+to them, and VPN Suite warns about it. Their owner sees which names you look up. To keep your usual name servers, install and
+enable systemd-resolved, or remove the VPN's name servers from the profile (`pull-filter ignore "dhcp-option DNS"` for
+OpenVPN, the `DNS =` line for WireGuard); names that only the VPN knows then do not resolve.
 
 ## Reporting a problem
 

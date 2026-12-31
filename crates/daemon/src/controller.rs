@@ -312,7 +312,7 @@ impl<B: Backend> Controller<B> {
             return;
         }
         let new: Vec<String> = found.iter().filter(|i| !s.intrusions.contains(i)).map(intrusion).collect();
-        s.details.warnings.retain(|w| w == NO_NAME_SERVER);
+        s.details.warnings.retain(|w| w == NO_NAME_SERVER || w == ALL_LOOKUPS);
         s.details.warnings.extend(found.iter().map(intrusion));
         s.intrusions = found;
         for message in new {
@@ -666,6 +666,10 @@ impl<B: Backend> Controller<B> {
                 describe(&mut s.details, &config);
                 s.intrusions.clear(); // to be reported for the new configuration
                 s.tunnel = Some(*config);
+                let split = s.tunnel.as_ref().is_some_and(|t| !t.full_ipv4 && !t.dns.servers.is_empty());
+                if split && result.is_ok() && self.net.dns_cannot_split() {
+                    s.details.warnings.push(ALL_LOOKUPS.into());
+                }
                 let warnings = if warned { Vec::new() } else { s.details.warnings.clone() };
                 for warning in warnings {
                     self.log(Severity::Warning, &warning);
@@ -769,6 +773,14 @@ impl<B: Backend> Controller<B> {
         self.question.take_if(|q| q.is_live() || s.wanted);
         self.last_error = s.error.or(if s.stopping.is_some() { None } else { reason });
         self.auth_failed = s.auth_failed;
+        // Not for held traffic: then nothing gets through, portal or not.
+        let unreached = s.connected.is_none() && !s.wanted && !s.held && !s.auth_failed;
+        if unreached
+            && let Some(error) = &mut self.last_error
+            && self.net.captive_portal()
+        {
+            *error = format!("{error}. {PORTAL}");
+        }
         if let Some(e) = self.last_error.clone() {
             self.log(Severity::Error, &format!("Session ended: {e}"));
         }
@@ -995,6 +1007,14 @@ fn servers(profile: &Profile) -> Vec<(String, u16, bool)> {
         }
     }
 }
+
+/// Split tunnel on a system whose resolver knows one set of name servers only.
+const ALL_LOOKUPS: &str = "This system has no systemd-resolved, so all name lookups go to the VPN's name servers, \
+    although only some traffic uses the VPN. Their owner can see which names you look up.";
+
+/// The network wants a sign-in first; only a hint, as the system says so.
+const PORTAL: &str = "This network seems to want a sign-in on a web page first: open any page in your browser, sign \
+    in, then connect again";
 
 /// A full tunnel refuses name lookups outside itself, so it needs a server inside.
 const NO_NAME_SERVER: &str = "The VPN sent no name server. Name servers on the local network are refused while \
