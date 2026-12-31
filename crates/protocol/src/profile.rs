@@ -28,6 +28,7 @@ const ALLOWED: &[&str] = &[
     "data-ciphers",
     "data-ciphers-fallback",
     "dhcp-option",
+    "dns",
     "explicit-exit-notify",
     "float",
     "hand-window",
@@ -37,6 +38,7 @@ const ALLOWED: &[&str] = &[
     "mssfix",
     "ncp-ciphers",
     "nobind",
+    "ns-cert-type",
     "peer-fingerprint",
     "ping",
     "ping-exit",
@@ -54,6 +56,7 @@ const ALLOWED: &[&str] = &[
     "remote-cert-ku",
     "remote-cert-tls",
     "remote-random",
+    "remote-random-hostname",
     "reneg-bytes",
     "reneg-pkts",
     "reneg-sec",
@@ -71,6 +74,7 @@ const ALLOWED: &[&str] = &[
     "tls-ciphersuites",
     "tls-client",
     "tls-groups",
+    "tls-remote",
     "tls-timeout",
     "tls-version-max",
     "tls-version-min",
@@ -140,6 +144,48 @@ pub struct Remote {
     pub host: String,
     pub port: String,
     pub proto: String,
+}
+
+/// Why a profile with this directive must not be imported. Leaving it out would
+/// give a connection that checks less than the profile asks for, or one without
+/// the client certificate that it expects.
+fn refusal(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "http-proxy" => "http-proxy is not supported",
+        "socks-proxy" => "socks-proxy is not supported",
+        "secret" => "static-key profiles are not supported",
+        "verify-hash" => {
+            "this profile checks the server with \"verify-hash\", which OpenVPN 3 cannot do; ask for a profile that \
+             uses \"peer-fingerprint\" or \"verify-x509-name\" instead"
+        }
+        "x509-username-field" => {
+            "this profile uses \"x509-username-field\", which OpenVPN 3 does not support, so the server certificate \
+             would not be checked as it asks; ask for a profile without it"
+        }
+        "pkcs12" => "PKCS#12 bundles are not supported; convert the profile to PEM ca, cert and key",
+        "cryptoapicert" => "certificates from the Windows certificate store are not supported",
+        "pkcs11-id" | "pkcs11-id-management" => "certificates on smart cards and tokens (PKCS#11) are not supported",
+        _ => return None,
+    })
+}
+
+/// The `dns` settings that are used. Others, such as encrypted transport, are
+/// reported as left out. OpenVPN 3 parses the values again.
+fn valid_dns(tokens: &[String]) -> bool {
+    let domain = |d: &String| {
+        !d.is_empty() && d.len() <= 253 && d.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+    };
+    let address = |a: &String| !a.is_empty() && a.chars().all(|c| c.is_ascii_hexdigit() || ".:[]".contains(c));
+    match tokens.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [_, "search-domains", _, ..] => tokens[2..].iter().all(domain),
+        [_, "server", priority, "address", _, ..] => {
+            priority.parse::<i8>().is_ok() && tokens.len() <= 12 && tokens[4..].iter().all(address)
+        }
+        [_, "server", priority, "resolve-domains", _, ..] => {
+            priority.parse::<i8>().is_ok() && tokens[4..].iter().all(domain)
+        }
+        _ => false,
+    }
 }
 
 /// A profile reduced to directives that are safe for a privileged process.
@@ -353,9 +399,21 @@ impl Profile {
         let mut dropped = BTreeSet::<String>::new();
         let keep = |tokens: &[String], dropped: &mut BTreeSet<String>| -> Result<bool, ProfileError> {
             let name = tokens[0].as_str();
+            if let Some(reason) = refusal(name) {
+                return err(reason);
+            }
             match name {
-                "http-proxy" | "socks-proxy" => return err(format!("{name} is not supported")),
-                "secret" => return err("static-key profiles are not supported"),
+                "ns-cert-type" if !matches!(&tokens[1..], [kind] if kind == "server" || kind == "client") => {
+                    return err("\"ns-cert-type\" must be \"server\" or \"client\"");
+                }
+                "tls-remote" if !matches!(&tokens[1..], [server] if !server.is_empty()) => {
+                    return err("\"tls-remote\" needs the name of the server");
+                }
+                "dns" if !valid_dns(tokens) => {
+                    let what = if tokens.get(1).is_some_and(|t| t == "server") { tokens.get(3) } else { tokens.get(1) };
+                    dropped.insert(what.map_or("dns".into(), |w| format!("dns {w}")));
+                    return Ok(false);
+                }
                 "fragment" if tokens.get(1).is_none_or(|size| size != "0") => {
                     return err(
                         "this profile uses \"fragment\", which OpenVPN 3 does not support; ask for a profile without it, \
@@ -400,10 +458,10 @@ impl Profile {
                     let lines = block_content(&tag, lines.iter().map(String::as_str))?;
                     items.push(Item::Inline { tag, lines });
                 }
-                Item::Inline { tag, .. } if tag == "pkcs12" => {
-                    return err("PKCS#12 bundles are not supported; convert the profile to PEM ca, cert and key");
-                }
                 Item::Inline { tag, .. } => {
+                    if let Some(reason) = refusal(&tag) {
+                        return err(reason);
+                    }
                     dropped.insert(tag);
                 }
                 Item::Connection(entries) => {
@@ -664,6 +722,66 @@ mod tests {
         ] {
             let e = Profile::parse(text).unwrap_err().to_string();
             assert!(e.contains(want), "{e}");
+        }
+    }
+
+    #[test]
+    fn server_checks_are_kept_or_the_profile_is_refused() {
+        let (p, w) = parse("ns-cert-type server\ntls-remote vpn.example.com\n");
+        assert!(w.is_empty(), "{w:?}");
+        assert!(p.render().contains("ns-cert-type server\n") && p.render().contains("tls-remote vpn.example.com\n"));
+        for (extra, want) in [
+            ("ns-cert-type\n", "ns-cert-type"),
+            ("ns-cert-type nobody\n", "ns-cert-type"),
+            ("ns-cert-type server client\n", "ns-cert-type"),
+            ("tls-remote\n", "tls-remote"),
+            ("verify-hash AB:CD\n", "verify-hash"),
+            ("--verify-hash AB:CD SHA256\n", "verify-hash"),
+            ("<verify-hash>\nAB:CD\n</verify-hash>\n", "verify-hash"),
+            ("x509-username-field emailAddress\n", "x509-username-field"),
+            ("<connection>\nremote b\nverify-hash AB\n</connection>\n", "verify-hash"),
+        ] {
+            let e = Profile::parse(&format!("{BASE}{extra}")).unwrap_err().to_string();
+            assert!(e.contains(want), "{extra}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_client_certificate_elsewhere_is_not_silently_left_out() {
+        for (extra, want) in [
+            ("pkcs12 me.p12\n", "PKCS#12"),
+            ("pkcs12 [inline]\n", "PKCS#12"),
+            ("<pkcs12>\nQUJD\n</pkcs12>\n", "PKCS#12"),
+            ("cryptoapicert \"SUBJ:me\"\n", "Windows certificate store"),
+            ("pkcs11-providers /x.so\npkcs11-id 'vendor/1'\n", "PKCS#11"),
+            ("pkcs11-id-management\n", "PKCS#11"),
+        ] {
+            let e = Profile::parse(&format!("{BASE}{extra}")).unwrap_err().to_string();
+            assert!(e.contains(want), "{extra}: {e}");
+        }
+    }
+
+    #[test]
+    fn dns_settings_and_random_host_names_are_kept() {
+        let (p, w) = parse(
+            "remote-random-hostname\ndns search-domains corp.example lab.example\n\
+             dns server 1 address 10.0.0.1 fd00::1 [fd00::2]:5353\ndns server 1 resolve-domains corp.example\n",
+        );
+        assert!(w.is_empty(), "{w:?}");
+        for line in ["remote-random-hostname", "dns search-domains corp.example lab.example", "dns server 1 address"] {
+            assert!(p.render().contains(line), "{line}");
+        }
+        for (bad, want) in [
+            ("dns server 1 transport DoT\n", "ignored: dns transport"),
+            ("dns server 1 dnssec yes\n", "ignored: dns dnssec"),
+            ("dns server 200 address 10.0.0.1\n", "ignored: dns address"),
+            ("dns server 1 address /etc/passwd\n", "ignored: dns address"),
+            ("dns search-domains \"a b\"\n", "ignored: dns search-domains"),
+            ("dns\n", "ignored: dns"),
+        ] {
+            let (p, w) = parse(bad);
+            assert_eq!(w, [want], "{bad}");
+            assert!(!p.has("dns"), "{bad}");
         }
     }
 
