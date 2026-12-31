@@ -269,7 +269,8 @@ impl Suspended {
         startup.lpAttributeList = attributes.list.as_mut_ptr().cast();
 
         let mut line = wide(format!("\"{}\" {arguments}", program.display()));
-        // Nothing of ours but what Windows sockets need.
+        // "Local Service" gets nothing of ours but what Windows sockets need. With our
+        // own rights, the program may have to install the driver, which needs more.
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         let mut environment = wide("SystemRoot");
         *environment.last_mut().expect("not empty") = u16::from(b'=');
@@ -311,7 +312,7 @@ impl Suspended {
                     null(),
                     1,
                     flags,
-                    environment,
+                    null(),
                     directory,
                     info,
                     &mut created,
