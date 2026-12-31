@@ -71,7 +71,7 @@ check "the engine runs as its own user" bash -c '[[ $(ps -o user= -C ovpn3-engin
 check "no leaks" vpnctl leak-check
 check "the sandboxed service installed its packet filter" nft list table inet vpnsuite
 pid="$(systemctl show -p MainPID --value vpnsuite)"
-check "installing the package again while connected" dpkg -i "$root"/dist/vpnsuite_*.deb
+check "installing the package again while connected" dpkg -i "$new"
 check "  does not restart the service" bash -c "[[ \$(systemctl show -p MainPID --value vpnsuite) == $pid ]]"
 check "  and the tunnel stays" sees '10.8.0.*'
 resolvectl domain up0 '~.' # as another VPN would
