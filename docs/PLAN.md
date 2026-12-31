@@ -1,0 +1,135 @@
+# vpnsuite-rs plan
+
+A desktop VPN client for Linux and Windows with a first-class **Pause / Resume** button. OpenVPN comes first, WireGuard is
+the second backend. Both share one privileged daemon, one route/DNS engine and one Slint UI.
+
+Status words: **done** means tested here, **built** means written but not tested on its target, **open** means not started.
+
+## Architecture
+
+```text
+vpn-gui (Slint, unprivileged, tray)      vpnctl (headless)
+        └──────────── JSON lines over a Unix socket / named pipe ───────────┐
+vpn-daemon (root / Windows service)                                         │
+   ├── controller   one task, owns the session; all changes are sequential ◄┘
+   ├── core-net     routes, DNS, IPv6 guard, crash journal
+   └── backend      OpenVPN 3 Core helper process  |  WireGuard (planned)
+```
+
+| Path | Role |
+| :--- | :--- |
+| `crates/protocol` | IPC types, `.ovpn` parser and sanitizer |
+| `crates/core-net` | Journaled route, DNS and IPv6 changes; the only code that alters the system |
+| `crates/daemon` | Session state machine, engine supervision, telemetry, logs |
+| `crates/gui`, `crates/cli` | `vpn-gui` and `vpnctl` |
+| `engine/` | `ovpn3-engine`, a C++ helper around OpenVPN 3 Core |
+| `tests/` | Network-namespace lab with real servers, end-to-end tests |
+
+### What Pause does
+
+Pause removes the tunnel's routes and restores DNS. The session and the interface stay up, so resume needs no sign-in.
+Traffic is **not protected** while paused, and the UI says so. When a connection drops *without* a pause, routes stay in
+place and traffic is held, not leaked.
+
+## Part A: OpenVPN
+
+| Milestone | Status |
+| :--- | :--- |
+| **M1** Daemon, route flip, journal | **done** on Linux: `SIGKILL` while connected and while paused restores routes and DNS |
+| **M2** Telemetry, logs, auto-resume | **done** on Linux, with IPv4, IPv6 and DNS leak checks |
+| **M3** Slint UI: four views, tray, `AboutSlint` | **done** on Linux. The file dialogs (import, export) are not tested: they need a desktop portal |
+| **M4** Packages, soak tests | `.deb` **done**, tested as a sandboxed service under systemd. Wi-Fi/LAN switch, forced kill and 200 pause/resume cycles pass. **Open:** a soak test over days, other distributions |
+| VPN Gate | Tested against SoftEther, the server software VPN Gate runs, with an original VPN Gate client certificate. All 97 profiles listed on 2026-12-31 import. **Open:** a session with a public server; the cloud container only lets web traffic out |
+| Windows: service, named pipe, routes, DNS, engine | **open**; `vpnctl` and `vpn-gui` compile. Needs a real Windows machine to verify |
+
+Known gaps: the UI uses about 30 MB of memory, above the 9–17 MB goal. One-time codes, browser sign-in, proxies, tap and
+PKCS#12 are not supported.
+
+Decisions that differ from the first draft:
+
+- **OpenVPN 3 Core library instead of `openvpn3-linux`.** Core hands routes and DNS to the caller. That is what makes the
+  route flip and the journal possible. `openvpn3-linux` applies them itself, and its own pause drops the connection.
+- **Slint `Path` instead of `slintplot`** for the graph: one less dependency.
+
+## Part B: WireGuard
+
+Goal: a second backend without rewriting the daemon, the IPC protocol, `core-net` or the UI.
+
+### Drivers
+
+| Platform | First choice | Fallback |
+| :--- | :--- | :--- |
+| Linux | Kernel WireGuard over netlink | `boringtun` in user space, for containers and restricted hosts |
+| Windows | `wireguard-nt` with the signed `wireguard.dll` | `boringtun` + `wintun` |
+| Android / iOS (later) | `boringtun` behind `VpnService` / `NEPacketTunnelProvider` | |
+
+Crates as of 2026-12: `nl-wireguard` is a release candidate (1.0.0-rc1), so pin it exactly, or use `wireguard-control` 2.0
+(LGPL-2.1). `boringtun` 0.7 is stable. `wireguard-nt` 0.5 is from 2024: review it before relying on it.
+
+### Layout
+
+```text
+crates/
+├── protocol/            + ProfileKind::{OpenVpn, WireGuard}, last_handshake_secs
+├── core-net/            reused; the journal also records created interfaces
+├── backend-openvpn/     today's crates/daemon/src/engine.rs, moved out
+├── backend-wireguard/   NEW: .conf parser, key and endpoint checks, drivers
+├── daemon/              talks to backends only through TunnelBackend
+└── gui/                 + protocol badge, "Last handshake" row in Details
+```
+
+### `TunnelBackend`
+
+| Operation | Contract |
+| :--- | :--- |
+| `connect(profile)` / `disconnect()` | Bring the session up or down |
+| `pause_routes()` / `resume_routes()` | Implemented once, in the daemon through `core-net`. A backend may only add `wg-down-pause` |
+| `poll_stats()` | `TelemetrySample { rx_bytes, tx_bytes, rx_bps, tx_bps, last_handshake_secs }`; the shared sampler computes the rates |
+| `logs()` | Normalized lines for the shared log view |
+
+A backend also reports events the way `EngineEvent` does today: *protect this server address*, *here is the tunnel
+configuration*, *connected*, *lost*, *ended*. Backends never touch routes or DNS themselves.
+
+### Where WireGuard differs
+
+- **No connected state.** A wrong key or a blocked port is silent. Show *Connected* only after the first handshake, and
+  *Reconnecting* when the last one is older than 180 s while data is being sent. Never report success just because the
+  interface exists.
+- **The kernel interface outlives a crash.** An OpenVPN tun disappears with its process, a kernel WireGuard interface does
+  not. The journal must record it before creation, and recovery must delete it.
+- **`.conf` files can run commands.** `PreUp`, `PostUp`, `PreDown` and `PostDown` are shell commands that `wg-quick` runs as
+  root. Never run them; warn on import, as for OpenVPN's `up`. `SaveConfig`, `Table` and `FwMark` are ignored with a warning.
+- **`AllowedIPs` is both a route list and a filter.** `0.0.0.0/0` and `::/0` become `full_ipv4` / `full_ipv6`; everything else
+  becomes routes. The full list always goes to the driver.
+- **Endpoints may be host names.** Resolve before the routes go in, pin the address outside the tunnel through
+  `core-net::protect`, and resolve again after long silence.
+
+### What Pause means for WireGuard
+
+- **Default (fast resume):** remove the `0.0.0.0/0, ::/0` overrides, pushed routes and DNS. The interface, keys and peers
+  stay. `PersistentKeepalive`, if set, keeps running. Resume restores the routes; there is nothing to sign in to.
+- **`wg-down-pause` (opt-in, per profile):** also take the interface down, so nothing is sent at all. Resume needs a new
+  handshake, usually one round trip.
+
+### Milestones
+
+| | Scope | Done when |
+| :--- | :--- | :--- |
+| **WG-0** | Move the OpenVPN engine into `backend-openvpn` behind `TunnelBackend` | All existing tests pass unchanged |
+| **WG-1** (2–3 days) | Parse and validate `.conf`: `[Interface]`, `[Peer]`, `AllowedIPs`, `Endpoint`, `PersistentKeepalive`, `MTU`, `DNS`, `PresharedKey` | Hooks never survive parsing; keys never appear in logs, `Debug`, IPC replies or exports |
+| **WG-2** (~1 week) | Interface on Linux and Windows, wired into the journal | `SIGKILL` at any point leaves no interface, route or DNS change after restart |
+| **WG-3** (3–4 days) | Pause/resume, leak checks, speed graph, last handshake | The OpenVPN end-to-end groups also pass for WireGuard |
+| **WG-4** (later) | Split tunneling: IP/CIDR exclusions first, then domain rules | To be specified |
+
+**Testing.** The cloud container's kernel has neither WireGuard nor IPv6, but `tests/vm.sh` boots one that has both. The Windows
+driver needs Windows.
+
+### Licences and attribution
+
+- The project is GPLv3 (`LICENSE`). OpenVPN 3 Core is MPL-2.0 or AGPLv3, Slint is used under GPLv3, `boringtun` is BSD-3.
+- **Check before shipping Windows builds:** the prebuilt `wireguard.dll` and `wintun.dll` come under their own binary licence,
+  not the GPL. Confirm that it can be combined with this project's GPLv3, or add a linking exception.
+- Bundle those DLLs only from the official downloads, and verify hash and signature in the installer build.
+- README and About dialog must state: *WireGuard is a registered trademark of Jason A. Donenfeld.* OpenVPN is a trademark of
+  OpenVPN Inc. The project is affiliated with neither.
+- **Open question:** the app is currently called "OVPN Pause", which will not fit once it does WireGuard too.

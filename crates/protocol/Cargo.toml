@@ -1,0 +1,18 @@
+[package]
+name = "ovpn-protocol"
+description = "Shared IPC types between the vpn-daemon, vpn-gui and vpnctl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "ovpn_protocol"
+
+[dependencies]
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+zeroize.workspace = true

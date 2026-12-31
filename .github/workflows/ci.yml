@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libxkbcommon-dev pkg-config \
+            cmake ninja-build g++ libasio-dev libssl-dev liblz4-dev libxxhash-dev libjsoncpp-dev \
+            openvpn iproute2 iperf3 dnsutils jq
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: Build the engine
+        run: |
+          scripts/fetch-openvpn3-core.sh
+          cmake -S engine -B engine/build/engine -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build engine/build/engine
+      - run: cargo build --release --workspace
+      - name: End-to-end tests
+        run: sudo tests/integration.sh
+      - run: packaging/linux/build-deb.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: dist/*.deb
+
+  windows:
+    # The daemon is Linux-only so far.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p ovpn-protocol -p vpnctl -p vpn-gui

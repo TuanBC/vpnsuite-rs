@@ -1,0 +1,82 @@
+export enum Phase { disconnected, connecting, connected, paused, reconnecting, disconnecting }
+
+export struct ProfileRow {
+    id: string,
+    name: string,
+    server: string,
+    needs-credentials: bool,
+    needs-passphrase: bool,
+}
+
+export struct DetailRow { label: string, value: string }
+
+// severity: 0 debug, 1 info, 2 warning, 3 error
+export struct LogRow { time: string, severity: int, message: string }
+
+// Everything the daemon reports and everything the user can ask for. Rust owns
+// the values; the views only read them and raise callbacks.
+export global AppState {
+    in property <bool> service-available;
+    in property <string> service-message;
+
+    in property <Phase> phase;
+    in property <string> detail;
+    in property <string> profile-name;
+    in property <string> profile-server;
+    in property <string> elapsed;
+    in property <string> pause-remaining;
+    in property <bool> pause-timed;
+    in property <string> error;
+    in property <[ProfileRow]> profiles;
+
+    in property <string> download-rate: "0 B/s";
+    in property <string> upload-rate: "0 B/s";
+    in property <string> download-total: "0 B";
+    in property <string> upload-total: "0 B";
+    // SVG path data in a 1000 x 1000 box
+    in property <string> download-path;
+    in property <string> upload-path;
+    in property <string> scale-top;
+    in property <string> scale-middle;
+    in-out property <int> window-secs: 60;
+
+    in property <[DetailRow]> details;
+
+    in property <[LogRow]> logs;
+    in-out property <int> log-level: 1;
+    in-out property <bool> log-frozen;
+    in property <string> notice;
+
+    // Sign-in dialog
+    in-out property <bool> asking;
+    in-out property <ProfileRow> asking-for;
+    in-out property <string> username;
+    in-out property <string> password;
+    in-out property <string> passphrase;
+    in-out property <bool> remember;
+    in property <string> asking-error;
+
+    callback connect(ProfileRow);
+    callback submit-credentials();
+    callback cancel-credentials();
+    callback disconnect();
+    callback pause(int); // seconds, 0 for no limit
+    callback resume();
+    callback import();
+    callback remove(ProfileRow);
+    callback dismiss-error();
+    callback log-level-changed();
+    callback export-logs();
+    callback clear-notice();
+    callback window-changed();
+    // Values at a horizontal position from 0 to 1: time, download, upload
+    pure callback sample-at(float, string) -> [string];
+
+    out property <bool> session: phase != Phase.disconnected;
+    out property <bool> usable: phase == Phase.connected || phase == Phase.paused || phase == Phase.reconnecting;
+    out property <string> phase-name: phase == Phase.connected ? "Connected"
+        : phase == Phase.paused ? "Paused"
+        : phase == Phase.connecting ? "Connecting"
+        : phase == Phase.reconnecting ? "Reconnecting"
+        : phase == Phase.disconnecting ? "Disconnecting" : "Disconnected";
+}

@@ -1,0 +1,46 @@
+# vpnsuite-rs
+
+A desktop VPN client with a **Pause** button. Pausing sends your traffic over the normal network while the VPN session stays
+signed in, so resuming takes milliseconds and never asks for your password. Pause until you resume, or for a set time.
+
+![Connection, telemetry, paused and log views](docs/images/views.png)
+
+- Works with OpenVPN servers, including older ones (AES-128-CBC). WireGuard is planned: see [docs/PLAN.md](docs/PLAN.md).
+- Live speed graph, session details, log viewer, tray icon, light and dark theme.
+- Full tunnels cover DNS, and block IPv6 when the VPN cannot carry it. `vpnctl leak-check` shows where traffic goes.
+- After a crash or `kill -9`, routes and DNS are restored when the service restarts.
+
+**Status:** Linux works. On Windows only the user interface and command-line tool compile; the service is not written yet.
+
+## Install on Ubuntu 24.04
+
+```bash
+sudo apt install ./dist/ovpn-pause_0.1.0_amd64.deb
+sudo usermod -aG ovpn-pause "$USER"   # who may control the VPN; sign out and in again
+vpn-gui
+```
+
+Or from a terminal:
+
+```bash
+vpnctl import office.ovpn
+vpnctl connect office -u alice
+vpnctl pause 15m
+vpnctl resume
+```
+
+While paused your traffic is **not** protected. If the connection drops by itself, traffic is held back instead, until the
+VPN is back or you pause or disconnect.
+
+## Build
+
+See the commands in [CLAUDE.md](CLAUDE.md). `packaging/linux/build-deb.sh` builds the package.
+
+Not supported yet: one-time codes and browser sign-in, proxies, bridged (tap) and static-key profiles, PKCS#12 files.
+Commands in profiles (`up`, `down`, plugins) are never run.
+
+## Licence
+
+GPL-3.0-only. Built with [Slint](https://slint.dev) and [OpenVPN 3 Core](https://github.com/OpenVPN/openvpn3).
+OpenVPN is a trademark of OpenVPN Inc. WireGuard is a registered trademark of Jason A. Donenfeld. This project is not
+affiliated with or endorsed by either.

@@ -1,0 +1,282 @@
+//! Types shared by the privileged daemon and its unprivileged clients.
+//!
+//! The wire format is newline-delimited JSON: clients send [`Request`]s and the
+//! daemon answers with [`ServerMsg`]s. Events are only sent after
+//! [`Command::Subscribe`].
+
+pub mod profile;
+pub mod transport;
+
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// Bumped on incompatible wire changes; reported in [`Status::protocol`].
+pub const PROTOCOL_VERSION: u32 = 1;
+/// Upper bound on one wire message. Profiles with inline keys are the largest.
+pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Longest timed pause (24 h).
+pub const MAX_PAUSE_SECS: u64 = 24 * 60 * 60;
+
+/// A string that is wiped on drop and never shown by `Debug`.
+#[derive(Clone, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<secret>")
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Credentials {
+    pub username: String,
+    pub password: Secret,
+    /// Passphrase of an encrypted private key, if the profile has one.
+    pub key_passphrase: Secret,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Request {
+    pub id: u64,
+    #[serde(flatten)]
+    pub command: Command,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", content = "args", rename_all = "snake_case")]
+pub enum Command {
+    Status,
+    ListProfiles,
+    /// `config` must be self-contained: see [`profile::inline_external_files`].
+    ImportProfile {
+        name: String,
+        config: String,
+    },
+    RemoveProfile {
+        profile_id: String,
+    },
+    Connect {
+        profile_id: String,
+        credentials: Credentials,
+    },
+    Disconnect,
+    /// Send traffic outside the tunnel while keeping the session alive.
+    /// `None` pauses until an explicit resume.
+    Pause {
+        duration_secs: Option<u64>,
+    },
+    Resume,
+    /// Buffered log lines with a sequence number above `after_seq`.
+    Logs {
+        after_seq: u64,
+    },
+    TelemetryHistory,
+    LeakCheck,
+    /// Reply with the current status, then stream [`Event`]s.
+    Subscribe,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMsg {
+    Reply { id: u64, reply: Reply },
+    Event { event: Event },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum Reply {
+    Ok,
+    Error(String),
+    Status(Box<Status>),
+    Profiles(Vec<ProfileInfo>),
+    Imported { profile: ProfileInfo, warnings: Vec<String> },
+    Logs(Vec<LogLine>),
+    Telemetry(Vec<Sample>),
+    LeakCheck(LeakReport),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum Event {
+    Status(Box<Status>),
+    Telemetry(Sample),
+    Logs(Vec<LogLine>),
+    Profiles(Vec<ProfileInfo>),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+    /// The session is up but traffic goes over the normal network.
+    Paused,
+    /// The session dropped and is being re-established. Tunnel routes stay in
+    /// place, so traffic is held rather than leaked.
+    Reconnecting,
+    Disconnecting,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Status {
+    pub protocol: u32,
+    pub state: State,
+    /// Human-readable progress such as "Authenticating".
+    pub detail: String,
+    pub profile_id: Option<String>,
+    pub profile_name: Option<String>,
+    /// Seconds since the session was first established.
+    pub connected_secs: Option<u64>,
+    /// Seconds until auto-resume; `None` when not paused or paused indefinitely.
+    pub pause_remaining_secs: Option<u64>,
+    /// Why the last session failed, cleared by the next connect.
+    pub last_error: Option<String>,
+    /// The last failure was a rejected username, password or passphrase.
+    pub auth_failed: bool,
+    pub session: Option<SessionDetails>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionDetails {
+    pub interface: String,
+    pub ipv4: Option<String>,
+    pub ipv6: Option<String>,
+    pub gateway: Option<String>,
+    pub dns: Vec<String>,
+    pub search_domains: Vec<String>,
+    /// `address:port`
+    pub endpoint: Option<String>,
+    pub transport: Option<String>,
+    pub data_cipher: Option<String>,
+    pub control_cipher: Option<String>,
+    pub mtu: Option<u32>,
+    pub full_tunnel: bool,
+    pub ipv6_mode: Ipv6Mode,
+    pub routes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ipv6Mode {
+    /// Split tunnel: IPv6 is left alone.
+    #[default]
+    Untouched,
+    Tunneled,
+    /// Full IPv4 tunnel without IPv6 support: IPv6 is blocked so it cannot leak.
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileInfo {
+    pub id: String,
+    pub name: String,
+    /// First remote as `host:port`.
+    pub server: String,
+    pub transport: String,
+    pub needs_credentials: bool,
+    pub needs_key_passphrase: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sample {
+    pub unix_ms: u64,
+    pub rx_bytes_per_sec: f64,
+    pub tx_bytes_per_sec: f64,
+    /// Totals since the session was started, across reconnects.
+    pub rx_total: u64,
+    pub tx_total: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Debug,
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogLine {
+    pub seq: u64,
+    pub unix_ms: u64,
+    pub severity: Severity,
+    pub message: String,
+}
+
+/// Where the operating system would send traffic right now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeakReport {
+    pub ipv4: Egress,
+    pub ipv6: Egress,
+    pub dns: Vec<DnsEgress>,
+    /// Problems given the current state; empty when everything is as intended.
+    pub problems: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsEgress {
+    pub server: String,
+    pub egress: Egress,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "via", content = "interface", rename_all = "snake_case")]
+pub enum Egress {
+    Tunnel,
+    Direct(String),
+    /// No route, or an explicit block.
+    Unreachable,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_round_trip() {
+        for command in [
+            Command::Status,
+            Command::Pause { duration_secs: Some(60) },
+            Command::Connect {
+                profile_id: "x".into(),
+                credentials: Credentials {
+                    username: "u".into(),
+                    password: Secret("p\"\n".into()),
+                    ..Default::default()
+                },
+            },
+        ] {
+            let json = serde_json::to_string(&Request { id: 7, command }).unwrap();
+            assert!(!json.contains('\n'));
+            let back: Request = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.id, 7);
+            assert_eq!(serde_json::to_string(&back).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn replies_round_trip() {
+        for reply in [Reply::Ok, Reply::Error("no".into()), Reply::Status(Box::default()), Reply::Logs(vec![])] {
+            let json = serde_json::to_string(&ServerMsg::Reply { id: 1, reply }).unwrap();
+            let back: ServerMsg = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn debug_never_prints_secrets() {
+        let c = Credentials {
+            username: "u".into(),
+            password: Secret("hunter2".into()),
+            key_passphrase: Secret("k3y".into()),
+        };
+        let s = format!("{c:?}");
+        assert!(!s.contains("hunter2") && !s.contains("k3y"));
+    }
+}

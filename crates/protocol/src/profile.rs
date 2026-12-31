@@ -1,0 +1,547 @@
+//! `.ovpn` profile parsing.
+//!
+//! OpenVPN configs can run commands and read or write arbitrary files, and the
+//! daemon is privileged while profiles come from unprivileged users. The daemon
+//! therefore never passes a user's text on: it parses the file, keeps only
+//! directives from [`ALLOWED`], and renders a fresh config with its own quoting.
+
+use base64::Engine as _;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// Directives that only affect the protocol, TLS or pushed network settings.
+/// Nothing here can name a file, load a module or run a command.
+const ALLOWED: &[&str] = &[
+    "allow-compression",
+    "auth",
+    "auth-nocache",
+    "auth-user-pass",
+    "block-ipv6",
+    "cipher",
+    "client",
+    "comp-lzo",
+    "compress",
+    "connect-retry",
+    "connect-timeout",
+    "data-ciphers",
+    "data-ciphers-fallback",
+    "dhcp-option",
+    "explicit-exit-notify",
+    "float",
+    "fragment",
+    "hand-window",
+    "key-direction",
+    "keepalive",
+    "link-mtu",
+    "mssfix",
+    "ncp-ciphers",
+    "nobind",
+    "peer-fingerprint",
+    "ping",
+    "ping-exit",
+    "ping-restart",
+    "port",
+    "proto",
+    "pull",
+    "pull-filter",
+    "push-peer-info",
+    "rcvbuf",
+    "redirect-gateway",
+    "redirect-private",
+    "remote",
+    "remote-cert-eku",
+    "remote-cert-ku",
+    "remote-cert-tls",
+    "remote-random",
+    "reneg-bytes",
+    "reneg-pkts",
+    "reneg-sec",
+    "route",
+    "route-gateway",
+    "route-ipv6",
+    "route-metric",
+    "route-nopull",
+    "rport",
+    "server-poll-timeout",
+    "sndbuf",
+    "static-challenge",
+    "tls-cert-profile",
+    "tls-cipher",
+    "tls-ciphersuites",
+    "tls-client",
+    "tls-groups",
+    "tls-timeout",
+    "tls-version-max",
+    "tls-version-min",
+    "topology",
+    "tran-window",
+    "tun-mtu",
+    "verify-x509-name",
+];
+
+/// Dropped without a warning: common, harmless, and handled by the daemon.
+const IGNORED: &[&str] = &[
+    "block-outside-dns",
+    "dev",
+    "dev-node",
+    "dev-type",
+    "disable-dco",
+    "fast-io",
+    "ip-win32",
+    "mute",
+    "mute-replay-warnings",
+    "persist-key",
+    "persist-tun",
+    "register-dns",
+    "resolv-retry",
+    "route-delay",
+    "route-method",
+    "setenv",
+    "tap-sleep",
+    "verb",
+    "windows-driver",
+];
+
+/// Material that may appear as an inline `<tag>` block.
+const INLINE: &[&str] =
+    &["ca", "cert", "crl-verify", "extra-certs", "key", "peer-fingerprint", "tls-auth", "tls-crypt", "tls-crypt-v2"];
+
+/// OpenVPN 2 reads config files in 256-byte chunks. A longer line would be
+/// split there, and its tail could be read as a closing tag.
+const MAX_LINE: usize = 250;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileError(pub String);
+
+impl fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ProfileError {}
+
+fn err<T>(message: impl Into<String>) -> Result<T, ProfileError> {
+    Err(ProfileError(message.into()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Item {
+    Directive(Vec<String>),
+    Inline { tag: String, lines: Vec<String> },
+    Connection(Vec<Vec<String>>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    pub host: String,
+    pub port: String,
+    pub proto: String,
+}
+
+/// A profile reduced to directives that are safe for a privileged process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    items: Vec<Item>,
+}
+
+/// Split a line the way OpenVPN does: whitespace separated, `"` and `'` quotes,
+/// backslash escapes outside single quotes, `#` or `;` starting a comment.
+fn tokenize(line: &str) -> Result<Vec<String>, ProfileError> {
+    let mut tokens = Vec::new();
+    let mut current: Option<String> = None;
+    let mut quote = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some('\'') => current.get_or_insert_default().push(c),
+            _ if c == '\\' => match chars.next() {
+                Some(e) => current.get_or_insert_default().push(e),
+                None => return err("line ends in a backslash"),
+            },
+            Some(_) => current.get_or_insert_default().push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                current.get_or_insert_default();
+            }
+            None if c.is_whitespace() => tokens.extend(current.take()),
+            None if (c == '#' || c == ';') && current.is_none() => break,
+            None => current.get_or_insert_default().push(c),
+        }
+    }
+    if quote.is_some() {
+        return err("unterminated quote");
+    }
+    tokens.extend(current);
+    Ok(tokens)
+}
+
+fn quote(token: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_.:/+=,@%*!".contains(c);
+    if !token.is_empty() && token.chars().all(plain) {
+        return token.to_owned();
+    }
+    format!("\"{}\"", token.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn opening_tag(line: &str) -> Option<&str> {
+    let tag = line.trim().strip_prefix('<')?.strip_suffix('>')?;
+    (!tag.is_empty() && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then_some(tag)
+}
+
+fn parse_items(text: &str) -> Result<Vec<Item>, ProfileError> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+        return err("the profile contains binary data");
+    }
+    let mut items = Vec::new();
+    let mut lines = text.lines().enumerate();
+    while let Some((index, line)) = lines.next() {
+        let number = index + 1;
+        let at = |e: ProfileError| ProfileError(format!("line {number}: {e}"));
+        let Some(tag) = opening_tag(line) else {
+            let mut tokens = tokenize(line).map_err(at)?;
+            if let Some(name) = tokens.first_mut() {
+                if let Some(stripped) = name.strip_prefix("--") {
+                    *name = stripped.to_owned();
+                }
+                items.push(Item::Directive(tokens));
+            }
+            continue;
+        };
+        let close = format!("</{tag}>");
+        let mut body = Vec::new();
+        loop {
+            match lines.next() {
+                Some((_, l)) if l.trim_start().starts_with(&close) => break,
+                Some((_, l)) => body.push(l.trim_end().to_owned()),
+                None => return err(format!("line {number}: <{tag}> is never closed")),
+            }
+        }
+        items.push(if tag == "connection" {
+            let entries = body.iter().map(|l| tokenize(l)).collect::<Result<Vec<_>, _>>().map_err(at)?;
+            Item::Connection(entries.into_iter().filter(|t| !t.is_empty()).collect())
+        } else {
+            Item::Inline { tag: tag.to_owned(), lines: body }
+        });
+    }
+    Ok(items)
+}
+
+fn render_items(items: &[Item]) -> String {
+    let directive = |tokens: &[String]| tokens.iter().map(|t| quote(t)).collect::<Vec<_>>().join(" ") + "\n";
+    let mut out = String::new();
+    for item in items {
+        match item {
+            Item::Directive(tokens) => out += &directive(tokens),
+            Item::Inline { tag, lines } => {
+                out += &format!("<{tag}>\n{}\n</{tag}>\n", lines.join("\n"));
+            }
+            Item::Connection(entries) => {
+                out += "<connection>\n";
+                entries.iter().for_each(|e| out += &directive(e));
+                out += "</connection>\n";
+            }
+        }
+    }
+    out
+}
+
+/// Replace `ca ca.crt`-style references with inline blocks.
+///
+/// Runs in the client, with the user's own file permissions, so the daemon
+/// never opens a path chosen by a user.
+pub fn inline_external_files(text: &str, base_dir: &Path) -> Result<String, ProfileError> {
+    let mut out = Vec::new();
+    for item in parse_items(text)? {
+        let Item::Directive(tokens) = &item else {
+            out.push(item);
+            continue;
+        };
+        let tag = tokens[0].as_str();
+        if tag == "auth-user-pass" {
+            out.push(Item::Directive(vec![tag.to_owned()])); // the user is asked instead
+            continue;
+        }
+        let Some(file) =
+            tokens.get(1).filter(|f| *f != "[inline]" && INLINE.contains(&tag) && tag != "peer-fingerprint")
+        else {
+            out.push(item);
+            continue;
+        };
+        let path = if Path::new(file).is_absolute() { PathBuf::from(file) } else { base_dir.join(file) };
+        let content =
+            std::fs::read(&path).map_err(|e| ProfileError(format!("{tag}: cannot read {}: {e}", path.display())))?;
+        let content = String::from_utf8(content)
+            .map_err(|_| ProfileError(format!("{tag}: {} is not a text (PEM) file", path.display())))?;
+        if let Some(direction) = tokens.get(2).filter(|_| tag == "tls-auth") {
+            out.push(Item::Directive(vec!["key-direction".into(), direction.clone()]));
+        }
+        out.push(Item::Inline {
+            tag: tag.to_owned(),
+            lines: content.lines().map(|l| l.trim_end().to_owned()).collect(),
+        });
+    }
+    Ok(render_items(&out))
+}
+
+impl Profile {
+    /// Parse and sanitize. The second value lists directives that were left out.
+    pub fn parse(text: &str) -> Result<(Self, Vec<String>), ProfileError> {
+        let mut dropped = BTreeSet::<String>::new();
+        let keep = |tokens: &[String], dropped: &mut BTreeSet<String>| -> Result<bool, ProfileError> {
+            let name = tokens[0].as_str();
+            match name {
+                "http-proxy" | "socks-proxy" => return err(format!("{name} is not supported")),
+                "secret" => return err("static-key profiles are not supported"),
+                "dev" | "dev-type" if tokens.get(1).is_some_and(|d| d.starts_with("tap")) => {
+                    return err("bridged (tap) profiles are not supported");
+                }
+                _ => {}
+            }
+            if ALLOWED.contains(&name) {
+                return Ok(true);
+            }
+            if !IGNORED.contains(&name) {
+                dropped.insert(name.to_owned());
+            }
+            Ok(false)
+        };
+
+        let mut items = Vec::new();
+        for item in parse_items(text)? {
+            match item {
+                Item::Directive(tokens) => {
+                    let name = tokens[0].as_str();
+                    if INLINE.contains(&name) && name != "peer-fingerprint" {
+                        if tokens.get(1).is_some_and(|v| v != "[inline]") {
+                            return err(format!("{name} refers to a separate file; import the .ovpn with its files"));
+                        }
+                    } else if name == "auth-user-pass" {
+                        items.push(Item::Directive(vec![name.to_owned()]));
+                    } else if keep(&tokens, &mut dropped)? {
+                        items.push(Item::Directive(tokens));
+                    }
+                }
+                Item::Inline { tag, lines } if tag == "auth-user-pass" => {
+                    drop(lines);
+                    dropped.insert("saved username and password".into());
+                    items.push(Item::Directive(vec![tag]));
+                }
+                Item::Inline { tag, lines } if INLINE.contains(&tag.as_str()) => {
+                    items.push(Item::Inline { tag, lines })
+                }
+                Item::Inline { tag, .. } if tag == "pkcs12" => {
+                    return err("PKCS#12 bundles are not supported; convert the profile to PEM ca, cert and key");
+                }
+                Item::Inline { tag, .. } => {
+                    dropped.insert(tag);
+                }
+                Item::Connection(entries) => {
+                    let mut kept = Vec::new();
+                    for tokens in entries {
+                        if keep(&tokens, &mut dropped)? {
+                            kept.push(tokens);
+                        }
+                    }
+                    items.push(Item::Connection(kept));
+                }
+            }
+        }
+
+        let profile = Self { items };
+        if profile.render().lines().any(|l| l.len() > MAX_LINE) {
+            return err(format!("the profile has a line longer than {MAX_LINE} characters"));
+        }
+        if profile.remotes().is_empty() {
+            return err("the profile has no remote server");
+        }
+        let warnings = dropped.into_iter().map(|d| format!("ignored: {d}")).collect();
+        Ok((profile, warnings))
+    }
+
+    pub fn render(&self) -> String {
+        render_items(&self.items)
+    }
+
+    fn directives(&self) -> impl Iterator<Item = &[String]> {
+        self.items.iter().filter_map(|i| match i {
+            Item::Directive(t) => Some(t.as_slice()),
+            _ => None,
+        })
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.directives().any(|t| t[0] == name)
+    }
+
+    /// First argument of the last occurrence, which is the one OpenVPN uses.
+    pub fn value(&self, name: &str) -> Option<&str> {
+        self.directives().filter(|t| t[0] == name).last()?.get(1).map(String::as_str)
+    }
+
+    pub fn has_inline(&self, name: &str) -> bool {
+        self.items.iter().any(|i| matches!(i, Item::Inline { tag, .. } if tag == name))
+    }
+
+    pub fn remotes(&self) -> Vec<Remote> {
+        let default_proto = self.value("proto").unwrap_or("udp").to_owned();
+        let default_port = self.value("rport").or(self.value("port")).unwrap_or("1194").to_owned();
+        let remote = |t: &[String], proto: &str, port: &str| {
+            Some(Remote {
+                host: t.get(1)?.clone(),
+                port: t.get(2).map_or(port, String::as_str).to_owned(),
+                proto: t.get(3).map_or(proto, String::as_str).to_owned(),
+            })
+        };
+        let mut out = Vec::new();
+        for item in &self.items {
+            match item {
+                Item::Directive(t) if t[0] == "remote" => out.extend(remote(t, &default_proto, &default_port)),
+                Item::Connection(entries) => {
+                    let get = |n: &str| entries.iter().find(|t| t[0] == n).and_then(|t| t.get(1)).map(String::as_str);
+                    let proto = get("proto").unwrap_or(&default_proto);
+                    let port = get("rport").or(get("port")).unwrap_or(&default_port);
+                    out.extend(entries.iter().filter(|t| t[0] == "remote").filter_map(|t| remote(t, proto, port)));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub fn needs_credentials(&self) -> bool {
+        self.has("auth-user-pass")
+    }
+
+    pub fn needs_key_passphrase(&self) -> bool {
+        self.items.iter().any(|i| match i {
+            Item::Inline { tag, lines } if tag == "key" => {
+                lines.iter().any(|l| l.contains("ENCRYPTED PRIVATE KEY") || l.starts_with("Proc-Type: 4,ENCRYPTED"))
+            }
+            _ => false,
+        })
+    }
+
+    /// The profile names a data cipher that OpenVPN 2.6 and 3 no longer offer by
+    /// default (CBC and older), and does not list any modern one.
+    pub fn needs_legacy_ciphers(&self) -> bool {
+        let modern = |c: &str| c.to_ascii_uppercase().contains("GCM") || c.to_ascii_uppercase().contains("POLY1305");
+        let listed = self.value("data-ciphers").or(self.value("ncp-ciphers"));
+        match (listed, self.value("cipher")) {
+            (Some(list), _) => !list.split(':').any(modern),
+            (None, Some(cipher)) => !modern(cipher),
+            (None, None) => false,
+        }
+    }
+}
+
+/// Decode the base64 `.ovpn` column of VPN Gate's public server list.
+pub fn decode_base64_profile(data: &str) -> Result<String, ProfileError> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data.trim())
+        .map_err(|e| ProfileError(format!("invalid base64: {e}")))?;
+    String::from_utf8(bytes).map_err(|_| ProfileError("profile is not text".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = "client\ndev tun\nproto udp\nremote vpn.example.com 1194\n<ca>\nCERT\n</ca>\n";
+
+    fn parse(extra: &str) -> (Profile, Vec<String>) {
+        Profile::parse(&format!("{BASE}{extra}")).unwrap()
+    }
+
+    #[test]
+    fn code_execution_directives_never_survive() {
+        let dangerous = "script-security 2\nup /tmp/x\n--down \"/tmp/x y\"\nroute-up /tmp/x\nipchange x\n\
+            tls-verify /tmp/x\nplugin /tmp/x.so\nlearn-address x\nauth-user-pass-verify x via-env\niproute /tmp/x\n\
+            management 0.0.0.0 1\nconfig /etc/x\ncd /\nchroot /\nlog /etc/passwd\nlog-append /x\nstatus /etc/x\n\
+            writepid /etc/x\nengine x\nproviders /tmp/x\npkcs11-providers /tmp/x.so\ntls-export-cert /x\n\
+            tmp-dir /x\nuser x\ngroup x\ndaemon\naskpass /etc/shadow\n<plugin>\nx\n</plugin>\n";
+        let (profile, warnings) = parse(dangerous);
+        for line in profile.render().lines() {
+            let name = line.split(' ').next().unwrap();
+            assert!(ALLOWED.contains(&name) || line.contains("ca>") || line == "CERT", "{line}");
+        }
+        assert!(warnings.contains(&"ignored: up".to_owned()));
+        assert!(warnings.contains(&"ignored: plugin".to_owned()));
+    }
+
+    #[test]
+    fn dangerous_directives_inside_connection_blocks_are_dropped() {
+        let (p, w) = parse("<connection>\nremote b 2 tcp\nup /tmp/x\n</connection>\n");
+        assert!(!p.render().contains("/tmp/x"));
+        assert_eq!(w, ["ignored: up"]);
+        assert_eq!(p.remotes()[1], Remote { host: "b".into(), port: "2".into(), proto: "tcp".into() });
+    }
+
+    #[test]
+    fn long_lines_cannot_smuggle_a_closing_tag() {
+        let line = format!("{}</ca>", "A".repeat(255));
+        assert!(Profile::parse(&format!("client\nremote a\n<ca>\n{line}\nup /tmp/x\n</ca>\n")).is_err());
+    }
+
+    #[test]
+    fn rendering_is_stable_under_reparsing() {
+        let (p, _) = parse("verify-x509-name \"CN=a \\\"b\\\" c\" subject\nauth SHA256 # note\n; comment\n");
+        let (again, _) = Profile::parse(&p.render()).unwrap();
+        assert_eq!(p, again);
+        assert!(p.render().contains("auth SHA256\n"));
+    }
+
+    #[test]
+    fn file_references_are_refused_by_the_daemon() {
+        for d in ["cert /etc/shadow", "key k.pem", "tls-auth ta.key 1", "crl-verify /etc/x"] {
+            assert!(Profile::parse(&format!("{BASE}{d}\n")).is_err(), "{d}");
+        }
+    }
+
+    #[test]
+    fn external_files_are_inlined_by_the_client() {
+        let dir = std::env::temp_dir().join(format!("ovpn-inline-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ta.key"), "KEY\n").unwrap();
+        let text =
+            inline_external_files("client\nremote a\ntls-auth ta.key 1\nauth-user-pass pass.txt\n", &dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (p, _) = Profile::parse(&text).unwrap();
+        assert!(p.has_inline("tls-auth"));
+        assert_eq!(p.value("key-direction"), Some("1"));
+        assert!(p.needs_credentials());
+        assert!(!p.render().contains("pass.txt"));
+    }
+
+    #[test]
+    fn unsupported_kinds_are_explained() {
+        for (text, want) in [
+            ("client\n", "no remote"),
+            ("client\nremote a\ndev tap0\n", "tap"),
+            ("client\nremote a\nhttp-proxy p 80\n", "http-proxy"),
+            ("client\nremote a\n<ca>\nX\n", "never closed"),
+            ("client\nremote \"a\n", "quote"),
+            ("client\0", "binary"),
+        ] {
+            let e = Profile::parse(text).unwrap_err().to_string();
+            assert!(e.contains(want), "{e}");
+        }
+    }
+
+    #[test]
+    fn legacy_cipher_detection() {
+        assert!(parse("cipher AES-128-CBC\n").0.needs_legacy_ciphers());
+        assert!(!parse("cipher AES-256-GCM\n").0.needs_legacy_ciphers());
+        assert!(!parse("cipher AES-128-CBC\ndata-ciphers AES-256-GCM:AES-128-CBC\n").0.needs_legacy_ciphers());
+        assert!(!parse("").0.needs_legacy_ciphers());
+    }
+
+    #[test]
+    fn detects_what_to_ask_for() {
+        let (p, _) = parse("auth-user-pass\n<key>\n-----BEGIN ENCRYPTED PRIVATE KEY-----\n</key>\n");
+        assert!(p.needs_credentials() && p.needs_key_passphrase());
+        assert!(!parse("").0.needs_credentials());
+    }
+}

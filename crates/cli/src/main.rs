@@ -1,0 +1,430 @@
+//! Headless control of the VPN daemon.
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use ovpn_protocol::profile::inline_external_files;
+use ovpn_protocol::transport::{self, Client};
+use ovpn_protocol::{
+    Command, Credentials, Egress, Event, LogLine, ProfileInfo, Reply, Secret, ServerMsg, State, Status,
+};
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(version, about = "Control the VPN from the command line")]
+struct Cli {
+    /// Print raw JSON
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    action: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Show the connection state
+    Status,
+    /// List imported profiles
+    Profiles,
+    /// Import an .ovpn file, including the files it refers to
+    Import {
+        file: PathBuf,
+        /// Defaults to the file name
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Delete a profile
+    Remove {
+        profile: String,
+    },
+    /// Connect and wait until the tunnel is up
+    Connect {
+        /// Profile name or id
+        profile: String,
+        #[arg(long, short)]
+        username: Option<String>,
+        /// Read the password from the first line of standard input
+        #[arg(long)]
+        password_stdin: bool,
+        /// Return immediately
+        #[arg(long)]
+        no_wait: bool,
+    },
+    Disconnect,
+    /// Bypass the VPN but keep the session, e.g. `pause 15m`
+    Pause {
+        /// Resume automatically after this long: 30s, 15m, 2h
+        duration: Option<String>,
+    },
+    /// Send traffic through the VPN again
+    Resume,
+    /// Show daemon logs
+    Logs {
+        /// Keep printing new lines
+        #[arg(long, short)]
+        follow: bool,
+    },
+    /// Show live transfer rates
+    Stats,
+    /// Check where IPv4, IPv6 and DNS traffic goes; fails if something leaks
+    LeakCheck,
+}
+
+fn parse_duration(text: &str) -> Result<u64> {
+    let (number, unit) = text.split_at(text.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len());
+    let factor = match unit {
+        "" | "s" => 1,
+        "m" | "min" => 60,
+        "h" => 3600,
+        _ => bail!("unknown unit \"{unit}\"; use s, m or h"),
+    };
+    let number: u64 = number.parse().with_context(|| format!("invalid duration \"{text}\""))?;
+    number.checked_mul(factor).context("duration too long")
+}
+
+/// Turn the daemon's error replies into errors.
+async fn call(client: &mut Client, command: Command) -> Result<Reply> {
+    match client.call(command).await? {
+        Reply::Error(e) => bail!(e),
+        reply => Ok(reply),
+    }
+}
+
+fn find<'a>(profiles: &'a [ProfileInfo], wanted: &str) -> Result<&'a ProfileInfo> {
+    profiles
+        .iter()
+        .find(|p| p.id == wanted || p.name == wanted)
+        .with_context(|| format!("no profile named \"{wanted}\"; see `vpnctl profiles`"))
+}
+
+async fn profiles(client: &mut Client) -> Result<Vec<ProfileInfo>> {
+    match call(client, Command::ListProfiles).await? {
+        Reply::Profiles(p) => Ok(p),
+        _ => bail!("unexpected reply"),
+    }
+}
+
+/// Read a line from the terminal without showing it.
+fn prompt_secret(label: &str) -> Result<Secret> {
+    if !std::io::stdin().is_terminal() {
+        bail!("{label} needed; use --password-stdin when not running in a terminal");
+    }
+    eprint!("{label}: ");
+    std::io::stderr().flush()?;
+    let hidden = echo::Hidden::new();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    drop(hidden);
+    eprintln!();
+    Ok(Secret(line.trim_end_matches(['\r', '\n']).to_owned()))
+}
+
+#[cfg(unix)]
+mod echo {
+    /// Turns terminal echo off until dropped.
+    pub struct Hidden(Option<libc::termios>);
+
+    impl Hidden {
+        pub fn new() -> Self {
+            // SAFETY: `t` is valid for writes and only used if tcgetattr filled it.
+            unsafe {
+                let mut t: libc::termios = std::mem::zeroed();
+                if libc::tcgetattr(0, &mut t) != 0 {
+                    return Self(None);
+                }
+                let original = t;
+                t.c_lflag &= !libc::ECHO;
+                libc::tcsetattr(0, libc::TCSAFLUSH, &t);
+                Self(Some(original))
+            }
+        }
+    }
+
+    impl Drop for Hidden {
+        fn drop(&mut self) {
+            if let Some(original) = &self.0 {
+                // SAFETY: restores the attributes read in `new`.
+                unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, original) };
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod echo {
+    use windows_sys::Win32::System::Console::{
+        ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+    };
+
+    /// Turns console echo off until dropped.
+    pub struct Hidden(Option<u32>);
+
+    impl Hidden {
+        pub fn new() -> Self {
+            let mut mode = 0;
+            // SAFETY: `mode` is valid for writes; failures are checked.
+            unsafe {
+                let input = GetStdHandle(STD_INPUT_HANDLE);
+                if GetConsoleMode(input, &mut mode) == 0 {
+                    return Self(None);
+                }
+                SetConsoleMode(input, mode & !ENABLE_ECHO_INPUT);
+            }
+            Self(Some(mode))
+        }
+    }
+
+    impl Drop for Hidden {
+        fn drop(&mut self) {
+            if let Some(mode) = self.0 {
+                // SAFETY: restores the mode read in `new`.
+                unsafe { SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), mode) };
+            }
+        }
+    }
+}
+
+fn print_status(s: &Status) {
+    let state = format!("{:?}", s.state);
+    println!("{state}{}", if s.detail.is_empty() { String::new() } else { format!(" ({})", s.detail) });
+    let show = |label: &str, value: Option<String>| {
+        if let Some(v) = value.filter(|v| !v.is_empty()) {
+            println!("  {label:<10} {v}");
+        }
+    };
+    show("Profile", s.profile_name.clone());
+    show("Connected", s.connected_secs.map(|t| format!("{t} s")));
+    if s.state == State::Paused {
+        show(
+            "Resumes",
+            Some(s.pause_remaining_secs.map_or("when you run `vpnctl resume`".into(), |t| format!("in {t} s"))),
+        );
+    }
+    if let Some(d) = &s.session {
+        show("IPv4", d.ipv4.clone());
+        show("IPv6", d.ipv6.clone().or_else(|| Some(format!("{:?}", d.ipv6_mode).to_lowercase())));
+        show("Server", d.endpoint.clone());
+        show("Cipher", d.data_cipher.clone());
+        show("DNS", Some(d.dns.join(", ")));
+        show("Routes", Some(d.routes.join(", ")));
+    }
+    show("Error", s.last_error.clone());
+}
+
+fn print_logs(lines: &[LogLine]) {
+    let mut out = std::io::stdout().lock();
+    for l in lines {
+        let time = l.unix_ms / 1000 % 86400;
+        let _ = writeln!(
+            out,
+            "{:02}:{:02}:{:02} {:<7} {}",
+            time / 3600,
+            time / 60 % 60,
+            time % 60,
+            format!("{:?}", l.severity),
+            l.message
+        );
+    }
+}
+
+fn human(bytes: f64) -> String {
+    let mut value = bytes;
+    for unit in ["B", "KB", "MB", "GB"] {
+        if value < 1000.0 {
+            return if unit == "B" { format!("{value:.0} B") } else { format!("{value:.1} {unit}") };
+        }
+        value /= 1000.0;
+    }
+    format!("{value:.1} TB")
+}
+
+async fn wait_connected(client: &mut Client) -> Result<Status> {
+    let Reply::Status(mut status) = call(client, Command::Subscribe).await? else { bail!("unexpected reply") };
+    loop {
+        match status.state {
+            State::Connected | State::Paused => return Ok(*status),
+            State::Disconnected => bail!(status.last_error.unwrap_or_else(|| "disconnected".into())),
+            _ => {}
+        }
+        loop {
+            if let ServerMsg::Event { event: Event::Status(s) } = client.recv().await? {
+                status = s;
+                break;
+            }
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    let address = transport::address();
+    let mut client = Client::connect(&address).await.map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => {
+            anyhow::anyhow!("not allowed to control the VPN; join the \"ovpn-pause\" group and sign in again")
+        }
+        _ => anyhow::anyhow!("cannot reach the VPN service at {address}: {e}"),
+    })?;
+    let reply = match cli.action {
+        Action::Status => call(&mut client, Command::Status).await?,
+        Action::Profiles => call(&mut client, Command::ListProfiles).await?,
+        Action::Import { file, name } => {
+            let bytes = std::fs::read(&file).with_context(|| format!("cannot read {}", file.display()))?;
+            let text = String::from_utf8(bytes).context("the file is not text")?;
+            let base = file.parent().unwrap_or(std::path::Path::new("."));
+            let config = inline_external_files(&text, base)?;
+            let name = name.or_else(|| Some(file.file_stem()?.to_string_lossy().into_owned())).unwrap_or_default();
+            call(&mut client, Command::ImportProfile { name, config }).await?
+        }
+        Action::Remove { profile } => {
+            let profile_id = find(&profiles(&mut client).await?, &profile)?.id.clone();
+            call(&mut client, Command::RemoveProfile { profile_id }).await?
+        }
+        Action::Connect { profile, username, password_stdin, no_wait } => {
+            let list = profiles(&mut client).await?;
+            let profile = find(&list, &profile)?;
+            let mut credentials = Credentials::default();
+            if profile.needs_credentials {
+                credentials.username = username.context("this profile needs --username")?;
+                credentials.password = if password_stdin {
+                    let mut line = String::new();
+                    std::io::stdin().lock().read_line(&mut line)?;
+                    Secret(line.trim_end_matches(['\r', '\n']).to_owned())
+                } else {
+                    prompt_secret("Password")?
+                };
+            }
+            if profile.needs_key_passphrase {
+                credentials.key_passphrase = prompt_secret("Private key passphrase")?;
+            }
+            let reply = call(&mut client, Command::Connect { profile_id: profile.id.clone(), credentials }).await?;
+            if no_wait { reply } else { Reply::Status(Box::new(wait_connected(&mut client).await?)) }
+        }
+        Action::Disconnect => {
+            call(&mut client, Command::Subscribe).await?;
+            call(&mut client, Command::Disconnect).await?;
+            loop {
+                match call(&mut client, Command::Status).await? {
+                    Reply::Status(s) if s.state == State::Disconnected => break Reply::Status(s),
+                    _ => while !matches!(client.recv().await?, ServerMsg::Event { event: Event::Status(_) }) {},
+                }
+            }
+        }
+        Action::Pause { duration } => {
+            let duration_secs = duration.as_deref().map(parse_duration).transpose()?;
+            call(&mut client, Command::Pause { duration_secs }).await?;
+            call(&mut client, Command::Status).await?
+        }
+        Action::Resume => {
+            call(&mut client, Command::Resume).await?;
+            call(&mut client, Command::Status).await?
+        }
+        Action::Logs { follow } => {
+            if follow {
+                call(&mut client, Command::Subscribe).await?;
+            }
+            let reply = call(&mut client, Command::Logs { after_seq: 0 }).await?;
+            let Reply::Logs(lines) = &reply else { bail!("unexpected reply") };
+            if !follow {
+                reply
+            } else {
+                print_logs(lines);
+                let mut last = lines.last().map_or(0, |l| l.seq);
+                loop {
+                    if let ServerMsg::Event { event: Event::Logs(mut lines) } = client.recv().await? {
+                        lines.retain(|l| l.seq > last);
+                        last = lines.last().map_or(last, |l| l.seq);
+                        print_logs(&lines);
+                    }
+                }
+            }
+        }
+        Action::Stats => {
+            call(&mut client, Command::Subscribe).await?;
+            loop {
+                if let ServerMsg::Event { event: Event::Telemetry(s) } = client.recv().await? {
+                    if cli.json {
+                        println!("{}", serde_json::to_string(&s)?);
+                    } else {
+                        print!(
+                            "\r↓ {:>10}/s  ↑ {:>10}/s  total ↓ {} ↑ {}    ",
+                            human(s.rx_bytes_per_sec),
+                            human(s.tx_bytes_per_sec),
+                            human(s.rx_total as f64),
+                            human(s.tx_total as f64)
+                        );
+                        std::io::stdout().flush()?;
+                    }
+                }
+            }
+        }
+        Action::LeakCheck => call(&mut client, Command::LeakCheck).await?,
+    };
+
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&serde_json::to_value(&reply)?["data"])?);
+    }
+    match &reply {
+        Reply::LeakCheck(report) => {
+            if !cli.json {
+                let text = |e: &Egress| match e {
+                    Egress::Tunnel => "through the VPN".to_owned(),
+                    Egress::Direct(dev) => format!("direct ({dev})"),
+                    Egress::Unreachable => "blocked or unavailable".to_owned(),
+                };
+                println!("IPv4  {}\nIPv6  {}", text(&report.ipv4), text(&report.ipv6));
+                for d in &report.dns {
+                    println!("DNS   {} {}", d.server, text(&d.egress));
+                }
+            }
+            if !report.problems.is_empty() {
+                bail!("{}", report.problems.join("\n"));
+            }
+        }
+        _ if cli.json => {}
+        Reply::Status(s) => print_status(s),
+        Reply::Profiles(list) if list.is_empty() => println!("No profiles. Import one with `vpnctl import FILE`."),
+        Reply::Profiles(list) => {
+            for p in list {
+                println!("{}  {:<30} {} {}", p.id, p.name, p.server, p.transport);
+            }
+        }
+        Reply::Imported { profile, warnings } => {
+            println!("Imported \"{}\" ({})", profile.name, profile.server);
+            warnings.iter().for_each(|w| eprintln!("  {w}"));
+        }
+        Reply::Logs(lines) => print_logs(lines),
+        _ => {}
+    }
+    Ok(())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> std::process::ExitCode {
+    match run(Cli::parse()).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("vpnctl: {e:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("90").unwrap(), 90);
+        assert_eq!(parse_duration("15m").unwrap(), 900);
+        assert_eq!(parse_duration("2h").unwrap(), 7200);
+        for bad in ["", "m", "5d", "-3", "99999999999999999999h"] {
+            assert!(parse_duration(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(human(999.0), "999 B");
+        assert_eq!(human(1_500_000.0), "1.5 MB");
+    }
+}

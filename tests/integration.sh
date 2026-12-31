@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+# End-to-end tests of vpn-daemon and vpnctl against real OpenVPN servers in the
+# network-namespace lab. Needs root. Build first:
+#   cargo build --release && cmake --build engine/build/engine
+#
+#   tests/integration.sh           every group, in parallel, each in its own lab
+#   tests/integration.sh GROUP     one of: basics pause network crash ipv6
+set -uo pipefail
+
+groups=(basics pause network crash ipv6)
+if (($# == 0)); then
+    out="$(mktemp -d)"
+    for group in "${groups[@]}"; do
+        # Private mounts, processes and network: groups cannot see each other.
+        unshare --mount --pid --net --fork --mount-proc bash -c '
+            mkdir -p /etc/netns && mount -t tmpfs tmpfs /etc/netns && mount -t tmpfs tmpfs /run &&
+            mkdir /run/netns && ip link set lo up && exec "$0" "$1"' "$0" "$group" >"$out/$group" 2>&1 &
+        pids+=($!)
+    done
+    result=0
+    for i in "${!pids[@]}"; do
+        wait "${pids[$i]}" || result=1
+        cat "$out/${groups[$i]}"
+    done
+    rm -rf "$out"
+    exit "$result"
+fi
+
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+bin="${BIN_DIR:-$root/target/release}"
+engine="${ENGINE:-$root/engine/build/engine/ovpn3-engine}"
+lab="$root/tests/lab/lab.sh"
+lab_dir="${LAB_DIR:-/run/ovpn-lab}"
+work="$(mktemp -d)"
+export OVPN_PAUSE_SOCKET="$work/daemon.sock"
+passed=0
+failed=0
+
+client() { ip netns exec ovl-client "$@"; }
+ctl() { client "$bin/vpnctl" "$@"; }
+web() { client curl -s -m 2 --noproxy '*' http://203.0.113.80/; }
+web6() { client curl -s -m 2 --noproxy '*' 'http://[2001:db8:80::80]/'; }
+lookup() { client dig +short +time=1 +tries=1 whoami.test A 2>/dev/null | tail -1; }
+state() { ctl --json status 2>/dev/null | jq -r .state; }
+auths() { grep -c . "$lab_dir/logs/auth.log" 2>/dev/null || true; }
+now_ms() { date +%s%3N; }
+
+start_daemon() {
+    rm -f "$OVPN_PAUSE_SOCKET" # a killed daemon leaves it behind
+    # Not through client(): $! must be the daemon, not a subshell.
+    ip netns exec ovl-client "$bin/vpn-daemon" --socket "$OVPN_PAUSE_SOCKET" --state-dir "$work/state" \
+        --engine "$engine" >>"$work/daemon.log" 2>&1 &
+    daemon=$!
+    until_true 5 test -S "$OVPN_PAUSE_SOCKET"
+}
+
+until_true() { # SECONDS COMMAND...
+    local end=$(($(now_ms) + $1 * 1000))
+    shift
+    until "$@"; do
+        (($(now_ms) < end)) || return 1
+        sleep 0.1
+    done
+}
+in_tunnel() { [[ "$(web)" == 10.8.0.* ]]; }
+session_moved() { [[ "$(state)" == connected ]] && in_tunnel; }
+is() { [[ "$("$1")" == "$2" ]]; }
+
+check() { # NAME COMMAND...
+    local name="$1"
+    shift
+    if "$@" >"$work/out" 2>&1; then
+        passed=$((passed + 1))
+        echo "PASS  $name"
+    else
+        failed=$((failed + 1))
+        echo "FAIL  $name   [$*]"
+        sed 's/^/      /' "$work/out"
+    fi
+}
+equal() { [[ "$1" == "$2" ]] || { echo "got \"$1\", want \"$2\""; return 1; }; }
+
+snapshot() {
+    client ip -4 route show table all
+    client ip -6 route show 2>/dev/null | sort
+    client cat /etc/resolv.conf
+    client ip -o link show type tun 2>/dev/null
+}
+clean() { equal "$(snapshot)" "$original"; }
+no_engine() { ! pgrep -x ovpn3-engine >/dev/null; }
+
+connect() { echo "${2:-test}" | ctl connect "$1" -u "${3:-test}" --password-stdin >/dev/null; }
+
+# shellcheck disable=SC2317,SC2329 # called by the trap
+cleanup() {
+    [[ -n "${daemon:-}" ]] && kill "$daemon" 2>/dev/null
+    [[ -n "${iperf:-}" ]] && kill "$iperf" 2>/dev/null
+    wait "${daemon:-}" "${iperf:-}" 2>/dev/null
+    "$lab" down >/dev/null 2>&1
+    if ((failed)); then
+        cp "$work/daemon.log" "/tmp/ovpn-pause-$1.log"
+        echo "daemon log: /tmp/ovpn-pause-$1.log"
+    fi
+    rm -rf "$work"
+}
+trap 'cleanup "$group"' EXIT
+
+group="$1"
+"$lab" up >/dev/null 2>&1 || { echo "cannot start the lab"; exit 1; }
+
+original="$(snapshot)"
+start_daemon
+for p in full legacy split six; do ctl import "$lab_dir/profiles/$p.ovpn" >/dev/null; done
+
+
+test_basics() {
+    check "direct before connecting" equal "$(web)" 10.80.1.2
+    check "wrong password is rejected" bash -c "! echo wrong | ip netns exec ovl-client '$bin/vpnctl' connect full -u test --password-stdin 2>$work/err"
+    check "  and explained" grep -q "rejected the username or password" "$work/err"
+    check "  and the network is untouched" clean
+    check "full tunnel connects" connect full
+    check "  traffic uses the tunnel" in_tunnel
+    check "  DNS uses the tunnel" equal "$(lookup)" 10.8.0.1
+    check "  no leaks" ctl leak-check
+    check "  data cipher is reported" equal "$(ctl --json status | jq -r .session.data_cipher)" AES-256-GCM
+    check "a second connect is refused" bash -c "! echo x | ip netns exec ovl-client '$bin/vpnctl' connect split -u test --password-stdin 2>/dev/null"
+    ctl disconnect >/dev/null
+
+    check "legacy (AES-128-CBC, TCP, like VPN Gate) connects" connect legacy vpn vpn
+    check "  traffic uses the tunnel" bash -c "[[ '$(web)' == 10.8.1.* ]]"
+    check "  pause" ctl pause
+    check "  direct" equal "$(web)" 10.80.1.2
+    ctl disconnect >/dev/null
+    check "  disconnect while paused restores everything" clean
+    check "split tunnel connects" connect split
+    check "  pushed network uses the tunnel" bash -c "[[ '$(web)' == 10.8.2.* ]]"
+    check "  other traffic stays direct" bash -c "ip netns exec ovl-client ip route get 8.8.8.8 | grep -q 'dev eth0'"
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+}
+
+test_pause() {
+    connect full
+    before="$(auths)"
+    engine_pid="$(pgrep -x ovpn3-engine)"
+    check "pause" ctl pause
+    check "  traffic goes direct" equal "$(web)" 10.80.1.2
+    check "  DNS goes direct" equal "$(lookup)" 203.0.113.53
+    check "  leak check agrees" ctl leak-check
+    sleep 10 # longer than the server's 8 s dead-peer timeout
+    check "  session survives past the server's timeout" equal "$(state)" paused
+    start=$(now_ms)
+    check "resume" ctl resume
+    took=$(($(now_ms) - start))
+    check "  in under a second ($took ms)" test "$took" -lt 1000
+    check "  traffic uses the tunnel" in_tunnel
+    check "  DNS uses the tunnel" equal "$(lookup)" 10.8.0.1
+    check "timed pause" ctl pause 3s
+    check "  traffic goes direct" equal "$(web)" 10.80.1.2
+    start=$(now_ms)
+    check "  resumes by itself" until_true 5 is state connected
+    took=$(($(now_ms) - start))
+    check "  on time ($took ms after the check began)" test "$took" -gt 1500 -a "$took" -lt 3600
+    check "  traffic uses the tunnel" in_tunnel
+    check "never asked the server to authenticate again" equal "$(auths)" "$before"
+    check "same engine process throughout" equal "$(pgrep -x ovpn3-engine)" "$engine_pid"
+
+    ip netns exec ovl-inet iperf3 -s -B 203.0.113.80 -p 5201 >/dev/null 2>&1 &
+    iperf=$!
+    until_true 3 ip netns exec ovl-inet bash -c "ss -ltn | grep -q :5201"
+    client timeout 5 "$bin/vpnctl" --json stats >"$work/stats" &
+    stats=$!
+    client iperf3 -c 203.0.113.80 -t 3 -b 40M -R >/dev/null 2>&1
+    wait "$stats"
+    peak="$(jq -s 'map(.rx_bytes_per_sec) | sort | .[length*3/4|floor]' "$work/stats")"
+    check "download rate is about 5 MB/s (measured ${peak%.*} B/s)" jq -en "$peak > 4.5e6 and $peak < 6.5e6"
+    count="$(wc -l <"$work/stats")"
+    check "4 samples per second ($count in 5 s)" test "$count" -ge 17 -a "$count" -le 22
+    check "logs are kept" bash -c "ip netns exec ovl-client '$bin/vpnctl' logs | grep -q 'Session is ACTIVE'"
+    check "logs contain no password" bash -c "! grep -iE 'password.*test|test.*password' $work/daemon.log"
+}
+
+test_network() {
+    connect full
+    check "disconnecting eth0" "$lab" uplink eth0 down
+    check "  the session moves to eth1" until_true 20 session_moved
+    check "  the server is pinned through eth1" bash -c "ip netns exec ovl-client ip route get 198.51.100.10 | grep -q 'dev eth1'"
+    "$lab" uplink eth0 up >/dev/null 2>&1
+    "$lab" stop-server full >/dev/null 2>&1
+    check "server loss is noticed" until_true 20 is state reconnecting
+    check "  and traffic is held, not leaked" equal "$(web)" ""
+    check "  pausing works while reconnecting" ctl pause
+    check "  and gives direct access" equal "$(web)" 10.80.1.2
+    check "  resume holds traffic again" ctl resume
+    check "  nothing leaks" equal "$(web)" ""
+    "$lab" start-server full >/dev/null 2>&1
+    check "  recovers when the server returns" until_true 30 is state connected
+    check "  traffic uses the tunnel" until_true 3 in_tunnel
+    check "disconnect" ctl disconnect
+    check "  restores routes and DNS exactly" clean
+
+    connect full
+    "$lab" uplink eth0 down >/dev/null 2>&1
+    "$lab" uplink eth1 down >/dev/null 2>&1
+    check "going fully offline is noticed" until_true 20 is state reconnecting
+    "$lab" uplink eth0 up >/dev/null 2>&1
+    check "  coming back online reconnects" until_true 30 in_tunnel
+    "$lab" uplink eth1 up >/dev/null 2>&1
+    ctl disconnect >/dev/null
+
+    (cat "$lab_dir/profiles/full.ovpn"; echo auth-nocache) >"$work/nocache.ovpn"
+    ctl import "$work/nocache.ovpn" >/dev/null
+    connect nocache
+    "$lab" restart-server full >/dev/null 2>&1
+    check "auth-nocache: a dropped session is not retried without the password" until_true 30 is state disconnected
+    check "  and says why" bash -c "ip netns exec ovl-client '$bin/vpnctl' status | grep -q 'Sign in again'"
+    check "  and restores everything" clean
+}
+
+test_crash() {
+    connect full
+    kill -KILL "$daemon"
+    wait "$daemon" 2>/dev/null
+    check "SIGKILL while connected: engine dies too" until_true 3 no_engine
+    check "  journal survives" jq -e '.pins | length > 0' "$work/state/journal.json" >/dev/null
+    start_daemon
+    check "  restart restores everything" clean
+    connect full
+    ctl pause >/dev/null
+    kill -KILL "$daemon"
+    wait "$daemon" 2>/dev/null
+    start_daemon
+    check "SIGKILL while paused: restart restores everything" clean
+    connect full
+    pkill -KILL -x ovpn3-engine
+    check "engine crash is noticed" until_true 5 is state disconnected
+    check "  and cleaned up" clean
+    connect full
+    check "a second daemon refuses to start" bash -c "! ip netns exec ovl-client '$bin/vpn-daemon' --socket $work/b.sock --state-dir $work/state --engine '$engine' 2>/dev/null"
+    check "  and does not disturb the session" in_tunnel
+    kill -TERM "$daemon"
+    wait "$daemon" 2>/dev/null
+    check "SIGTERM restores everything" clean
+}
+
+test_ipv6() {
+    if [[ ! -e /proc/net/if_inet6 ]]; then
+        echo "SKIP  this kernel has no IPv6; use tests/vm.sh"
+        return
+    fi
+    until_true 10 is web6 fd80:1::2
+    original="$(snapshot)"
+    check "IPv6 works directly" equal "$(web6)" fd80:1::2
+    connect full
+    check "IPv4-only tunnel: IPv6 is blocked, not leaked" equal "$(web6)" ""
+    check "  IPv4 uses the tunnel" in_tunnel
+    check "  leak check agrees" ctl leak-check
+    check "  reported as blocked" equal "$(ctl --json status | jq -r .session.ipv6_mode)" blocked
+    ctl pause >/dev/null
+    check "  pause gives IPv6 back" equal "$(web6)" fd80:1::2
+    ctl resume >/dev/null
+    check "  resume blocks it again" equal "$(web6)" ""
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+
+    connect six
+    check "dual-stack tunnel: IPv6 uses the tunnel" bash -c "[[ '$(web6)' == fd08:3::* ]]"
+    check "  IPv4 too" bash -c "[[ '$(web)' == 10.8.3.* ]]"
+    check "  leak check agrees" ctl leak-check
+    ctl pause >/dev/null
+    check "  pause sends IPv6 direct" equal "$(web6)" fd80:1::2
+    ctl resume >/dev/null
+    check "  resume" bash -c "[[ '$(web6)' == fd08:3::* ]]"
+    kill -KILL "$daemon"
+    wait "$daemon" 2>/dev/null
+    start_daemon
+    check "  SIGKILL and restart restore everything" clean
+
+    connect split
+    check "split tunnel leaves IPv6 alone" equal "$(web6)" fd80:1::2
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+}
+
+echo "== $group"
+"test_$group"
+echo "RESULT $group: $passed passed, $failed failed"
+((failed == 0))

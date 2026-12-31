@@ -1,0 +1,167 @@
+import { Palette } from "std-widgets.slint";
+
+// The only place colors are defined.
+export global Theme {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    out property <color> page: dark ? #17191e : #f3f4f7;
+    out property <color> card: dark ? #23262d : #ffffff;
+    out property <color> card-border: dark ? #343841 : #dfe2e8;
+    out property <color> hover: dark ? #2d313a : #eceef3;
+
+    out property <color> text: dark ? #eef0f4 : #1b1e25;
+    out property <color> text-soft: dark ? #a5abb8 : #5a6070;
+
+    // White text on the accent passes 4.5:1 in both modes.
+    out property <color> accent: #bf4d0a;
+    out property <color> accent-pressed: #9c3e07;
+    out property <color> on-accent: #ffffff;
+
+    // Status colors always come with a word or an icon.
+    out property <color> good: dark ? #35b558 : #157a34;
+    out property <color> warning: dark ? #e0a322 : #8f5f00;
+    out property <color> critical: dark ? #f0716d : #c22f2b;
+    out property <color> idle: dark ? #8a90a0 : #6a7080;
+
+    // Chart series: checked for color-blind separation on both card colors.
+    out property <color> download: dark ? #338ced : #257de0;
+    out property <color> upload: dark ? #e76624 : #f47230;
+    out property <color> grid: dark ? #343841 : #e6e8ed;
+
+    out property <length> gap: 12px;
+    out property <length> radius: 10px;
+}
+
+export global Icons {
+    out property <image> shield: @image-url("icons/shield.svg");
+    out property <image> chart: @image-url("icons/chart.svg");
+    out property <image> details: @image-url("icons/details.svg");
+    out property <image> logs: @image-url("icons/logs.svg");
+    out property <image> pause: @image-url("icons/pause.svg");
+    out property <image> play: @image-url("icons/play.svg");
+    out property <image> plus: @image-url("icons/plus.svg");
+    out property <image> trash: @image-url("icons/trash.svg");
+    out property <image> info: @image-url("icons/info.svg");
+    out property <image> down: @image-url("icons/down.svg");
+    out property <image> up: @image-url("icons/up.svg");
+    out property <image> alert: @image-url("icons/alert.svg");
+    out property <image> close: @image-url("icons/close.svg");
+}
+
+export component Icon inherits Image {
+    in property <length> size: 20px;
+    width: size;
+    height: size;
+    colorize: Theme.text;
+}
+
+export component Card inherits Rectangle {
+    background: Theme.card;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.card-border;
+}
+
+// A button in the application's own style. `primary` for the one main action.
+export component ActionButton inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked;
+
+    height: 44px;
+    min-width: content.preferred-width;
+    border-radius: 8px;
+    opacity: root.enabled ? 1 : 0.5;
+    background: primary ? (touch.pressed ? Theme.accent-pressed : Theme.accent)
+        : (touch.has-hover ? Theme.hover : transparent);
+    border-width: focus.has-focus ? 2px : (primary ? 0px : 1px);
+    border-color: focus.has-focus ? Theme.text : Theme.card-border;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.clicked(); }
+
+    content := HorizontalLayout {
+        alignment: center;
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 8px;
+        if root.icon.width > 0: VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.icon;
+                size: 18px;
+                colorize: root.primary ? Theme.on-accent : Theme.text;
+            }
+        }
+        Text {
+            text: root.text;
+            color: root.primary ? Theme.on-accent : Theme.text;
+            font-size: 15px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    focus := FocusScope {
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+export component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <color> tint: Theme.text-soft;
+    in property <bool> enabled: true;
+    callback clicked;
+
+    width: 36px;
+    height: 36px;
+    border-radius: 18px;
+    opacity: root.enabled ? 1 : 0.4;
+    background: touch.has-hover ? Theme.hover.with-alpha(0.35) : transparent;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: root.tint;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.clicked(); }
+
+    Icon {
+        source: root.icon;
+        colorize: root.tint;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    focus := FocusScope {
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+}

@@ -1,0 +1,47 @@
+# vpnsuite-rs
+
+Desktop VPN client with Pause/Resume. Rust workspace, Slint UI, C++ helper around OpenVPN 3 Core. The plan, its status and
+the reasons behind decisions are in `docs/PLAN.md`; update its status when a milestone changes.
+
+## Commands
+
+```bash
+scripts/fetch-openvpn3-core.sh                # once: pinned OpenVPN 3 Core into engine/third_party
+cmake -S engine -B engine/build/engine -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build engine/build/engine
+cargo build --release
+cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+cargo check -p vpnctl -p vpn-gui --target x86_64-pc-windows-gnu   # the daemon is Linux-only so far
+tests/integration.sh                          # root; all groups in parallel, about 30 s
+tests/integration.sh network                  # one group: basics, pause, network, crash, ipv6
+packaging/linux/build-deb.sh                  # dist/ovpn-pause_*.deb
+KERNEL_DIR=... tests/vm.sh tests/integration.sh ipv6                                         # IPv6 in a VM
+KERNEL_DIR=... PREPARE=tests/package-prepare.sh tests/vm.sh --systemd tests/package.sh       # installed package
+```
+
+Integration tests need the release binaries and the engine, plus `openvpn`, `iproute2`, `iperf3`, `dnsutils` and `jq`. Each
+group runs in private namespaces and never touches the host's network. If the kernel lacks IPv6 or WireGuard, use
+`tests/vm.sh`; it boots a stock kernel in about 5 s (see its header). Engine build packages: `cmake ninja-build g++
+libasio-dev libssl-dev liblz4-dev libxxhash-dev libjsoncpp-dev`. Rust 1.95 or newer.
+
+## Rules that must hold
+
+- **Journal before change.** Every route, DNS or interface change goes through `core-net::NetManager`, which saves the
+  journal first. Nothing else may alter the system. Undo must be harmless if the change never happened.
+- **Profiles are hostile input.** They come from unprivileged users and reach a root process. `.ovpn` files are parsed and
+  re-rendered from the allowlist in `protocol/src/profile.rs`; never pass on original text. A directive that can name a file,
+  load code or run a command must not be added. WireGuard `PreUp`/`PostUp`-style hooks are never run.
+- **Secrets stay out of logs, `Debug`, errors, IPC replies and exports.** Wrap them in `protocol::Secret`.
+- **Fail closed.** A lost connection keeps tunnel routes in place. Only Pause and Disconnect open direct access.
+- **Pause never ends the session** and never causes another sign-in.
+- **The daemon runs on one thread.** The engine's parent-death signal is tied to the thread that spawned it.
+- **Only delete our own routes**: metric 57, protocol 157.
+
+## Conventions
+
+- Backends report events; only the controller decides. OS-specific code stays behind `core_net::Backend`.
+- UI: colors only in `gui/ui/theme.slint`, state only through the `AppState` global, no blocking calls on the UI thread. A
+  status is never shown by color alone. Logs use `ListView`.
+- A bug found by hand gets a test: a unit test where possible, otherwise a check in `tests/integration.sh`. Never weaken a
+  check to make it pass.
+- Say what was not tested. Windows code that only compiles is "built", not "done".
+- No OpenVPN or WireGuard logos. Keep the trademark notices.

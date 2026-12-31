@@ -1,0 +1,230 @@
+import { AboutSlint, Button, CheckBox, LineEdit, Palette } from "std-widgets.slint";
+import { Theme, Icons, Icon, Card, ActionButton, IconButton } from "theme.slint";
+import { AppState, Phase, ProfileRow, DetailRow, LogRow } from "state.slint";
+import { ConnectionView } from "connection.slint";
+import { TelemetryView } from "telemetry.slint";
+import { DetailsView } from "details.slint";
+import { LogsView } from "logs.slint";
+
+export { AppState, Phase, ProfileRow, DetailRow, LogRow }
+
+component NavItem inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> selected;
+    callback clicked;
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    min-width: 0px;
+    background: touch.has-hover && !selected ? Theme.hover : transparent;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Theme.text;
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.clicked(); }
+
+    Rectangle { y: 0; height: 3px; background: root.selected ? Theme.accent : transparent; }
+    VerticalLayout {
+        alignment: center;
+        spacing: 3px;
+        HorizontalLayout {
+            alignment: center;
+            Icon { source: root.icon; size: 22px; colorize: root.selected ? Theme.text : Theme.text-soft; }
+        }
+        Text {
+            text: root.label;
+            font-size: 12px;
+            font-weight: root.selected ? 600 : 400;
+            color: root.selected ? Theme.text : Theme.text-soft;
+            horizontal-alignment: center;
+        }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    focus := FocusScope {
+        width: 0px;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.clicked(); return accept; }
+            reject
+        }
+    }
+}
+
+// Dims the window and blocks clicks behind a centered card.
+component Overlay inherits Rectangle {
+    background: #000000.with-alpha(0.55);
+    TouchArea { }
+    VerticalLayout {
+        alignment: center;
+        padding: 20px;
+        Card { VerticalLayout { padding: 20px; spacing: 12px; @children } }
+    }
+}
+
+component SignIn inherits Overlay {
+    init => {
+        if !AppState.asking-for.needs-credentials { passphrase-first(); }
+        else if AppState.username == "" { user.focus(); }
+        else { pass.focus(); }
+    }
+    function passphrase-first() { key.focus(); }
+
+    Text { text: "Sign in"; color: Theme.text; font-size: 18px; font-weight: 600; }
+    Text { text: AppState.asking-for.name; color: Theme.text-soft; font-size: 13px; overflow: elide; }
+    if AppState.asking-error != "": HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout { alignment: center; Icon { source: Icons.alert; colorize: Theme.critical; size: 18px; } }
+        Text { horizontal-stretch: 1; text: AppState.asking-error; color: Theme.text; font-size: 13px; wrap: word-wrap; }
+    }
+    VerticalLayout {
+        visible: AppState.asking-for.needs-credentials;
+        height: self.visible ? self.preferred-height : 0px;
+        spacing: 6px;
+        Text { text: "Username"; color: Theme.text; font-size: 13px; }
+        user := LineEdit {
+            text <=> AppState.username;
+            accessible-label: "Username";
+            accepted => { pass.focus(); }
+        }
+        Text { text: "Password"; color: Theme.text; font-size: 13px; }
+        pass := LineEdit {
+            text <=> AppState.password;
+            input-type: password;
+            accessible-label: "Password";
+            accepted => { AppState.submit-credentials(); }
+        }
+    }
+    VerticalLayout {
+        visible: AppState.asking-for.needs-passphrase;
+        height: self.visible ? self.preferred-height : 0px;
+        spacing: 6px;
+        Text { text: "Private key passphrase"; color: Theme.text; font-size: 13px; }
+        key := LineEdit {
+            text <=> AppState.passphrase;
+            input-type: password;
+            accessible-label: "Private key passphrase";
+            accepted => { AppState.submit-credentials(); }
+        }
+    }
+    CheckBox { text: "Remember in the system keychain"; checked <=> AppState.remember; }
+    HorizontalLayout {
+        spacing: 10px;
+        ActionButton { text: "Cancel"; horizontal-stretch: 1; clicked => { AppState.cancel-credentials(); } }
+        ActionButton {
+            text: "Connect";
+            primary: true;
+            horizontal-stretch: 1;
+            enabled: !AppState.asking-for.needs-credentials || AppState.username != "";
+            clicked => { AppState.submit-credentials(); }
+        }
+    }
+}
+
+component About inherits Overlay {
+    in property <string> version;
+    callback close;
+    Text { text: "OVPN Pause " + root.version; color: Theme.text; font-size: 18px; font-weight: 600; }
+    Text {
+        text: "An independent VPN client built on OpenVPN 3 Core. Free software under the GNU GPL, version 3. Not affiliated with or endorsed by OpenVPN Inc.; OpenVPN is its trademark.";
+        color: Theme.text-soft;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+    AboutSlint { height: 110px; }
+    ActionButton { text: "Close"; clicked => { root.close(); } }
+}
+
+export component AppWindow inherits Window {
+    in property <string> version;
+    in-out property <int> view;
+    property <bool> about;
+
+    title: "OVPN Pause";
+    icon: @image-url("icons/app.svg");
+    preferred-width: 400px;
+    preferred-height: 680px;
+    min-width: 340px;
+    min-height: 520px;
+    background: Theme.page;
+    default-font-size: 14px;
+
+    VerticalLayout {
+        Rectangle {
+            height: 52px;
+            background: Theme.accent;
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 8px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: "OVPN Pause";
+                    color: Theme.on-accent;
+                    font-size: 18px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton { icon: Icons.info; label: "About"; tint: Theme.on-accent; clicked => { root.about = true; } }
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            if root.view == 0: ConnectionView { width: 100%; height: 100%; }
+            if root.view == 1: TelemetryView { width: 100%; height: 100%; }
+            if root.view == 2: DetailsView { width: 100%; height: 100%; }
+            if root.view == 3: LogsView { width: 100%; height: 100%; }
+        }
+        Rectangle {
+            height: 62px;
+            background: Theme.card;
+            HorizontalLayout {
+                NavItem { icon: Icons.shield; label: "Connection"; selected: root.view == 0; clicked => { root.view = 0; } }
+                NavItem { icon: Icons.chart; label: "Telemetry"; selected: root.view == 1; clicked => { root.view = 1; } }
+                NavItem { icon: Icons.details; label: "Details"; selected: root.view == 2; clicked => { root.view = 2; } }
+                NavItem { icon: Icons.logs; label: "Logs"; selected: root.view == 3; clicked => { root.view = 3; } }
+            }
+        }
+    }
+
+    if AppState.asking: SignIn { width: 100%; height: 100%; }
+    if root.about: About { width: 100%; height: 100%; version: root.version; close => { root.about = false; } }
+}
+
+// Globals are not shared between a window and a tray icon, so this one takes
+// plain properties.
+export component AppTray inherits SystemTrayIcon {
+    in property <string> status: "Disconnected";
+    in property <bool> can-pause;
+    in property <bool> can-resume;
+    in property <bool> can-disconnect;
+    callback open();
+    callback pause(int);
+    callback resume();
+    callback disconnect();
+    callback quit();
+
+    icon: root.can-resume ? @image-url("icons/tray-paused.svg")
+        : root.can-pause ? @image-url("icons/tray-on.svg") : @image-url("icons/tray-off.svg");
+    title: "OVPN Pause";
+    tooltip: "OVPN Pause: " + root.status;
+    clicked => { root.open(); }
+
+    Menu {
+        MenuItem { title: root.status; enabled: false; }
+        MenuSeparator { }
+        MenuItem { title: "Open"; activated => { root.open(); } }
+        MenuItem { title: "Resume"; enabled: root.can-resume; activated => { root.resume(); } }
+        Menu {
+            title: "Pause";
+            enabled: root.can-pause;
+            MenuItem { title: "Until I resume"; activated => { root.pause(0); } }
+            MenuItem { title: "For 15 minutes"; activated => { root.pause(15 * 60); } }
+            MenuItem { title: "For 1 hour"; activated => { root.pause(60 * 60); } }
+        }
+        MenuItem { title: "Disconnect"; enabled: root.can-disconnect; activated => { root.disconnect(); } }
+        MenuSeparator { }
+        MenuItem { title: "Quit"; activated => { root.quit(); } }
+    }
+}

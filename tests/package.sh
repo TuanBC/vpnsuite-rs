@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Test the installed .deb as a real, sandboxed systemd service. Changes the
+# machine it runs on, so it only runs inside tests/vm.sh:
+#
+#   packaging/linux/build-deb.sh
+#   PREPARE=tests/package-prepare.sh tests/vm.sh --systemd tests/package.sh
+set -uo pipefail
+[[ -n "${IN_VM:-}" ]] || { echo "run this through tests/vm.sh"; exit 2; }
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+failed=0
+check() {
+    local name="$1"
+    shift
+    if "$@" >/tmp/out 2>&1; then echo "PASS  $name"; else
+        failed=$((failed + 1))
+        echo "FAIL  $name   [$*]"
+        sed 's/^/      /' /tmp/out
+    fi
+}
+web() { curl -s -m 2 --noproxy '*' http://203.0.113.80/; }
+lookup() { resolvectl query --cache=no -4 whoami.test 2>/dev/null | grep -oE '([0-9]+\.){3}[0-9]+' | head -1; }
+# shellcheck disable=SC2053 # the pattern is meant to match as a glob
+sees() { [[ "$(web)" == $1 ]] || { web; return 1; }; }
+resolves() { [[ "$(lookup)" == "$1" ]] || { lookup; resolvectl; return 1; }; }
+
+# This machine reaches the lab's "internet" directly, without the client namespace.
+"$root/tests/lab/lab.sh" up >/dev/null 2>&1
+ip link add up0 type veth peer name to-host netns ovl-inet
+ip addr add 10.90.9.2/24 dev up0 && ip link set up0 up && ip route add default via 10.90.9.1
+ip -n ovl-inet addr add 10.90.9.1/24 dev to-host && ip -n ovl-inet link set to-host up
+resolvectl dns up0 203.0.113.53
+sleep 1
+
+check "service is active" systemctl is-active ovpn-pause
+check "resolv.conf points at systemd-resolved" bash -c 'readlink /etc/resolv.conf | grep -q stub'
+check "direct access" sees 10.90.9.2
+check "direct DNS" resolves 203.0.113.53
+check "group owns the socket" bash -c '[[ $(stat -c %G:%a /run/ovpn-pause/daemon.sock) == ovpn-pause:660 ]]'
+useradd -m alice && useradd -m -G ovpn-pause bob
+check "a user outside the group is refused" bash -c '! runuser -u alice -- vpnctl status 2>/dev/null'
+cp /run/ovpn-lab/profiles/full.ovpn /tmp/ && chmod 644 /tmp/full.ovpn
+check "a group member can import" runuser -u bob -- vpnctl import /tmp/full.ovpn
+check "  and connect" bash -c 'echo test | runuser -u bob -- vpnctl connect full -u test --password-stdin'
+check "traffic uses the tunnel" sees '10.8.0.*'
+check "DNS uses the tunnel" resolves 10.8.0.1
+check "no leaks" vpnctl leak-check
+resolvectl domain up0 '~.' # as another VPN would
+check "leak check reports a competing resolver" bash -c 'vpnctl leak-check 2>&1 | grep -q "DNS queries to 203.0.113.53 leave through up0"'
+resolvectl domain up0 ''
+vpnctl pause >/dev/null
+check "pause: direct access" sees 10.90.9.2
+check "  direct DNS" resolves 203.0.113.53
+vpnctl resume >/dev/null
+check "resume: tunnel" sees '10.8.0.*'
+check "  tunnel DNS" resolves 10.8.0.1
+systemctl kill -s KILL ovpn-pause 2>/dev/null
+check "SIGKILL: systemd restarts the service" bash -c 'for i in {1..50}; do sleep 0.1; vpnctl status 2>/dev/null | grep -q Disconnected && exit; done; exit 1'
+check "  direct access again" sees 10.90.9.2
+check "  direct DNS again" resolves 203.0.113.53
+check "  none of our routes are left" bash -c '[[ -z $(ip route show proto 157; ip -6 route show proto 157) ]]'
+check "  profiles are kept" bash -c 'vpnctl profiles | grep -q full'
+check "graphical program starts" bash -c 'xvfb-run -a env SLINT_BACKEND=winit-software timeout 6 vpn-gui; [[ $? == 124 ]]'
+check "package removes cleanly" dpkg --purge ovpn-pause
+check "  service is gone" bash -c '! systemctl is-active ovpn-pause'
+check "  state is gone" test ! -e /var/lib/ovpn-pause
+((failed)) && journalctl -u ovpn-pause --no-pager | tail -40
+echo "RESULT package: $failed failed"
+((failed == 0))
