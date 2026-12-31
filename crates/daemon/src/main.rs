@@ -20,6 +20,26 @@ fn main() -> Result<()> {
     platform::main()
 }
 
+/// Recovery would tear down a running daemon's session, so there must be only
+/// one. The system drops the lock however the process ends.
+fn lock(state_dir: &Path) -> Result<std::fs::File> {
+    let lock = std::fs::File::create(state_dir.join("lock"))?;
+    lock.try_lock().context("another vpn-daemon is already running")?;
+    Ok(lock)
+}
+
+/// Undo what a daemon that died left behind, without serving anybody.
+#[cfg(unix)]
+fn recover(state_dir: &Path, dev: &str) -> Result<()> {
+    // Never started, or removed: there is no journal, and nowhere to lock.
+    let restored = state_dir.is_dir() && {
+        let _lock = lock(state_dir)?;
+        NetManager::new(SystemBackend::default(), state_dir.join("journal.json"), dev)?.recover()?
+    };
+    println!("{}", if restored { "The network is restored" } else { "There was nothing to restore" });
+    Ok(())
+}
+
 /// Run until `shutdown` is over, then undo everything and return.
 ///
 /// One thread: the helpers ask to be killed when the thread that spawned them
@@ -36,15 +56,13 @@ fn block_on_daemon(
     runtime.block_on(async {
         let store = store::Store::open(state_dir.join("profiles"))?;
 
-        // Recovery would tear down a running daemon's session, so there must be
-        // only one. The system drops the lock however the process ends.
-        let lock = std::fs::File::create(state_dir.join("lock"))?;
-        lock.try_lock().context("another vpn-daemon is already running")?;
+        let _lock = lock(state_dir)?;
 
         let net = NetManager::new(SystemBackend::default(), state_dir.join("journal.json"), dev)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(1024);
-        let mut controller = Controller::new(net, store, programs, dev.to_owned(), tx.clone(), events.clone());
+        let tunnels = Box::new(programs);
+        let mut controller = Controller::new(net, store, tunnels, dev.to_owned(), tx.clone(), events.clone());
         controller.recover();
         controller.log(Severity::Info, &format!("vpn-daemon {VERSION} started"));
 

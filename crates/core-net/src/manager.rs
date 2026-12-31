@@ -1,8 +1,11 @@
+use crate::dns::candidates;
 use crate::journal::{Journal, ProcessRef};
 use crate::path::direct_route;
-use crate::{Backend, DnsConfig, Egress, Route, Target, TunnelConfig};
+use crate::{Backend, DnsConfig, Egress, Firewall, Helper, KernelRoute, Route, Server, Target, TunnelConfig, is_local};
 use anyhow::{Context, Result, anyhow, bail};
 use ipnet::IpNet;
+use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -14,20 +17,159 @@ pub enum NetworkChange {
     Moved,
 }
 
+/// A route of someone else that goes past the tunnel into protected space.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Intrusion {
+    pub net: IpNet,
+    pub dev: String,
+    /// A public network that a link claims as its own, rather than a route
+    /// through a gateway.
+    pub claimed: bool,
+}
+
+/// As many as are reported.
+const MAX_INTRUSIONS: usize = 16;
+
 /// More than any real network pushes, and few enough to apply quickly.
 const MAX_ROUTES: usize = 1000;
+/// Servers that can be excepted from the tunnel at once: more than the peers a
+/// profile may name, and few enough that a flood of addresses opens little.
+const MAX_PINS: usize = 128;
+/// Public networks on the local link that are pulled into a full tunnel.
+const MAX_PUBLIC_LINKS: usize = 32;
+/// Name servers asked for a VPN server's address.
+const MAX_RESOLVERS: usize = 3;
 
 pub struct NetManager<B: Backend> {
     backend: B,
     journal: Journal,
     dev: String,
     active: Option<TunnelConfig>,
+    helper: Helper,
+    /// Ports of the current session's servers, with whether they are TCP.
+    ports: Vec<(u16, bool)>,
+    /// The filter as last installed by this process.
+    installed: Option<Firewall>,
+    /// The name servers in use before the tunnel changed them.
+    resolvers: Vec<IpAddr>,
+    /// The search domains of that time.
+    search: Vec<String>,
+    /// Those being asked right now.
+    lookups: Vec<IpAddr>,
+    /// Those among them that are pinned for the question only: no VPN server.
+    asked_only: HashSet<IpNet>,
 }
 
 impl<B: Backend> NetManager<B> {
     /// Call [`Self::recover`] before anything else.
     pub fn new(backend: B, journal_path: PathBuf, dev: &str) -> Result<Self> {
-        Ok(Self { backend, journal: Journal::load(journal_path)?, dev: dev.to_owned(), active: None })
+        Ok(Self {
+            backend,
+            journal: Journal::load(journal_path)?,
+            dev: dev.to_owned(),
+            active: None,
+            helper: Helper::default(),
+            ports: Vec::new(),
+            installed: None,
+            resolvers: Vec::new(),
+            search: Vec::new(),
+            lookups: Vec::new(),
+            asked_only: HashSet::new(),
+        })
+    }
+
+    /// Who will speak to the servers, and on which ports (`true` for TCP). Call
+    /// for each new session.
+    pub fn set_server_access(&mut self, helper: Helper, mut ports: Vec<(u16, bool)>) {
+        ports.sort_unstable();
+        ports.dedup();
+        self.helper = helper;
+        self.ports = ports;
+    }
+
+    /// What the packet filter should let out now; `None` while nothing is protected.
+    fn firewall(&self) -> Result<Option<Firewall>> {
+        let tunnel = &self.journal.entries.tunnel;
+        let mut refused: Vec<IpNet> =
+            tunnel.iter().filter(|r| r.target == Target::Unreachable).map(|r| r.dest).collect();
+        if refused.is_empty() {
+            return Ok(None);
+        }
+        let full = halves(false).iter().all(|half| refused.contains(half));
+        // IPv6 has no business outside a full tunnel, whether or not the system
+        // seemed to have it when the routes were made.
+        if full {
+            refused.extend(halves(true).into_iter().filter(|half| !tunnel.iter().any(|r| r.dest == *half)));
+        }
+        let excluded = tunnel.iter().filter_map(|r| match &r.target {
+            Target::Dev { dev, .. } if *dev != self.dev => Some((r.dest, dev.clone())),
+            _ => None,
+        });
+        // Not knowing them must not leave the filter out: it only refuses more.
+        let local = self.backend.local_networks().unwrap_or_default();
+        let local = local.into_iter().filter(|(net, dev)| *dev != self.dev && is_local(net));
+        let mut others = self.backend.neighbors(&self.dev).unwrap_or_default();
+        others.inside.sort();
+        let mut direct: Vec<(IpNet, String)> = excluded.chain(local).chain(others.routed).collect();
+        direct.sort();
+        direct.dedup();
+        let mut servers: Vec<Server> = self
+            .journal
+            .entries
+            .pins
+            .iter()
+            .filter(|pin| !self.asked_only.contains(&pin.dest))
+            .flat_map(|pin| self.ports.iter().map(|&(port, tcp)| Server { ip: pin.dest.addr(), port, tcp }))
+            .collect();
+        servers.sort();
+        servers.dedup();
+        let (lookups, helper) = (self.lookups.clone(), self.helper.clone());
+        let (tunnel, block_dns, inside) = (self.dev.clone(), full, others.inside);
+        Ok(Some(Firewall { tunnel, refused, direct, servers, lookups, block_dns, helper, inside }))
+    }
+
+    /// Bring the packet filter in line with the routes.
+    fn sync_firewall(&mut self) -> Result<()> {
+        let Some(wanted) = self.firewall()? else { return self.remove_firewall() };
+        if self.installed.as_ref() == Some(&wanted) && self.backend.firewall_intact() {
+            return Ok(());
+        }
+        self.installed = None;
+        let before = self.journal.entries.firewall;
+        self.journal.entries.firewall = true;
+        self.journal.save()?;
+        if let Err(e) = self.backend.set_firewall(&wanted) {
+            // It is all or nothing: with none before, there is none now, and
+            // nothing to remove where removing may not work either.
+            self.journal.entries.firewall = before;
+            self.journal.save()?;
+            return Err(e.context("cannot set up the firewall"));
+        }
+        self.installed = Some(wanted);
+        Ok(())
+    }
+
+    fn remove_firewall(&mut self) -> Result<()> {
+        self.installed = None;
+        if self.journal.entries.firewall {
+            self.backend.remove_firewall().context("cannot remove the firewall rules")?;
+            self.journal.entries.firewall = false;
+            self.journal.save()?;
+        }
+        Ok(())
+    }
+
+    /// Repair what must hold while traffic is refused and there is no tunnel.
+    pub fn check_blocked(&mut self) -> Result<()> {
+        let mut errors = Vec::new();
+        if !self.routes_present().unwrap_or(false) {
+            let refusing: Vec<Route> =
+                self.journal.entries.tunnel.iter().filter(|r| r.target == Target::Unreachable).cloned().collect();
+            errors.extend(self.backend.put_routes(&refusing).err());
+        }
+        // Also if a route cannot be added: the filter refuses that traffic.
+        errors.extend(self.sync_firewall().err());
+        report(errors)
     }
 
     /// Undo everything an earlier run left behind. Returns whether there was
@@ -41,6 +183,21 @@ impl<B: Backend> NetManager<B> {
         }
         self.teardown()?;
         Ok(true)
+    }
+
+    /// Make room for a new session while traffic stays held: stop what is left
+    /// of the previous one, and close its way to the server. The refusing routes,
+    /// the excluded networks and the saved DNS settings stay until the new tunnel
+    /// replaces them.
+    pub fn release_previous(&mut self) -> Result<()> {
+        if let Some(engine) = self.journal.entries.engine.clone() {
+            self.backend.kill(&engine).context("cannot stop the previous VPN process")?;
+        }
+        self.journal.entries.engine = None;
+        let mut errors = Vec::new();
+        self.remove_interface(&mut errors);
+        self.finish(errors)?;
+        self.keep_protected(&[])
     }
 
     pub fn set_engine(&mut self, engine: Option<ProcessRef>) -> Result<()> {
@@ -63,9 +220,20 @@ impl<B: Backend> NetManager<B> {
         if ip.is_loopback() {
             return Ok(());
         }
+        if ip.is_unspecified() || ip.is_multicast() || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast()) {
+            bail!("{ip} cannot be a VPN server");
+        }
         let routes = self.backend.routes(ip.is_ipv6())?;
         let route = direct_route(&routes, &self.dev, ip).ok_or_else(|| anyhow!("no network route to {ip}"))?;
-        self.put_pin(route)
+        let pins = &self.journal.entries.pins;
+        if pins.len() >= MAX_PINS && !pins.iter().any(|p| p.dest == route.dest) {
+            let oldest = self.journal.entries.pins[0].clone();
+            self.backend.del_routes(std::slice::from_ref(&oldest))?;
+            self.journal.entries.pins.remove(0);
+            self.journal.save()?;
+        }
+        self.put_pin(route)?;
+        self.sync_firewall()
     }
 
     fn put_pin(&mut self, route: Route) -> Result<()> {
@@ -86,6 +254,9 @@ impl<B: Backend> NetManager<B> {
         let mut errors = Vec::new();
         let left = self.delete_all(drop, &mut errors);
         self.journal.entries.pins.extend(left);
+        if let Err(e) = self.sync_firewall() {
+            errors.push(e);
+        }
         self.finish(errors)
     }
 
@@ -102,6 +273,59 @@ impl<B: Backend> NetManager<B> {
             Ok(()) => error,
             Err(e) => error.context(format!("rollback also failed: {e:#}")),
         })
+    }
+
+    /// Like [`Self::activate`], for when the user asks to be protected again: if
+    /// it does not work, traffic is refused rather than left open.
+    pub fn reactivate(&mut self, config: &TunnelConfig) -> Result<()> {
+        let Err(error) = self.try_activate(config) else { return Ok(()) };
+        Err(match self.block(config) {
+            Ok(None) => error,
+            Ok(Some(_)) => error.context("all traffic is refused instead"),
+            Err(e) => error.context(format!("blocking also failed: {e:#}")),
+        })
+    }
+
+    /// Refuse what `config` sends into the tunnel, although there is no tunnel.
+    /// Ends with [`Self::teardown`].
+    ///
+    /// A server chose the configuration, so it may be impossible to apply. Then
+    /// all traffic is refused instead, and the reason is returned.
+    pub fn block(&mut self, config: &TunnelConfig) -> Result<Option<anyhow::Error>> {
+        let added = self.plan(config).and_then(|mut plan| {
+            // The interface may be gone, so only what does not need it.
+            plan.retain(|r| !matches!(&r.target, Target::Dev { dev, .. } if *dev == config.dev));
+            self.add_routes(plan)
+        });
+        let Err(reason) = added else { return self.hold().map(|()| None) };
+        match self.block_all() {
+            Ok(()) => Ok(Some(reason)),
+            Err(e) => Err(e.context(format!("{reason:#}"))),
+        }
+    }
+
+    /// Refuse everything that leaves the local network, whatever any server
+    /// said. For when what should be refused cannot be told or applied. Ends
+    /// with [`Self::teardown`].
+    pub fn block_all(&mut self) -> Result<()> {
+        let refuse = |dest| Route { dest, target: Target::Unreachable };
+        let mut plan = halves(false).map(refuse).to_vec();
+        if self.backend.ipv6_available() || self.backend.ipv6_exposed() {
+            plan.extend(halves(true).map(refuse));
+        }
+        let mut errors: Vec<anyhow::Error> = self.add_routes(plan).err().into_iter().collect();
+        errors.extend(self.hold().err());
+        report(errors)
+    }
+
+    /// Journal and add routes, keeping those that are there already.
+    fn add_routes(&mut self, routes: Vec<Route>) -> Result<()> {
+        let previous = std::mem::take(&mut self.journal.entries.tunnel);
+        let listed: HashSet<&Route> = routes.iter().collect();
+        self.journal.entries.tunnel = routes.clone();
+        self.journal.entries.tunnel.extend(previous.into_iter().filter(|r| !listed.contains(r)));
+        self.journal.save()?;
+        self.backend.put_routes(&routes)
     }
 
     /// Whether traffic is kept off the normal network, by a tunnel or by
@@ -121,6 +345,9 @@ impl<B: Backend> NetManager<B> {
         keep.extend(self.delete_all(gone, &mut errors));
         self.journal.entries.tunnel = keep;
         self.remove_interface(&mut errors);
+        if let Err(e) = self.sync_firewall() {
+            errors.push(e);
+        }
         self.finish(errors)
     }
 
@@ -157,23 +384,50 @@ impl<B: Backend> NetManager<B> {
         let wanted = self.plan(config)?;
         let previous = self.journal.entries.tunnel.clone();
         let mut both = wanted.clone();
-        both.extend(previous.iter().filter(|r| !wanted.contains(r)).cloned());
+        let listed: HashSet<&Route> = wanted.iter().collect();
+        both.extend(previous.iter().filter(|r| !listed.contains(r)).cloned());
         self.journal.entries.tunnel = both;
         self.journal.save()?;
         self.backend.put_routes(&wanted)?;
+        // While DNS is untouched: these can still be asked when the tunnel is
+        // down and the system's own lookups lead into it.
+        if self.journal.entries.dns.is_none() {
+            let servers = self.backend.dns_servers();
+            self.resolvers = servers.into_iter().map(|s| s.address).filter(|ip| !ip.is_unspecified()).collect();
+            self.resolvers.truncate(MAX_RESOLVERS);
+            self.search = self.backend.search_domains();
+        }
+        // Before the stale routes go: should this fail, more stays refused.
+        self.apply_dns(&config.dns, config.full_ipv4)?;
         let kind = |r: &Route| (r.dest, r.target == Target::Unreachable);
-        let stale: Vec<Route> =
-            previous.iter().filter(|old| !wanted.iter().any(|new| kind(new) == kind(old))).cloned().collect();
+        let kept: HashSet<_> = wanted.iter().map(kind).collect();
+        let stale: Vec<Route> = previous.iter().filter(|old| !kept.contains(&kind(old))).cloned().collect();
         self.backend.del_routes(&stale)?;
         self.journal.entries.tunnel = wanted;
-
-        self.apply_dns(&config.dns, config.full_ipv4)?;
         self.journal.save()?;
+        self.sync_firewall()?;
         self.active = Some(config.clone());
         Ok(())
     }
 
     fn plan(&self, config: &TunnelConfig) -> Result<Vec<Route>> {
+        // Counted first: a server must not make us do work without bound.
+        let asked = config.addresses.len() + config.routes.len() + config.excluded.len();
+        if asked > MAX_ROUTES {
+            bail!("the server sent {asked} routes; at most {MAX_ROUTES} are supported");
+        }
+        // Each family's table is read once, and only if needed.
+        let tables: [OnceCell<Vec<KernelRoute>>; 2] = Default::default();
+        let table = |v6: bool| -> Result<&Vec<KernelRoute>> {
+            let cell = &tables[usize::from(v6)];
+            Ok(match cell.get() {
+                Some(routes) => routes,
+                None => {
+                    let routes = self.backend.routes(v6)?;
+                    cell.get_or_init(|| routes)
+                }
+            })
+        };
         let into_tunnel = |dest: IpNet| Route {
             dest,
             target: Target::Dev {
@@ -185,40 +439,61 @@ impl<B: Backend> NetManager<B> {
                     .copied(),
             },
         };
+        // Whether the tunnel can carry IPv6, and whether anything could send it
+        // past the tunnel. The second can be true without the first.
         let ipv6 = self.backend.ipv6_available();
-        // Two halves beat the existing default route without replacing it.
-        let halves = |v6: bool| if v6 { ["::/1", "8000::/1"] } else { ["0.0.0.0/1", "128.0.0.0/1"] };
-        let halves = |v6| halves(v6).map(|n| n.parse::<IpNet>().expect("constant"));
-
+        let exposed = ipv6 || self.backend.ipv6_exposed();
+        // What a full tunnel does not carry is refused.
+        let refuse_v6 = !(ipv6 && config.full_ipv6) && (config.blocks_ipv6() || config.full_ipv6);
+        let refuse = |dest| Route { dest, target: Target::Unreachable };
         let mut plan: Vec<Route> = Vec::new();
         if config.full_ipv4 {
             plan.extend(halves(false).map(into_tunnel));
         }
         if ipv6 && config.full_ipv6 {
             plan.extend(halves(true).map(into_tunnel));
-        } else if ipv6 && config.blocks_ipv6() {
-            plan.extend(halves(true).map(|dest| Route { dest, target: Target::Unreachable }));
+        } else if exposed && refuse_v6 {
+            plan.extend(halves(true).map(refuse));
+        }
+        // A network on the local link is more specific than those halves and
+        // would be reached directly. Only private ones are local: what else the
+        // link claims goes the way of everything else, in halves of its own.
+        for v6 in [false, true] {
+            let tunneled = if v6 { ipv6 && config.full_ipv6 } else { config.full_ipv4 };
+            let refused = v6 && exposed && refuse_v6;
+            if !tunneled && !refused {
+                continue;
+            }
+            for net in self.public_links(table(v6)?) {
+                for half in net.subnets(net.prefix_len() + 1).into_iter().flatten() {
+                    plan.push(match tunneled {
+                        true => into_tunnel(half),
+                        false => refuse(half),
+                    });
+                }
+            }
         }
         // The interface itself only gets host addresses; see the Linux backend.
         let subnets = config.addresses.iter().filter(|a| a.prefix_len() < a.max_prefix_len());
-        for dest in subnets.chain(&config.routes).filter(|r| ipv6 || r.addr().is_ipv4()) {
-            plan.push(into_tunnel(dest.trunc()));
+        for dest in subnets.chain(&config.routes) {
+            if ipv6 || dest.addr().is_ipv4() {
+                plan.push(into_tunnel(dest.trunc()));
+            } else if exposed {
+                plan.push(refuse(dest.trunc()));
+            }
         }
         for dest in &config.excluded {
-            let routes = self.backend.routes(dest.addr().is_ipv6())?;
-            if let Some(direct) = direct_route(&routes, &self.dev, dest.network()) {
+            if let Some(direct) = direct_route(table(dest.addr().is_ipv6())?, &self.dev, dest.network()) {
                 plan.push(Route { dest: dest.trunc(), ..direct });
             }
         }
-        // Later entries win: exclusions over pushed routes over the halves.
-        let mut unique: Vec<Route> = Vec::new();
-        for route in plan {
-            unique.retain(|r| r.dest != route.dest);
-            // A pushed route must never capture the VPN server's own address.
-            if !self.journal.entries.pins.iter().any(|p| p.dest == route.dest) {
-                unique.push(route);
-            }
-        }
+        // Later entries win: exclusions over pushed routes over the halves. And
+        // a pushed route must never capture the VPN server's own address.
+        let pins: HashSet<IpNet> = self.journal.entries.pins.iter().map(|p| p.dest).collect();
+        let mut seen = HashSet::new();
+        let mut unique: Vec<Route> =
+            plan.into_iter().rev().filter(|r| !pins.contains(&r.dest) && seen.insert(r.dest)).collect();
+        unique.reverse();
         if unique.len() > MAX_ROUTES {
             bail!("the server sent {} routes; at most {MAX_ROUTES} are supported", unique.len());
         }
@@ -230,6 +505,23 @@ impl<B: Backend> NetManager<B> {
         let mut all: Vec<Route> = guards.collect();
         all.extend(unique);
         Ok(all)
+    }
+
+    /// Networks on a link, other than the tunnel, that are neither private nor
+    /// meant for the link only.
+    fn public_links(&self, routes: &[KernelRoute]) -> Vec<IpNet> {
+        let mut nets: Vec<IpNet> = routes
+            .iter()
+            .filter(|r| !r.ours && !r.unreachable && r.gateway.is_none() && r.dev != self.dev)
+            .map(|r| r.dest.trunc())
+            // Shorter than /8 is a default route by another name.
+            .filter(|net| (8..net.max_prefix_len()).contains(&net.prefix_len()))
+            .filter(|net| !is_local(net) && !net.addr().is_multicast() && !net.addr().is_loopback())
+            .collect();
+        nets.sort();
+        nets.dedup();
+        nets.truncate(MAX_PUBLIC_LINKS);
+        nets
     }
 
     fn apply_dns(&mut self, dns: &DnsConfig, full: bool) -> Result<()> {
@@ -261,6 +553,9 @@ impl<B: Backend> NetManager<B> {
     pub fn deactivate(&mut self) -> Result<()> {
         self.active = None;
         let mut errors = Vec::new();
+        if let Err(e) = self.remove_firewall() {
+            errors.push(e);
+        }
         if let Err(e) = self.revert_dns() {
             errors.push(e);
         }
@@ -297,10 +592,7 @@ impl<B: Backend> NetManager<B> {
         if let Err(e) = self.journal.save() {
             errors.push(e);
         }
-        match errors.as_slice() {
-            [] => Ok(()),
-            all => bail!(all.iter().map(|e| format!("{e:#}")).collect::<Vec<_>>().join("; ")),
-        }
+        report(errors)
     }
 
     /// Notice Wi-Fi/LAN switches and repair what the system removed.
@@ -322,19 +614,120 @@ impl<B: Backend> NetManager<B> {
         }
         if let Some(config) = self.active.clone() {
             let dns_lost = self.journal.entries.dns.as_ref().is_some_and(|b| !self.backend.dns_intact(b));
-            if change == NetworkChange::Moved || dns_lost || !self.routes_present()? {
+            if change == NetworkChange::Moved || dns_lost || !self.routes_present()? || self.plan_changed(&config)? {
                 self.try_activate(&config)?;
+            } else {
+                self.sync_firewall()?;
             }
         }
         Ok(change)
     }
 
+    /// Whether the network now calls for other routes, as when an interface with
+    /// public addresses appears.
+    fn plan_changed(&self, config: &TunnelConfig) -> Result<bool> {
+        let now = self.plan(config)?;
+        let routed: HashSet<&Route> = self.journal.entries.tunnel.iter().collect();
+        Ok(now.len() != routed.len() || now.iter().any(|r| !routed.contains(r)))
+    }
+
     fn routes_present(&self) -> Result<bool> {
         let mut kernel = self.backend.routes(false)?;
         kernel.extend(self.backend.routes(true)?);
-        Ok(self.journal.entries.tunnel.iter().all(|t| {
-            kernel.iter().any(|k| k.ours && k.dest == t.dest && k.unreachable == (t.target == Target::Unreachable))
-        }))
+        let ours: HashSet<_> = kernel.iter().filter(|k| k.ours).map(|k| (k.dest, k.unreachable)).collect();
+        Ok(self.journal.entries.tunnel.iter().all(|t| ours.contains(&(t.dest, t.target == Target::Unreachable))))
+    }
+
+    /// Look up a VPN server's name while traffic is protected: in the hosts
+    /// file, or past the tunnel at the name servers that were in use before it.
+    /// They are open to this question only, and closed again afterwards.
+    pub fn lookup(&mut self, host: &str) -> Result<Vec<IpAddr>> {
+        let listed = self.backend.hosts(host);
+        if !listed.is_empty() {
+            return Ok(listed);
+        }
+        let names = candidates(host, &self.search);
+        if names.is_empty() {
+            bail!("{host} is not a name that name servers know");
+        }
+        let resolvers = self.resolvers.clone();
+        if resolvers.is_empty() {
+            bail!("no name server is known from before the VPN");
+        }
+        let pinned: HashSet<IpNet> = self.journal.entries.pins.iter().map(|p| p.dest).collect();
+        let asked = resolvers.iter().map(|&ip| IpNet::from(ip));
+        self.asked_only = asked.filter(|net| !pinned.contains(net)).collect();
+        for &server in &resolvers {
+            // One that cannot be reached is found out by asking it.
+            let _ = self.protect(server);
+        }
+        self.lookups = resolvers.clone();
+        let found = self.sync_firewall().and_then(|()| {
+            let mut answer = self.backend.resolve(&names[0], &resolvers);
+            for name in &names[1..] {
+                answer = answer.or_else(|_| self.backend.resolve(name, &resolvers));
+            }
+            answer
+        });
+        self.lookups.clear();
+        let pins = self.journal.entries.pins.iter().map(|p| p.dest);
+        let servers: Vec<IpAddr> = pins.filter(|net| !self.asked_only.contains(net)).map(|net| net.addr()).collect();
+        let closed = self.keep_protected(&servers);
+        self.asked_only.clear();
+        closed?;
+        found
+    }
+
+    /// Signs that a network or a program tries to get traffic past the tunnel:
+    /// routes that are more specific than ours (as in "TunnelVision"), and
+    /// public addresses claimed to be on the local link.
+    pub fn intrusions(&self) -> Result<Vec<Intrusion>> {
+        let Some(filter) = &self.installed else { return Ok(Vec::new()) };
+        let pins = &self.journal.entries.pins;
+        let mut found = Vec::new();
+        for v6 in [false, true] {
+            let routes = self.backend.routes(v6)?;
+            let foreign = routes.iter().filter(|r| !r.ours && !r.unreachable && r.dev != self.dev);
+            for route in foreign {
+                let net = route.dest.trunc();
+                let addr = net.addr();
+                let protected = filter.refused.iter().any(|n| n.contains(&net) && n.prefix_len() <= net.prefix_len());
+                let link_only = addr.is_multicast()
+                    || addr.is_loopback()
+                    || matches!(addr, IpAddr::V4(v4) if v4.is_broadcast())
+                    || route.gateway.is_none() && is_local(&net);
+                let expected = filter.direct.iter().any(|(d, _)| d.contains(&net))
+                    || is_local(&net) && filter.inside.contains(&route.dev)
+                    || pins.iter().any(|p| p.dest == net);
+                if !protected || link_only || expected {
+                    continue;
+                }
+                // Addresses of our own in a network that is already reported.
+                let host = net.prefix_len() == net.max_prefix_len();
+                let in_subnet = |s: &KernelRoute| {
+                    s.dev == route.dev && s.gateway.is_none() && s.dest.prefix_len() < s.dest.max_prefix_len()
+                };
+                if host && route.gateway.is_none() && routes.iter().any(|s| in_subnet(s) && s.dest.contains(&net)) {
+                    continue;
+                }
+                let claimed = route.gateway.is_none() && !host;
+                let overruled = routes.iter().any(|o| {
+                    o.ours
+                        && !o.unreachable
+                        && o.dev == self.dev
+                        && (o.dest == net && o.metric < route.metric
+                            || o.dest.prefix_len() > net.prefix_len() && net.contains(&o.dest))
+                });
+                // A claimed network is worth knowing about even when it has no effect.
+                if claimed || !overruled {
+                    found.push(Intrusion { net, dev: route.dev.clone(), claimed });
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        found.truncate(MAX_INTRUSIONS);
+        Ok(found)
     }
 
     /// Every DNS server in use, with where its queries go; `None` for the tunnel.
@@ -358,10 +751,24 @@ impl<B: Backend> NetManager<B> {
     }
 }
 
+/// All errors in one.
+fn report(errors: Vec<anyhow::Error>) -> Result<()> {
+    match errors.as_slice() {
+        [] => Ok(()),
+        all => bail!(all.iter().map(|e| format!("{e:#}")).collect::<Vec<_>>().join("; ")),
+    }
+}
+
+/// Two halves that together cover everything, and beat a default route.
+fn halves(v6: bool) -> [IpNet; 2] {
+    let halves = if v6 { ["::/1", "8000::/1"] } else { ["0.0.0.0/1", "128.0.0.0/1"] };
+    halves.map(|n| n.parse().expect("constant"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DnsBackup, DnsServer, FileState, KernelRoute};
+    use crate::{DnsBackup, DnsServer, FileState, Neighbors};
     use std::sync::{Arc, Mutex};
 
     /// An in-memory system that can fail, or "crash", at the Nth change.
@@ -373,7 +780,18 @@ mod tests {
         changes_left: Option<usize>,
         interface: Option<String>,
         no_ipv6: bool,
+        /// Some interface has IPv6 although the tunnel cannot.
+        ipv6_exposed: bool,
         killed: Vec<u32>,
+        firewall: Option<Firewall>,
+        local: Vec<(IpNet, String)>,
+        neighbors: Neighbors,
+        hosts: Vec<(String, IpAddr)>,
+        search: Vec<String>,
+        /// Installing and removing the filter fail, as without nftables.
+        no_filter: bool,
+        /// What name lookups were asked, with the filter of that moment.
+        asked: Vec<(String, Vec<IpAddr>, Option<Firewall>)>,
     }
 
     #[derive(Clone)]
@@ -431,6 +849,9 @@ mod tests {
         fn ipv6_available(&self) -> bool {
             !self.0.lock().unwrap().no_ipv6
         }
+        fn ipv6_exposed(&self) -> bool {
+            self.0.lock().unwrap().ipv6_exposed
+        }
         fn dns_backup(&self, _: &str) -> Result<DnsBackup> {
             let content = serde_json::to_string(&self.0.lock().unwrap().dns)?;
             Ok(DnsBackup::ResolvConf { path: "x".into(), original: FileState::Regular { content, mode: 0 } })
@@ -449,7 +870,23 @@ mod tests {
             self.change(|w| w.dns = servers)
         }
         fn dns_servers(&self) -> Vec<DnsServer> {
-            unimplemented!()
+            let w = self.0.lock().unwrap();
+            w.dns.iter().map(|&address| DnsServer { address, link: None }).collect()
+        }
+        fn hosts(&self, host: &str) -> Vec<IpAddr> {
+            self.0.lock().unwrap().hosts.iter().filter(|(name, _)| name == host).map(|(_, ip)| *ip).collect()
+        }
+        fn search_domains(&self) -> Vec<String> {
+            self.0.lock().unwrap().search.clone()
+        }
+        fn resolve(&self, host: &str, servers: &[IpAddr]) -> Result<Vec<IpAddr>> {
+            let mut w = self.0.lock().unwrap();
+            let filter = w.firewall.clone();
+            w.asked.push((host.to_owned(), servers.to_vec(), filter));
+            if host == "vpn" {
+                bail!("no such name");
+            }
+            Ok(vec!["198.51.100.9".parse()?])
         }
         fn egress(&self, _: IpAddr) -> Result<Egress> {
             unimplemented!()
@@ -457,6 +894,28 @@ mod tests {
         fn kill(&mut self, p: &ProcessRef) -> Result<()> {
             self.0.lock().unwrap().killed.push(p.pid);
             Ok(())
+        }
+        fn local_networks(&self) -> Result<Vec<(IpNet, String)>> {
+            Ok(self.0.lock().unwrap().local.clone())
+        }
+        fn neighbors(&self, tunnel: &str) -> Result<Neighbors> {
+            assert_eq!(tunnel, "tun");
+            Ok(self.0.lock().unwrap().neighbors.clone())
+        }
+        fn set_firewall(&mut self, firewall: &Firewall) -> Result<()> {
+            if self.0.lock().unwrap().no_filter {
+                bail!("no packet filter");
+            }
+            self.change(|w| w.firewall = Some(firewall.clone()))
+        }
+        fn firewall_intact(&self) -> bool {
+            self.0.lock().unwrap().firewall.is_some()
+        }
+        fn remove_firewall(&mut self) -> Result<()> {
+            if self.0.lock().unwrap().no_filter {
+                bail!("no packet filter");
+            }
+            self.change(|w| w.firewall = None)
         }
     }
 
@@ -572,7 +1031,8 @@ mod tests {
                 m.create_wireguard()?;
                 m.try_activate(&full())?;
                 m.deactivate()?;
-                m.try_activate(&full())
+                m.try_activate(&full())?;
+                m.hold()
             })();
             drop(m); // no cleanup: the process is gone
             s.fake.0.lock().unwrap().changes_left = None;
@@ -637,6 +1097,18 @@ mod tests {
             }
             fn kill(&mut self, p: &ProcessRef) -> Result<()> {
                 self.0.kill(p)
+            }
+            fn local_networks(&self) -> Result<Vec<(IpNet, String)>> {
+                self.0.local_networks()
+            }
+            fn set_firewall(&mut self, f: &Firewall) -> Result<()> {
+                self.0.set_firewall(f)
+            }
+            fn firewall_intact(&self) -> bool {
+                self.0.firewall_intact()
+            }
+            fn remove_firewall(&mut self) -> Result<()> {
+                self.0.remove_firewall()
             }
         }
         drop(m);
@@ -746,6 +1218,275 @@ mod tests {
         );
         assert!(v6(&TunnelConfig { full_ipv4: false, ..full() }, false).is_empty());
         assert!(v6(&full(), true).is_empty());
+    }
+
+    #[test]
+    fn ipv6_that_is_only_on_some_interfaces_is_refused() {
+        let s = Setup::new();
+        {
+            let mut w = s.fake.0.lock().unwrap();
+            w.no_ipv6 = true;
+            w.ipv6_exposed = true;
+        }
+        let pushed: IpNet = "2001:db8:7::/48".parse().unwrap();
+        for config in [full(), TunnelConfig { full_ipv6: true, routes: vec![pushed], ..full() }] {
+            let mut m = s.manager();
+            m.activate(&config).unwrap();
+            let v6: Vec<String> = s.ours().into_iter().filter(|r| r.contains("::")).collect();
+            assert!(v6.iter().all(|r| r.ends_with("block")), "{v6:?}");
+            assert!(v6.contains(&"::/1 block".into()) && v6.contains(&"8000::/1 block".into()), "{v6:?}");
+            assert_eq!(v6.len() - 2, config.routes.iter().filter(|r| r.addr().is_ipv6()).count());
+            m.teardown().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_filter_stands_while_traffic_is_protected() {
+        let s = Setup::new();
+        s.fake.0.lock().unwrap().local = vec![
+            ("192.168.1.0/24".parse().unwrap(), "eth0".into()),
+            ("198.18.0.0/15".parse().unwrap(), "eth0".into()),
+            ("10.8.0.0/24".parse().unwrap(), "tun".into()),
+        ];
+        s.fake.0.lock().unwrap().neighbors = Neighbors {
+            inside: vec!["cni0".into()],
+            routed: vec![("100.64.0.9/32".parse().unwrap(), "tailscale0".into())],
+        };
+        let mut m = s.manager();
+        m.set_server_access(Helper { uid: Some(990), program: None }, vec![(1194, false), (443, true)]);
+        m.protect(ip("5.5.5.5")).unwrap();
+        assert_eq!(s.world().firewall, None, "nothing is protected yet");
+
+        m.activate(&full()).unwrap();
+        let filter = s.world().firewall.unwrap();
+        let net = |n: &str| n.parse::<IpNet>().unwrap();
+        assert!(filter.block_dns && filter.tunnel == "tun" && filter.helper.uid == Some(990));
+        for refused in ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"] {
+            assert!(filter.refused.contains(&net(refused)), "{refused} in {filter:?}");
+        }
+        // Excluded by the server, and the private network on the link; not the
+        // public one, and not the tunnel's own.
+        let direct: Vec<String> = filter.direct.iter().map(|(n, d)| format!("{n} {d}")).collect();
+        // What another tunnel leads to stays reachable through it.
+        assert_eq!(direct, ["100.64.0.9/32 tailscale0", "192.0.2.0/24 eth0", "192.168.1.0/24 eth0"]);
+        assert_eq!(filter.inside, ["cni0"]);
+        let server = |port, tcp| Server { ip: ip("5.5.5.5"), port, tcp };
+        assert_eq!(filter.servers, [server(443, true), server(1194, false)]);
+
+        // Without the tunnel it stays, and the server's exception goes.
+        m.hold().unwrap();
+        m.keep_protected(&[]).unwrap();
+        let held = s.world().firewall.unwrap();
+        assert!(held.servers.is_empty() && held.block_dns);
+
+        // Something else flushes the rules.
+        s.fake.0.lock().unwrap().firewall = None;
+        m.check_blocked().unwrap();
+        assert_eq!(s.world().firewall, Some(held));
+
+        m.teardown().unwrap();
+        assert_eq!(s.world(), world_with_local(&s));
+        assert!(!m.needs_recovery());
+    }
+
+    #[test]
+    fn a_name_is_looked_up_past_the_tunnel_at_the_earlier_name_servers() {
+        let s = Setup::new();
+        let mut m = s.manager();
+        m.set_server_access(Helper::default(), vec![(1194, false)]);
+        assert!(m.lookup("vpn.example").is_err(), "nothing is known yet");
+        m.activate(&full()).unwrap();
+        m.hold().unwrap();
+
+        let routes = s.ours();
+        assert_eq!(m.lookup("vpn.example").unwrap(), [ip("198.51.100.9")]);
+        let (host, servers, filter) = s.world().asked.pop().unwrap();
+        // The name server from before the VPN, not the VPN's own.
+        assert_eq!((host.as_str(), servers), ("vpn.example", vec![ip("10.0.0.1")]));
+        let filter = filter.unwrap();
+        assert_eq!(filter.lookups, [ip("10.0.0.1")]);
+        assert!(filter.servers.is_empty() && filter.block_dns);
+        // And closed again.
+        assert_eq!(s.ours(), routes);
+        assert!(s.world().firewall.unwrap().lookups.is_empty());
+
+        // A server that is the name server keeps its way.
+        m.protect(ip("10.0.0.1")).unwrap();
+        m.lookup("vpn.example").unwrap();
+        assert!(s.ours().contains(&"10.0.0.1/32 eth0".to_owned()));
+        m.teardown().unwrap();
+        assert!(s.ours().is_empty());
+    }
+
+    #[test]
+    fn names_are_looked_up_as_the_system_would_have() {
+        let s = Setup::new();
+        s.fake.0.lock().unwrap().hosts = vec![("box".into(), ip("192.0.2.77"))];
+        s.fake.0.lock().unwrap().search = vec!["lan".into()];
+        let mut m = s.manager();
+        // From the hosts file, without asking anybody.
+        assert_eq!(m.lookup("box").unwrap(), [ip("192.0.2.77")]);
+        m.activate(&full()).unwrap();
+        m.hold().unwrap();
+        assert!(s.world().asked.is_empty());
+        // A single word, with the search domain from before the VPN.
+        m.lookup("vpn").unwrap();
+        // Multicast names are not for name servers.
+        assert!(m.lookup("box.local").is_err());
+        let asked: Vec<String> = s.world().asked.iter().map(|(name, ..)| name.clone()).collect();
+        assert_eq!(asked, ["vpn.lan"]);
+    }
+
+    fn world_with_local(s: &Setup) -> World {
+        World { local: s.world().local, neighbors: s.world().neighbors, ..world() }
+    }
+
+    #[test]
+    fn without_a_packet_filter_activation_fails_and_leaves_nothing_behind() {
+        let s = Setup::new();
+        s.fake.0.lock().unwrap().no_filter = true;
+        let mut m = s.manager();
+        m.protect(ip("5.5.5.5")).unwrap();
+        let error = m.activate(&full()).unwrap_err();
+        assert_eq!(format!("{error:#}"), "cannot set up the firewall: no packet filter");
+        m.teardown().unwrap();
+        assert!(!m.needs_recovery() && s.ours().is_empty());
+    }
+
+    #[test]
+    fn a_split_tunnel_leaves_names_to_the_system_and_a_pause_lifts_the_filter() {
+        let s = Setup::new();
+        let mut m = s.manager();
+        let split = TunnelConfig { full_ipv4: false, dns: DnsConfig::default(), excluded: vec![], ..full() };
+        m.activate(&split).unwrap();
+        let filter = s.world().firewall.unwrap();
+        assert!(!filter.block_dns);
+        assert!(filter.refused.iter().all(|n| n.prefix_len() > 1), "{filter:?}");
+        m.deactivate().unwrap();
+        assert_eq!(s.world().firewall, None);
+    }
+
+    #[test]
+    fn public_networks_on_the_link_go_through_a_full_tunnel() {
+        let s = Setup::new();
+        let link = |dest: &str| KernelRoute {
+            dest: dest.parse().unwrap(),
+            dev: "eth0".into(),
+            gateway: None,
+            metric: 100,
+            unreachable: false,
+            ours: false,
+        };
+        let public = ["203.0.113.0/24", "2001:db8:5::/64"];
+        let local = ["192.168.1.0/24", "169.254.0.0/16", "224.0.0.0/4", "fe80::/64", "fd00:1::/64"];
+        s.fake.0.lock().unwrap().routes.extend(public.iter().chain(&local).map(|d| link(d)));
+        let mut m = s.manager();
+        m.activate(&full()).unwrap();
+        let halves = ["203.0.113.0/25 tun", "203.0.113.128/25 tun", "203.0.113.0/25 block", "203.0.113.128/25 block"];
+        for half in halves.iter().chain(&["2001:db8:5::/65 block", "2001:db8:5:0:8000::/65 block"]) {
+            assert!(s.ours().contains(&(*half).to_owned()), "{half} in {:?}", s.ours());
+        }
+        let kept = |r: &String| ["192.168.1", "169.254", "224.", "fe80", "fd00"].iter().any(|p| r.starts_with(p));
+        assert!(!s.ours().iter().any(kept), "{:?}", s.ours());
+
+        // An interface with another one appears while connected.
+        s.fake.0.lock().unwrap().routes.push(link("198.51.100.0/24"));
+        m.check_network().unwrap();
+        assert!(s.ours().contains(&"198.51.100.0/25 tun".to_owned()));
+
+        m.deactivate().unwrap();
+        assert!(s.ours().is_empty(), "{:?}", s.ours());
+
+        // A split tunnel has no say about them.
+        let split = TunnelConfig { full_ipv4: false, dns: DnsConfig::default(), ..full() };
+        m.activate(&split).unwrap();
+        assert!(!s.ours().iter().any(|r| r.starts_with("203.0.113") || r.starts_with("198.51")));
+    }
+
+    #[test]
+    fn routes_past_the_tunnel_are_noticed() {
+        let s = Setup::new();
+        let route = |dest: &str, dev: &str, gateway: Option<&str>, metric| KernelRoute {
+            dest: dest.parse().unwrap(),
+            dev: dev.into(),
+            gateway: gateway.map(ip),
+            metric,
+            unreachable: false,
+            ours: false,
+        };
+        s.fake.0.lock().unwrap().local = vec![("192.168.1.0/24".parse().unwrap(), "eth0".into())];
+        s.fake.0.lock().unwrap().routes.extend([
+            route("192.168.1.0/24", "eth0", None, 0),
+            route("192.168.1.7/32", "eth0", None, 0),
+            route("224.0.0.0/4", "eth0", None, 0),
+        ]);
+        let mut m = s.manager();
+        m.protect(ip("5.5.5.5")).unwrap();
+        assert!(m.intrusions().unwrap().is_empty(), "nothing is protected yet");
+        m.activate(&full()).unwrap();
+        assert_eq!(m.intrusions().unwrap(), [], "an ordinary network");
+
+        s.fake.0.lock().unwrap().routes.extend([
+            // As a hostile DHCP server would add them.
+            route("8.8.8.0/24", "eth0", Some("10.0.0.1"), 100),
+            route("10.20.0.0/16", "eth0", Some("10.0.0.1"), 100),
+            route("203.0.113.0/24", "eth0", None, 100),
+            route("203.0.113.7/32", "eth0", None, 0),
+            // Loses against our equal route, so harmless.
+            route("0.0.0.0/1", "eth0", Some("10.0.0.1"), 1000),
+        ]);
+        m.check_network().unwrap();
+        let found: Vec<_> = m.intrusions().unwrap().into_iter().map(|i| (i.net.to_string(), i.claimed)).collect();
+        let expect = [("8.8.8.0/24", false), ("10.20.0.0/16", false), ("203.0.113.0/24", true)];
+        assert_eq!(found, expect.map(|(n, c)| (n.to_owned(), c)));
+
+        m.deactivate().unwrap();
+        assert!(m.intrusions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_number_of_routes_is_bounded_and_checked_before_any_work() {
+        let s = Setup::new();
+        let mut m = s.manager();
+        let many = |n: u32| (0..n).map(|i| IpNet::from(IpAddr::from((0x1400_0000 + i).to_be_bytes()))).collect();
+        let started = std::time::Instant::now();
+        for too_many in [
+            TunnelConfig { routes: many(200_000), ..full() },
+            TunnelConfig { excluded: many(200_000), ..full() },
+            // Duplicates count as well.
+            TunnelConfig { routes: vec!["20.0.0.0/8".parse().unwrap(); MAX_ROUTES + 1], ..full() },
+        ] {
+            let error = m.activate(&too_many).unwrap_err();
+            assert!(format!("{error:#}").contains("at most 1000"), "{error:#}");
+            assert!(s.ours().is_empty());
+        }
+        assert!(started.elapsed().as_secs() < 2, "{:?}", started.elapsed());
+
+        // As many as are allowed apply quickly, also with many excluded ones.
+        let started = std::time::Instant::now();
+        let large = TunnelConfig { routes: many(500), excluded: many(490), ..full() };
+        m.activate(&large).unwrap();
+        m.check_network().unwrap();
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        m.teardown().unwrap();
+        assert!(s.ours().is_empty());
+    }
+
+    #[test]
+    fn exceptions_for_servers_are_bounded_and_only_for_hosts() {
+        let s = Setup::new();
+        let mut m = s.manager();
+        for bad in ["0.0.0.0", "224.0.0.1", "255.255.255.255", "::", "ff02::1"] {
+            assert!(m.protect(ip(bad)).is_err(), "{bad}");
+        }
+        for i in 0..200 {
+            m.protect(IpAddr::from([198, 18, 0, i])).unwrap();
+        }
+        let pins = s.ours();
+        assert_eq!(pins.len(), MAX_PINS);
+        assert!(pins.contains(&"198.18.0.199/32 eth0".to_owned()) && !pins.contains(&"198.18.0.0/32 eth0".to_owned()));
+        m.teardown().unwrap();
+        assert!(s.ours().is_empty());
     }
 
     #[test]

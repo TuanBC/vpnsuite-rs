@@ -24,6 +24,8 @@ pub struct Entries {
     pub pins: Vec<Route>,
     pub tunnel: Vec<Route>,
     pub dns: Option<DnsBackup>,
+    /// The packet filter is, or may be, installed.
+    pub firewall: bool,
 }
 
 impl Entries {

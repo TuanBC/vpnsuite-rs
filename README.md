@@ -8,7 +8,10 @@ signed in, so resuming takes milliseconds and never asks for your password. Paus
 - **OpenVPN** servers, including older ones (AES-128-CBC), and **WireGuard**, in the kernel or in user space.
 - Live speed graph, session details, log viewer, tray icon, light and dark theme.
 - Full tunnels cover DNS, and block IPv6 when the VPN cannot carry it. `vpnctl leak-check` shows where traffic goes.
-- After a crash or `kill -9`, routes and DNS are restored when the service restarts.
+- A packet filter holds traffic that does not follow the routes. In a full tunnel, name servers in the local network are
+  refused; if the VPN sends no name server, the app says so, and a `dhcp-option DNS` line in the profile adds one.
+- After a crash or `kill -9`, routes, DNS and the filter are restored when the service restarts.
+  [SECURITY.md](SECURITY.md) says how to remove them by hand.
 
 **Status:** Linux works. The Windows version is tested by the CI on a real Windows, but not yet with a VPN server.
 
@@ -39,7 +42,10 @@ vpnctl resume
 ```
 
 While paused your traffic is **not** protected. If the connection drops by itself, traffic is held back instead, until the
-VPN is back or you pause or disconnect.
+VPN is back or you pause or disconnect. Connecting again from that state keeps traffic held until the new tunnel is up, and
+so does a timed pause that ends when the VPN is gone.
+
+The Linux service needs `nftables`, which the package depends on. Without a working packet filter it does not connect.
 
 ## Security and releases
 

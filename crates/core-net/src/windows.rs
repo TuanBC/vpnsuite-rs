@@ -19,7 +19,8 @@
 use crate::windows_filter;
 use crate::windows_logic::*;
 use crate::{
-    AdapterDns, Backend, DnsBackup, DnsConfig, DnsServer, Egress, KernelRoute, ProcessRef, Route, Target, TunnelConfig,
+    AdapterDns, Backend, DnsBackup, DnsConfig, DnsServer, Egress, Firewall, KernelRoute, ProcessRef, Route, Target,
+    TunnelConfig,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use ipnet::IpNet;
@@ -61,6 +62,8 @@ pub struct WindowsBackend {
     dns: Option<ActiveDns>,
     /// Routes of others that do the work of ours.
     borrowed: Vec<RouteKey>,
+    /// What the filters allow beyond the routes.
+    firewall: Option<Firewall>,
 }
 
 /// DNS changes that are, or may be, in effect.
@@ -728,7 +731,19 @@ fn combine(errors: Vec<anyhow::Error>) -> Result<()> {
 
 impl WindowsBackend {
     fn fence(&self, rows: &[Row], interfaces: &[Interface]) -> Vec<Filter> {
-        fence(&with_borrowed(rows, &self.borrowed), interfaces)
+        let firewall = self.firewall.as_ref();
+        let tunnel = firewall.and_then(|f| find_interface(&f.tunnel));
+        let this = std::env::current_exe().map_or(0, |path| fingerprint(&path));
+        fence(&with_borrowed(rows, &self.borrowed), interfaces, firewall, tunnel, this)
+    }
+
+    fn apply_fence(&self, rows: &[Row], interfaces: &[Interface]) -> Result<()> {
+        let mut programs: Vec<PathBuf> = self.firewall.iter().filter_map(|f| f.helper.program.clone()).collect();
+        // Filters that name this program ask for it only during a lookup.
+        if self.firewall.as_ref().is_some_and(|f| !f.lookups.is_empty()) {
+            programs.push(std::env::current_exe().context("cannot find this program")?);
+        }
+        windows_filter::set(&self.fence(rows, interfaces), &programs)
     }
 
     fn key(&self, route: &Route, system: &System, luids: &mut HashMap<String, Option<u64>>) -> Result<RouteKey> {
@@ -815,7 +830,7 @@ impl Backend for WindowsBackend {
         let mut after: Vec<Row> = Vec::new();
         after.extend(system.rows.iter().enumerate().filter(|(i, _)| !stale.contains(i)).map(|(_, r)| *r));
         after.extend(&create);
-        windows_filter::set(&self.fence(&after, &system.interfaces))?;
+        self.apply_fence(&after, &system.interfaces)?;
         errors.extend(create.iter().filter_map(|row| replace_row(row, &system, &stale).err()));
         // Only now, so that there is normally no moment without a route.
         errors.extend(delete_rows(&system.table, &stale).err());
@@ -835,7 +850,7 @@ impl Backend for WindowsBackend {
         let mut errors: Vec<anyhow::Error> = delete_rows(&system.table, &gone).err().into_iter().collect();
         // Also without any routes to delete: a crash can leave filters alone behind.
         let after = System::read()?;
-        errors.extend(windows_filter::set(&self.fence(&after.rows, &after.interfaces)).err());
+        errors.extend(self.apply_fence(&after.rows, &after.interfaces).err());
         combine(errors)
     }
 
@@ -994,6 +1009,40 @@ impl Backend for WindowsBackend {
             return Ok(Egress::Unreachable);
         }
         Ok(Egress::Dev(interface_name(luid).context("the route's adapter has no name")?))
+    }
+
+    /// The filters follow the routes, which already leave private networks on
+    /// the link alone.
+    fn local_networks(&self) -> Result<Vec<(IpNet, String)>> {
+        Ok(Vec::new())
+    }
+
+    fn hosts(&self, host: &str) -> Vec<IpAddr> {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        crate::dns::from_hosts_file(&PathBuf::from(root).join(r"System32\drivers\etc\hosts"), host)
+    }
+
+    fn set_firewall(&mut self, firewall: &Firewall) -> Result<()> {
+        let previous = self.firewall.replace(firewall.clone());
+        let system = System::read();
+        let result = system.and_then(|s| self.apply_fence(&s.rows, &s.interfaces));
+        if result.is_err() {
+            self.firewall = previous;
+        }
+        result
+    }
+
+    fn firewall_intact(&self) -> bool {
+        self.firewall.is_some()
+            && System::read()
+                .is_ok_and(|s| windows_filter::is_set(&self.fence(&s.rows, &s.interfaces)).unwrap_or(false))
+    }
+
+    /// Leaves the filters that the routes call for; they go with the routes.
+    fn remove_firewall(&mut self) -> Result<()> {
+        self.firewall = None;
+        let system = System::read()?;
+        self.apply_fence(&system.rows, &system.interfaces)
     }
 
     fn kill(&mut self, process: &ProcessRef) -> Result<()> {

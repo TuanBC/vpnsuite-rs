@@ -45,11 +45,17 @@ check "traffic uses the tunnel" sees '10.8.0.*'
 check "DNS uses the tunnel" resolves 10.8.0.1
 check "the engine runs as its own user" bash -c '[[ $(ps -o user= -C ovpn3-engine) == vpnsuite* ]]'
 check "no leaks" vpnctl leak-check
+check "the sandboxed service installed its packet filter" nft list table inet vpnsuite
+pid="$(systemctl show -p MainPID --value vpnsuite)"
+check "installing the package again while connected" dpkg -i "$root"/dist/vpnsuite_*.deb
+check "  does not restart the service" bash -c "[[ \$(systemctl show -p MainPID --value vpnsuite) == $pid ]]"
+check "  and the tunnel stays" sees '10.8.0.*'
 resolvectl domain up0 '~.' # as another VPN would
-check "leak check reports a competing resolver" bash -c 'vpnctl leak-check 2>&1 | grep -q "DNS queries to 203.0.113.53 leave through up0"'
+check "leak check reports a competing resolver" bash -c 'vpnctl leak-check 2>&1 | grep -q "DNS queries to 203.0.113.53 would leave through up0"'
 resolvectl domain up0 ''
 vpnctl pause >/dev/null
 check "pause: direct access" sees 10.90.9.2
+check "  no packet filter" bash -c '! nft list table inet vpnsuite'
 check "  direct DNS" resolves 203.0.113.53
 vpnctl resume >/dev/null
 check "resume: tunnel" sees '10.8.0.*'
@@ -64,6 +70,7 @@ check "  direct access again" sees 10.90.9.2
 check "  direct DNS again" resolves 203.0.113.53
 check "  the interface is gone" bash -c '! ip link show vpnsuite0'
 check "  none of our routes are left" bash -c '[[ -z $(ip route show proto 157; ip -6 route show proto 157) ]]'
+check "  nor the packet filter" bash -c '! nft list table inet vpnsuite'
 check "  profiles are kept" bash -c 'vpnctl profiles | grep -q full'
 check "graphical program starts" bash -c 'xvfb-run -a env SLINT_BACKEND=winit-software timeout 6 vpn-gui; [[ $? == 124 ]]'
 check "package removes cleanly" dpkg --purge vpnsuite

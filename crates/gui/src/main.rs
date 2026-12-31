@@ -196,6 +196,13 @@ impl Ui {
             _ => {}
         }
 
+        // Shown once, when it first applies; dismissing it then sticks.
+        let warnings = |s: &Status| s.session.as_ref().map(|d| d.warnings.clone()).unwrap_or_default();
+        let new = warnings(&status);
+        if !new.is_empty() && new != warnings(&self.status) && status.last_error.is_none() {
+            state.set_error(new.join("\n").into());
+        }
+
         if let Some(tray) = &self.tray {
             tray.set_status(state.get_phase_name());
             tray.set_can_pause(matches!(status.state, State::Connected | State::Reconnecting));

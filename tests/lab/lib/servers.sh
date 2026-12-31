@@ -176,7 +176,7 @@ start_inet_services() {
       --bind "$WEB_V6" --port 80 --pidfile "$(pidfile web-v6)"
   fi
   start_bg dns-public "$NS_INET" python3 -I "$LAB_ROOT/helpers/dns.py" \
-    --bind "$DNS_PUBLIC" --pidfile "$(pidfile dns-public)"
+    --bind "$DNS_PUBLIC" --pidfile "$(pidfile dns-public)" --records "$LAB_DIR/records"
 }
 
 # Resolver on the tunnel side (10.8.0.1). Only exists while server "full" runs.

@@ -5,6 +5,7 @@
 //! lists. Undoing something that never happened is harmless, so it does not
 //! matter where the crash fell.
 
+mod dns;
 mod journal;
 mod manager;
 mod path;
@@ -27,10 +28,10 @@ pub use linux::LinuxBackend as SystemBackend;
 pub use windows::WindowsBackend as SystemBackend;
 
 pub use journal::{ProcessRef, write_atomic};
-pub use manager::{NetManager, NetworkChange};
+pub use manager::{Intrusion, NetManager, NetworkChange};
 
 use anyhow::Result;
-use ipnet::IpNet;
+pub use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
@@ -65,13 +66,13 @@ pub struct DnsConfig {
     pub split_domains: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Route {
     pub dest: IpNet,
     pub target: Target,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {
     Dev {
@@ -152,6 +153,72 @@ pub struct DnsServer {
     pub link: Option<String>,
 }
 
+/// Our packet mark on Linux. Only privileged programs can set one, so a marked
+/// packet to a VPN server is the VPN's own.
+pub const FWMARK: u32 = 0x5650_4e53;
+
+/// What the system's packet filter lets out while traffic is protected. Routes
+/// only steer by destination, which a more specific route, a socket bound to a
+/// device, or the exception for the server's own address gets around.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Firewall {
+    /// Anything may go into the tunnel.
+    pub tunnel: String,
+    /// Refused outside it: whatever a refusing route covers, and all of IPv6 in
+    /// a full tunnel.
+    pub refused: Vec<IpNet>,
+    /// Reached directly by design, on the interface named: networks excluded from
+    /// the tunnel, and private networks on the local link.
+    pub direct: Vec<(IpNet, String)>,
+    /// VPN servers, open to the VPN's own programs only.
+    pub servers: Vec<Server>,
+    /// Name servers that this program is asking for a VPN server's address,
+    /// past the tunnel.
+    pub lookups: Vec<IpAddr>,
+    /// Refuse name lookups that pass the tunnel by.
+    pub block_dns: bool,
+    pub helper: Helper,
+    /// Linux: interfaces to containers and virtual machines on this computer.
+    /// What goes there to a private address, lookups included, stays inside.
+    pub inside: Vec<String>,
+}
+
+/// What other software on this computer reaches without the tunnel, and did so
+/// before it was there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Neighbors {
+    /// See [`Firewall::inside`].
+    pub inside: Vec<String>,
+    /// Private networks that other tunnels lead to, as another VPN's.
+    pub routed: Vec<(IpNet, String)>,
+}
+
+/// One way to reach a VPN server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Server {
+    pub ip: IpAddr,
+    pub port: u16,
+    pub tcp: bool,
+}
+
+/// How the programs that speak to VPN servers are told apart from others.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Helper {
+    /// Linux: the account they run as. WireGuard in the kernel has none, and
+    /// marks its packets with [`FWMARK`].
+    pub uid: Option<u32>,
+    /// Windows: the program. A driver has none.
+    pub program: Option<std::path::PathBuf>,
+}
+
+/// Addresses that belong to the local link or a private network. Others are not
+/// local just because a network says so.
+pub fn is_local(net: &IpNet) -> bool {
+    const LOCAL: [&str; 6] =
+        ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"];
+    LOCAL.iter().any(|n| n.parse::<IpNet>().expect("constant").contains(net))
+}
+
 /// The operating system operations [`NetManager`] is built on.
 pub trait Backend: Send {
     fn routes(&self, ipv6: bool) -> Result<Vec<KernelRoute>>;
@@ -169,7 +236,12 @@ pub trait Backend: Send {
     fn tunnel_needs_gateway(&self) -> bool {
         false
     }
+    /// Whether the tunnel can carry IPv6.
     fn ipv6_available(&self) -> bool;
+    /// Whether anything can send IPv6, even if the tunnel cannot.
+    fn ipv6_exposed(&self) -> bool {
+        self.ipv6_available()
+    }
     fn dns_backup(&self, dev: &str) -> Result<DnsBackup>;
     fn dns_apply(&mut self, backup: &DnsBackup, dns: &DnsConfig, full_tunnel: bool) -> Result<()>;
     /// Whether settings from `dns_apply` are still in effect.
@@ -181,4 +253,30 @@ pub trait Backend: Send {
     fn egress(&self, ip: IpAddr) -> Result<Egress>;
     /// Kill the process if it is still the one recorded.
     fn kill(&mut self, process: &ProcessRef) -> Result<()>;
+    /// What the computer's own hosts file says about `host`.
+    fn hosts(&self, _host: &str) -> Vec<IpAddr> {
+        Vec::new()
+    }
+    /// The domains that single words are completed with now.
+    fn search_domains(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Ask these name servers for the addresses of `host`. The filter must be
+    /// able to tell the question from everybody else's.
+    fn resolve(&self, host: &str, servers: &[IpAddr]) -> Result<Vec<IpAddr>> {
+        dns::lookup(host, servers, |_| Ok(()))
+    }
+    /// The networks the computer's interfaces are in, with the interface.
+    fn local_networks(&self) -> Result<Vec<(IpNet, String)>>;
+    /// Where else private traffic goes on this computer, `tunnel` aside.
+    fn neighbors(&self, _tunnel: &str) -> Result<Neighbors> {
+        Ok(Neighbors::default())
+    }
+    /// Install the packet filter, or replace it, in one step. It stays when this
+    /// process ends.
+    fn set_firewall(&mut self, firewall: &Firewall) -> Result<()>;
+    /// Whether the filter from `set_firewall` is still there as it was.
+    fn firewall_intact(&self) -> bool;
+    /// Succeeds when there is none.
+    fn remove_firewall(&mut self) -> Result<()>;
 }

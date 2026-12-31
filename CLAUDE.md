@@ -15,7 +15,7 @@ cargo build --release
 cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings          # Windows: compiles only
 tests/integration.sh                          # root; all groups in parallel, about 30 s
-tests/integration.sh network                  # one group: basics, package, pause, network, crash, attacks, old, ipv6, wireguard
+tests/integration.sh network                  # one group: basics, package, pause, network, crash, blocked, filter, attacks, old, ipv6, wireguard
 scripts/build-engine-windows.sh                # ovpn3-engine.exe with MinGW
 tests/windows-engine/run.sh                    # root; runs it under Wine with a stand-in for wintun.dll
 packaging/linux/build-deb.sh                  # dist/vpnsuite_*.deb
@@ -26,9 +26,9 @@ KERNEL_DIR=... tests/vm.sh tests/integration.sh wireguard                       
 KERNEL_DIR=... PREPARE=tests/package-prepare.sh tests/vm.sh --systemd tests/package.sh       # installed package
 ```
 
-Integration tests need the release binaries and the engine, plus `openvpn`, `iproute2`, `iperf3`, `dnsutils` and `jq`. Each
-group runs in private namespaces and never touches the host's network. If the kernel lacks IPv6 or WireGuard, use
-`tests/vm.sh`; it boots a stock kernel in about 5 s (see its header). Engine build packages: `cmake ninja-build g++
+Integration tests need the release binaries and the engine, plus `openvpn`, `iproute2`, `nftables`, `iperf3`, `dnsutils` and
+`jq`. Each group runs in private namespaces and never touches the host's network. If the kernel lacks IPv6 or WireGuard,
+use `tests/vm.sh`; it boots a stock kernel in about 5 s (see its header). Engine build packages: `cmake ninja-build g++
 libasio-dev libssl-dev liblz4-dev libxxhash-dev libjsoncpp-dev`. Rust 1.95 or newer.
 
 `scripts/ci.sh` runs the whole CI locally, `scripts/ci.sh quick` the part without packaging and end-to-end tests. Security
@@ -45,7 +45,9 @@ with its reason. A scanner that covered nothing must fail, never pass.
   load code or run a command must not be added. WireGuard `PreUp`/`PostUp`-style hooks are never run.
 - **Secrets stay out of logs, `Debug`, errors, IPC replies and exports.** Wrap them in `protocol::Secret`.
 - **Fail closed.** Only Pause and Disconnect open direct access. A lost connection keeps the tunnel's routes; a session that
-  ends by itself leaves the state Blocked. Every tunnel route has an `Unreachable` one behind it.
+  ends by itself leaves the state Blocked. Every tunnel route has an `Unreachable` one behind it, and a packet filter
+  (nftables table `inet vpnsuite`, Windows filters) holds what routes cannot. Connecting again from Blocked stays
+  blocked.
 - **What a server or profile can influence is hostile**, also as text: pass it through `protocol::printable` before anybody
   reads it, limit its size, and never search it for facts.
 - **Pause never ends the session** and never causes another sign-in.

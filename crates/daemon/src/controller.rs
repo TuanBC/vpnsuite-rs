@@ -9,6 +9,7 @@ use crate::platform::boot_clock;
 use crate::store::{Profile, Store};
 use crate::telemetry::{self, Telemetry};
 use anyhow::{Context, Result, bail};
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,7 +18,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use vpnsuite_backend::{BackendEvent, EventSink, Progress, TunnelSession};
 use vpnsuite_backend_openvpn::{OpenVpn, Options as OpenVpnOptions};
 use vpnsuite_backend_wireguard::{Options as WireGuardOptions, WireGuard};
-use vpnsuite_core_net::{NetManager, NetworkChange, SystemBackend, TunnelConfig};
+use vpnsuite_core_net::{Backend, Helper, Intrusion, IpNet, NetManager, NetworkChange, TunnelConfig, is_local};
 use vpnsuite_protocol::{
     Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_PAUSE_SECS, PROTOCOL_VERSION,
     ProfileInfo, Reply, SessionDetails, Severity, State, Status, printable,
@@ -64,6 +65,13 @@ struct Session {
     stopping: Option<Instant>,
     /// The user wants it to end, so unprotected traffic is fine afterwards.
     wanted: bool,
+    /// Started while traffic was blocked, so however it ends, traffic stays
+    /// blocked unless the user asks otherwise.
+    held: bool,
+    /// Server addresses that the profile states itself.
+    literals: Vec<IpAddr>,
+    /// Routes past the tunnel that have been reported.
+    intrusions: Vec<Intrusion>,
     next_network_check: Instant,
 }
 
@@ -73,10 +81,42 @@ pub struct Programs {
     pub wireguard: WireGuardOptions,
 }
 
-pub struct Controller {
-    net: NetManager<SystemBackend>,
+/// Starts sessions. Tests replace it.
+pub trait Tunnels: Send {
+    fn start(&self, profile: Profile, credentials: &Credentials, events: EventSink) -> Result<Box<dyn TunnelSession>>;
+    /// What tells the programs that speak to the servers apart from others.
+    fn helper(&self, profile: &Profile) -> Helper;
+}
+
+impl Tunnels for Programs {
+    #[cfg(unix)]
+    fn helper(&self, profile: &Profile) -> Helper {
+        let uid = match profile {
+            Profile::OpenVpn(_) => self.openvpn.uid,
+            Profile::WireGuard(_) => self.wireguard.account.uid,
+        };
+        Helper { uid: Some(uid), program: None }
+    }
+
+    #[cfg(windows)]
+    fn helper(&self, profile: &Profile) -> Helper {
+        // WireGuard's packets are sent by its driver, not by a program.
+        let program = matches!(profile, Profile::OpenVpn(_)).then(|| self.openvpn.program.clone());
+        Helper { uid: None, program }
+    }
+
+    fn start(&self, profile: Profile, credentials: &Credentials, events: EventSink) -> Result<Box<dyn TunnelSession>> {
+        Ok(match profile {
+            Profile::OpenVpn(profile) => Box::new(OpenVpn::start(&self.openvpn, &profile, credentials, events)?),
+            Profile::WireGuard(config) => Box::new(WireGuard::start(config, self.wireguard.clone(), events)?),
+        })
+    }
+}
+
+pub struct Controller<B: Backend> {
+    net: NetManager<B>,
     store: Store,
-    programs: Programs,
+    tunnels: Box<dyn Tunnels>,
     dev: String,
     tx: mpsc::UnboundedSender<Msg>,
     events: broadcast::Sender<Event>,
@@ -100,11 +140,11 @@ fn unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
-impl Controller {
+impl<B: Backend> Controller<B> {
     pub fn new(
-        net: NetManager<SystemBackend>,
+        net: NetManager<B>,
         store: Store,
-        programs: Programs,
+        tunnels: Box<dyn Tunnels>,
         dev: String,
         tx: mpsc::UnboundedSender<Msg>,
         events: broadcast::Sender<Event>,
@@ -112,7 +152,7 @@ impl Controller {
         Self {
             net,
             store,
-            programs,
+            tunnels,
             dev,
             tx,
             events,
@@ -200,7 +240,9 @@ impl Controller {
         }
         let Some(s) = &mut self.session else {
             self.next_tick = now + ROLLBACK_RETRY_INTERVAL;
-            if self.blocked.is_none() && self.net.needs_recovery() {
+            if self.blocked.is_some() {
+                self.check_blocked();
+            } else if self.net.needs_recovery() {
                 match self.net.recover() {
                     Ok(_) => self.log(Severity::Info, "Network settings restored"),
                     Err(e) => self.log(Severity::Error, &format!("Cannot restore network settings: {e:#}")),
@@ -223,16 +265,18 @@ impl Controller {
             let sample = self.telemetry.sample(now, unix_ms());
             let _ = self.events.send(Event::Telemetry(sample));
         }
-        if s.pause.as_ref().and_then(|p| p.until).is_some_and(|until| boot_clock() >= until) {
+        let expired = s.pause.as_ref().and_then(|p| p.until).is_some_and(|until| boot_clock() >= until);
+        if expired && s.stopping.is_none() {
             self.log(Severity::Info, "Pause is over");
-            if let Err(e) = self.resume() {
-                self.fail(&format!("Cannot resume: {e:#}"));
-            }
+            let _ = self.resume(); // it says why, and blocks if it cannot
         }
         self.check_network(now);
     }
 
     fn check_network(&mut self, now: Instant) {
+        if self.session.is_some() && self.holding() {
+            self.check_blocked();
+        }
         let Some(s) = &mut self.session else { return };
         if s.connected.is_none() || s.stopping.is_some() || s.next_network_check > now {
             return;
@@ -245,6 +289,23 @@ impl Controller {
                 self.log(Severity::Info, "Network changed, reconnecting");
             }
             Err(e) => self.log(Severity::Warning, &format!("Network check failed: {e:#}")),
+        }
+        self.check_intrusions();
+    }
+
+    /// Say once, in the log and the status, what tries to get past the tunnel.
+    fn check_intrusions(&mut self) {
+        let Ok(found) = self.net.intrusions() else { return };
+        let Some(s) = &mut self.session else { return };
+        if found == s.intrusions {
+            return;
+        }
+        let new: Vec<String> = found.iter().filter(|i| !s.intrusions.contains(i)).map(intrusion).collect();
+        s.details.warnings.retain(|w| w == NO_NAME_SERVER);
+        s.details.warnings.extend(found.iter().map(intrusion));
+        s.intrusions = found;
+        for message in new {
+            self.log(Severity::Warning, &message);
         }
     }
 
@@ -303,8 +364,17 @@ impl Controller {
         if info.needs_credentials && credentials.username.is_empty() {
             bail!("this profile needs a username and password");
         }
-        self.blocked = None;
-        self.net.recover().context("cannot clean up after the previous session")?;
+        // Only Pause and Disconnect open direct access, so a new attempt from
+        // Blocked keeps traffic held until its tunnel carries it.
+        let held = self.blocked.take();
+        let ready = match held {
+            Some(_) => self.net.release_previous(),
+            None => self.net.recover().map(drop),
+        };
+        if let Err(e) = ready {
+            self.blocked = held;
+            return Err(e.context("cannot clean up after the previous session"));
+        }
 
         self.last_error = None;
         self.auth_failed = false;
@@ -322,12 +392,27 @@ impl Controller {
             }
             let _ = tx.send(Msg::Backend { session: id, event });
         });
-        let backend: Box<dyn TunnelSession> = match profile {
-            Profile::OpenVpn(profile) => {
-                Box::new(OpenVpn::start(&self.programs.openvpn, &profile, &credentials, events)?)
+        let servers = servers(&profile);
+        let mut profile = profile;
+        if held.is_some()
+            && let Profile::OpenVpn(openvpn) = &mut profile
+        {
+            // The engine asks the system, whose lookups lead nowhere now.
+            openvpn.use_addresses(&self.look_up(&servers));
+        }
+        let ports = servers.iter().map(|(_, port, tcp)| (*port, *tcp)).collect();
+        self.net.set_server_access(self.tunnels.helper(&profile), ports);
+        let literals = servers.iter().filter_map(|(host, ..)| host.parse().ok()).collect();
+        let backend = match self.tunnels.start(profile, &credentials, events) {
+            Ok(backend) => backend,
+            Err(e) => {
+                self.blocked = held;
+                return Err(e);
             }
-            Profile::WireGuard(config) => Box::new(WireGuard::start(config, self.programs.wireguard.clone(), events)?),
         };
+        if held.is_some() {
+            self.log(Severity::Info, "Traffic stays blocked until the new connection is up");
+        }
         let now = Instant::now();
         self.next_tick = now;
         self.session = Some(Session {
@@ -345,12 +430,36 @@ impl Controller {
             auth_failed: false,
             stopping: None,
             wanted: false,
+            held: held.is_some(),
+            literals,
+            intrusions: Vec::new(),
             next_network_check: now,
         });
         Ok(())
     }
 
     /// End the session, or the blocking after it, and allow normal traffic.
+    /// Look up the names among `servers` while traffic is held.
+    fn look_up(&mut self, servers: &[(String, u16, bool)]) -> HashMap<String, Vec<IpAddr>> {
+        /// A lookup stops every other work for up to a few seconds.
+        const MOST: usize = 4;
+        let names = servers.iter().map(|(host, ..)| host).filter(|host| host.parse::<IpAddr>().is_err());
+        let names: BTreeSet<String> = names.cloned().collect();
+        let mut found = HashMap::new();
+        for name in names.into_iter().take(MOST) {
+            match self.net.lookup(&name) {
+                Ok(addresses) => {
+                    found.insert(name, addresses);
+                }
+                Err(e) => self.log(
+                    Severity::Warning,
+                    &printable(&format!("{e:#}. If this does not connect, disconnect and connect again")),
+                ),
+            }
+        }
+        found
+    }
+
     fn disconnect(&mut self) -> Result<()> {
         if let Some(s) = &mut self.session {
             s.wanted = true;
@@ -389,7 +498,17 @@ impl Controller {
         if dormant && !s.backend.supports_dormant() {
             bail!("only WireGuard connections can stop all traffic while paused");
         }
-        self.net.deactivate().context("cannot restore the normal network")?;
+        if let Err(e) = self.net.deactivate() {
+            // Half paused is neither: put the tunnel back.
+            if s.pause.is_none()
+                && let Some(tunnel) = &s.tunnel
+                && let Err(e) = self.net.reactivate(tunnel)
+            {
+                s.held = true;
+                self.fail(&format!("Cannot restore the tunnel: {e:#}"));
+            }
+            return Err(e.context("cannot restore the normal network"));
+        }
         if dormant != s.pause.as_ref().is_some_and(|p| p.dormant) {
             s.backend.set_dormant(dormant);
         }
@@ -404,12 +523,19 @@ impl Controller {
         Ok(())
     }
 
+    /// Protect traffic again. If that does not work, the session ends and
+    /// traffic stays blocked.
     fn resume(&mut self) -> Result<()> {
         let Some(s) = &mut self.session else { return Ok(()) };
-        if let Some(tunnel) = &s.tunnel {
-            self.net.activate(tunnel)?;
+        let Some(pause) = s.pause.take() else { return Ok(()) };
+        s.held = true; // whatever happens now
+        if let Some(tunnel) = &s.tunnel
+            && let Err(e) = self.net.reactivate(tunnel)
+        {
+            self.fail(&format!("Cannot resume, traffic is blocked: {e:#}"));
+            return Err(e.context("cannot resume, traffic is blocked"));
         }
-        if s.pause.take().is_some_and(|p| p.dormant) {
+        if pause.dormant {
             s.backend.set_dormant(false);
         }
         self.log(Severity::Info, "Resumed: traffic uses the VPN");
@@ -431,8 +557,29 @@ impl Controller {
             BackendEvent::Protect { id, ip } => {
                 let result = self.net.protect(ip);
                 s.backend.ack(id, result.is_ok());
+                // Whoever answers name lookups chooses where the VPN connects to.
+                let surprising = is_local(&ip.into()) && !s.literals.contains(&ip);
                 if let Err(e) = result {
                     self.log(Severity::Warning, &format!("{e:#}"));
+                } else if surprising {
+                    self.log(
+                        Severity::Warning,
+                        &format!("The server's name leads to the private address {ip}: check that this is expected"),
+                    );
+                }
+            }
+            BackendEvent::Resolve { id, host } => {
+                // While nothing is protected, the system can look it up.
+                let answer = self.net.is_protecting().then(|| self.net.lookup(&host));
+                let answer = answer.map(|found| match found {
+                    Ok(addresses) => addresses,
+                    Err(e) => {
+                        self.log(Severity::Warning, &printable(&format!("{e:#}")));
+                        Vec::new()
+                    }
+                });
+                if let Some(s) = &mut self.session {
+                    s.backend.resolved(id, answer);
                 }
             }
             BackendEvent::CreateInterface { id } => {
@@ -451,8 +598,14 @@ impl Controller {
                     Some(_) => self.net.configure_interface(&config),
                     None => self.net.activate(&config),
                 };
+                let warned = !s.details.warnings.is_empty();
                 describe(&mut s.details, &config);
+                s.intrusions.clear(); // to be reported for the new configuration
                 s.tunnel = Some(*config);
+                let warnings = if warned { Vec::new() } else { s.details.warnings.clone() };
+                for warning in warnings {
+                    self.log(Severity::Warning, &warning);
+                }
                 self.answer(id, result);
             }
             BackendEvent::Connected { endpoint, transport, servers } => {
@@ -510,11 +663,35 @@ impl Controller {
         }
         // Anyone on the way to the server can end a session, for example with a
         // wrong certificate. That must not turn protected traffic into open traffic.
-        if !s.wanted && s.connected.is_some() && s.pause.is_none() && self.net.is_protecting() {
+        let keep_blocked = !s.wanted
+            && match &s.pause {
+                // The user opened traffic until further notice.
+                Some(Pause { until: None, .. }) => false,
+                // A timed pause ends in protection, which this session can no longer give.
+                Some(_) => true,
+                None => s.held || s.connected.is_some() && self.net.is_protecting(),
+            };
+        if keep_blocked {
             self.last_error.get_or_insert_with(|| "The VPN connection ended".into());
+            if s.pause.is_some() {
+                self.log(Severity::Error, "The VPN ended during a timed pause: traffic is blocked from now on");
+            }
             self.blocked = Some(s.profile);
-            match self.net.hold() {
-                Ok(()) => self.log(Severity::Warning, "Traffic is blocked until you connect again or disconnect"),
+            let blocked = match &s.tunnel {
+                _ if self.net.is_protecting() => self.net.hold().map(|()| None),
+                Some(tunnel) => self.net.block(tunnel),
+                None => self.net.block_all().map(|()| None),
+            };
+            // The server's exception closes too; nothing needs it any more.
+            let closed = self.net.keep_protected(&[]);
+            match blocked.and_then(|instead| closed.map(|()| instead)) {
+                Ok(instead) => {
+                    if let Some(reason) = instead {
+                        let reason = format!("All traffic is blocked, not only the VPN's networks: {reason:#}");
+                        self.log(Severity::Warning, &printable(&reason));
+                    }
+                    self.log(Severity::Warning, "Traffic is blocked until you connect again or disconnect");
+                }
                 Err(e) => self.log(Severity::Error, &format!("Traffic is blocked, with errors: {e:#}")),
             }
             return;
@@ -576,6 +753,20 @@ impl Controller {
         }
     }
 
+    /// Whether traffic is meant to be refused right now, with no tunnel to carry it.
+    fn holding(&self) -> bool {
+        self.blocked.is_some()
+            || self.session.as_ref().is_some_and(|s| s.held && s.pause.is_none() && !self.net.is_active())
+    }
+
+    /// The refusing routes and the filter must outlast whatever else changes
+    /// the network settings.
+    fn check_blocked(&mut self) {
+        if let Err(e) = self.net.check_blocked() {
+            self.log(Severity::Error, &format!("Cannot keep traffic blocked: {e:#}"));
+        }
+    }
+
     fn leak_check(&self) -> Result<LeakReport> {
         let convert = |e: Option<vpnsuite_core_net::Egress>| match e {
             None => Egress::Tunnel,
@@ -588,7 +779,7 @@ impl Controller {
         let dns: Vec<_> =
             servers.map(|(server, way)| DnsEgress { server: server.to_string(), egress: convert(way) }).collect();
 
-        let mut problems = Vec::new();
+        let mut problems: Vec<String> = self.net.intrusions()?.iter().map(intrusion).collect();
         let full = self.session.as_ref().and_then(|s| s.tunnel.as_ref()).is_some_and(|t| t.full_ipv4);
         if self.net.is_active() && full {
             if let Egress::Direct(dev) = &ipv4 {
@@ -599,10 +790,14 @@ impl Controller {
             }
             for d in &dns {
                 if let Egress::Direct(dev) = &d.egress {
-                    problems.push(format!("DNS queries to {} leave through {dev} instead of the tunnel", d.server));
+                    let server = &d.server;
+                    problems.push(format!(
+                        "DNS queries to {server} would leave through {dev} instead of the tunnel; the firewall \
+                         refuses them"
+                    ));
                 }
             }
-        } else if self.blocked.is_some() {
+        } else if self.holding() {
             if let Egress::Direct(dev) = &ipv4 {
                 problems.push(format!("traffic should be blocked, but leaves through {dev}"));
             }
@@ -618,9 +813,49 @@ impl Controller {
     }
 }
 
+/// Enough to read, and small enough to send with every status.
+fn shown(nets: &[IpNet]) -> Vec<String> {
+    const MOST: usize = 64;
+    let mut list: Vec<String> = nets.iter().take(MOST).map(ToString::to_string).collect();
+    if nets.len() > MOST {
+        list.push(format!("and {} more", nets.len() - MOST));
+    }
+    list
+}
+
+fn intrusion(found: &Intrusion) -> String {
+    let Intrusion { net, dev, claimed } = found;
+    let dev = printable(dev);
+    if *claimed {
+        format!("The network on {dev} claims the public addresses {net} as its own; they are not treated as local")
+    } else {
+        format!("A route to {net} through {dev} goes past the tunnel; the firewall refuses that traffic")
+    }
+}
+
+/// The servers of a profile as (host, port, TCP).
+fn servers(profile: &Profile) -> Vec<(String, u16, bool)> {
+    match profile {
+        Profile::OpenVpn(profile) => profile
+            .remotes()
+            .into_iter()
+            .filter_map(|r| Some((r.host, r.port.parse().ok()?, r.proto.starts_with("tcp"))))
+            .collect(),
+        Profile::WireGuard(config) => {
+            let endpoints = config.peers.iter().filter_map(|p| p.endpoint.as_ref());
+            endpoints.map(|e| (e.host.clone(), e.port, false)).collect()
+        }
+    }
+}
+
+/// A full tunnel refuses name lookups outside itself, so it needs a server inside.
+const NO_NAME_SERVER: &str = "The VPN sent no name server. Name servers on the local network are refused while \
+    connected, so names may not resolve. To choose one, add \"dhcp-option DNS <address>\" (OpenVPN) or \
+    \"DNS = <address>\" (WireGuard) to the profile.";
+
 fn describe(details: &mut SessionDetails, config: &TunnelConfig) {
     let address = |v6: bool| config.addresses.iter().find(|a| a.addr().is_ipv6() == v6).map(ToString::to_string);
-    let mut routes: Vec<String> = config.routes.iter().map(ToString::to_string).collect();
+    let mut routes = shown(&config.routes);
     if config.full_ipv6 {
         routes.insert(0, "::/0".into());
     }
@@ -635,7 +870,11 @@ fn describe(details: &mut SessionDetails, config: &TunnelConfig) {
         dns: config.dns.servers.iter().map(ToString::to_string).collect(),
         search_domains: config.dns.search.iter().chain(&config.dns.split_domains).cloned().collect(),
         mtu: config.mtu,
-        excluded: config.excluded.iter().map(ToString::to_string).collect(),
+        excluded: shown(&config.excluded),
+        warnings: (config.full_ipv4 && config.dns.servers.is_empty())
+            .then(|| NO_NAME_SERVER.into())
+            .into_iter()
+            .collect(),
         full_tunnel: config.full_ipv4,
         ipv6_mode: match config {
             c if c.full_ipv6 => Ipv6Mode::Tunneled,
@@ -646,3 +885,7 @@ fn describe(details: &mut SessionDetails, config: &TunnelConfig) {
         ..std::mem::take(details)
     };
 }
+
+#[cfg(test)]
+#[path = "controller_tests.rs"]
+mod tests;
