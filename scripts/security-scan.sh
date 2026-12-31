@@ -180,6 +180,9 @@ check_shell() {
 # No scanner recognises the vendored OpenVPN 3 Core, so ask the CVE database and
 # upstream directly. The version ranges in the database are unreliable: every ID
 # has to be reviewed by a person and noted in engine/reviewed-cves.txt.
+#
+# The database files the Core under more than one product name, and names none for
+# a CVE it has not analysed yet. So search the descriptions, too.
 check_core() {
     local pinned latest known=0 id
     pinned="$(sed -n 's|^readonly CORE_TAG="release/\(.*\)"|\1|p' scripts/fetch-openvpn3-core.sh)"
@@ -189,13 +192,21 @@ check_core() {
         sleep 6
     done
     [[ -n "$pinned" && -n "$latest" ]] || fail "cannot read the versions of OpenVPN 3 Core"
-    curl -sSf --proto '=https' --retry 5 --retry-delay 6 -m 60 -o "$reports/core-cves.json" \
-        'https://services.nvd.nist.gov/rest/json/cves/2.0?virtualMatchString=cpe:2.3:a:openvpn:openvpn_3'
+    local query ids=""
+    for query in 'keywordSearch=OpenVPN%203%20Core' 'virtualMatchString=cpe:2.3:a:openvpn:openvpn_3'; do
+        curl -sSf --proto '=https' --retry 5 --retry-delay 6 -m 60 -o "$reports/core-cves.json" \
+            "https://services.nvd.nist.gov/rest/json/cves/2.0?$query"
+        # Each search finds some; an empty answer means that it did not work.
+        jq -e '.vulnerabilities | length > 0' "$reports/core-cves.json" >/dev/null ||
+            fail "the CVE database returned nothing for $query"
+        ids+="$(jq -r '.vulnerabilities[].cve.id' "$reports/core-cves.json")"$'\n'
+        sleep 6 # without a key, the database allows five requests in 30 s
+    done
     while read -r id; do
+        [[ -n "$id" ]] || continue
         known=$((known + 1))
         grep -q "^$id " engine/reviewed-cves.txt || fail "$id affects OpenVPN 3 Core and is not reviewed"
-    done < <(jq -r '.vulnerabilities[].cve.id' "$reports/core-cves.json")
-    ((known > 0)) || fail "the CVE database returned nothing"
+    done < <(sort -u <<<"$ids")
     [[ "$pinned" == "$latest" ]] || fail "OpenVPN 3 Core $latest is out, $pinned is pinned"
     echo "OpenVPN 3 Core $pinned is the latest release; $known known CVEs reviewed"
 }
@@ -237,7 +248,8 @@ check_auditable() {
 }
 
 # Bills of materials, which also name the C libraries that no other check sees:
-# OpenSSL and others linked into the Windows engine. Matched by CPE.
+# OpenSSL and others linked into the Windows engine. Matched by CPE, so a wrong
+# name finds nothing: each check plants an old version of the real entry.
 check_sbom() {
     download grype f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538 \
         "$github/anchore/grype/releases/download/v0.122.1/grype_0.122.1_linux_amd64.tar.gz"
@@ -261,6 +273,14 @@ check_sbom() {
 
     for file in "${files[@]}"; do
         jq -e '.components | length > 100' "$file" >/dev/null || fail "$file: not the SBOM of this program"
+        ! jq -e 'any(.components[]; .name == "libfuzzer-sys")' "$file" >/dev/null ||
+            fail "$file lists what only the fuzz targets in fuzz/ use"
+        # OpenVPN 3 Core as this file names it, but in a version with a known hole.
+        jq '.components |= map(select(.name == "openvpn3-core")
+            | (.cpe, .properties[]?.value) |= (split(":") | .[5] = "3.8.0" | join(":"))
+            | .version = "3.8.0" | del(.purl))' "$file" >"$canary"
+        grype "sbom:$canary" -q -o json | jq -e 'any(.matches[]; .vulnerability.id == "CVE-2023-6247")' >/dev/null ||
+            fail "$file: a vulnerability of OpenVPN 3 Core would not be found"
         report="$reports/grype-$(basename "$file")"
         grype "sbom:$file" -q -o json >"$report" || fail "grype could not scan $file"
         jq -e '.matches | length == 0' "$report" >/dev/null || {

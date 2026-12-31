@@ -68,7 +68,9 @@ libraries() {
         esac
         component "$port" "$(vcpkg_version "$port")" "$cpe" "$licence"
     done
-    component openvpn3-core "$core" openvpn:openvpn_3 MPL-2.0
+    # The CVE database files the Core under either name; scanners read both.
+    component openvpn3-core "$core" openvpn:openvpn MPL-2.0 |
+        jq -c --arg cpe "cpe:2.3:a:openvpn:openvpn_3:$core:*:*:*:*:*:*:*" '.properties = [{name: "syft:cpe23", value: $cpe}]'
     local name value
     for name in Wintun:wintun WireGuard:wireguard-nt; do
         value="$(define "${name%:*}Version")"

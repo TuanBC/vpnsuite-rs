@@ -27,17 +27,21 @@ rm -rf "$out"/stage-*
 
 # Trivy lists the Rust crates. OpenVPN 3 Core is built from source and unknown to it,
 # as are the header-only libraries in the engine. The libraries it loads are packages
-# of the system, which the .deb depends on.
+# of the system, which the .deb depends on. fuzz/ has a lock file of its own for
+# programs that do not ship.
 core="$(sed -n 's|^readonly CORE_TAG="release/\(.*\)"|\1|p' scripts/fetch-openvpn3-core.sh)"
 asio="$(dpkg-query -W -f='${Version}' libasio-dev)"
 xxhash="$(dpkg-query -W -f='${Version}' libxxhash-dev)"
-target/tools/trivy fs --quiet --format cyclonedx --skip-dirs target --skip-dirs dist --skip-dirs engine/third_party . |
+target/tools/trivy fs --quiet --format cyclonedx --skip-dirs target --skip-dirs dist --skip-dirs engine/third_party --skip-dirs fuzz . |
     jq --arg core "$core" --arg version "$VPNSUITE_VERSION" --arg asio "$asio" --arg xxhash "$xxhash" '
         def header($name; $version; $licence): {type: "library", name: $name, version: $version,
             "bom-ref": $name, purl: "pkg:deb/ubuntu/\($name)@\($version)", licenses: [{license: {id: $licence}}]};
         .metadata.component.name = "vpnsuite" | .metadata.component.version = $version
         | .components += [{type: "library", name: "openvpn3-core", version: $core, "bom-ref": "openvpn3-core",
-            cpe: "cpe:2.3:a:openvpn:openvpn_3:\($core):*:*:*:*:*:*:*", licenses: [{license: {id: "MPL-2.0"}}]},
+            # The CVE database files the Core under either name; scanners read both.
+            cpe: "cpe:2.3:a:openvpn:openvpn:\($core):*:*:*:*:*:*:*",
+            properties: [{name: "syft:cpe23", value: "cpe:2.3:a:openvpn:openvpn_3:\($core):*:*:*:*:*:*:*"}],
+            licenses: [{license: {id: "MPL-2.0"}}]},
             header("libasio-dev"; $asio; "BSL-1.0"), header("libxxhash-dev"; $xxhash; "BSD-2-Clause")]
     ' >"$out/vpnsuite_${VPNSUITE_VERSION}.cdx.json"
 

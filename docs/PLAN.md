@@ -84,7 +84,8 @@ runs. It found no way to root, no access to root's files and no memory error, bu
 on the way to the server could end a session with a wrong certificate, and traffic went out unprotected. The group `attacks`
 in `tests/integration.sh` repeats these attacks.
 
-Not covered: no scanner recognises the vendored OpenVPN 3 Core; its known CVEs are checked by name, and the weekly run
+Not covered: no scanner reads the version of the vendored OpenVPN 3 Core from the programs. The SBOMs name it, so that
+grype finds its CVEs there, the CVE database is searched for it by name, and the weekly run
 reports a new release, but updating the pin in `scripts/fetch-openvpn3-core.sh` is by hand. Scanners find known patterns; they do not prove that there are no vulnerabilities.
 
 Decisions that differ from the first draft:
