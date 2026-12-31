@@ -226,7 +226,7 @@ fn export(text: String, deliver: impl Fn(ToUi) + Send + 'static) {
     });
 }
 
-fn capitalize(text: &str) -> String {
+pub fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
