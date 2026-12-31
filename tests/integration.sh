@@ -431,6 +431,11 @@ test_filter() {
     check "  a bound socket gets nowhere" equal "$(bound_web)" ""
     check "  nor does the server's address" not may_send 198.51.100.10 1194
     check "  nor a name lookup" not may_send 10.80.1.1 53
+    # As if a forged name lookup had given the address of a web server.
+    sed "s/^remote .*/remote 203.0.113.80 80 tcp-client/" "$lab_dir/profiles/full.ovpn" >"$work/spoofed.ovpn"
+    ctl import "$work/spoofed.ovpn" >/dev/null
+    ctl connect spoofed -u test --password-stdin --no-wait <<<test >/dev/null
+    check "  a wrong server address is not opened to other programs" nothing_leaks 3
     check "  disconnect removes it" ctl disconnect
     check "    exactly" clean
 
@@ -571,6 +576,19 @@ LIST
     (cat "$work/old1490.ovpn"; echo "fragment 1300") >"$work/fragment.ovpn"
     check "fragment: refused at import with the reason" bash -c "ip netns exec ovl-client '$bin/vpnctl' import '$work/fragment.ovpn' 2>&1 | grep -q 'OpenVPN 3 does not support'"
     PROFILE_LINES=()
+
+    # A server that sends no name server: lookups must not go to the local network.
+    evil old1407 1407 'push "redirect-gateway def1"'
+    connect old1407
+    check "no name server from the VPN: the user is told" bash -c "ip netns exec ovl-client '$bin/vpnctl' status | grep -q 'no name server'"
+    check "  and the local network's is refused" not may_send 10.80.1.1 53
+    ctl disconnect >/dev/null
+    (cat "$work/old1407.ovpn"; echo "dhcp-option DNS 203.0.113.53") >"$work/named.ovpn"
+    ctl import "$work/named.ovpn" >/dev/null
+    connect named
+    check "  one named in the profile is used" grep -q "^nameserver 203.0.113.53" <(client cat /etc/resolv.conf)
+    check "    with no warning" not bash -c "ip netns exec ovl-client '$bin/vpnctl' status | grep -q 'no name server'"
+    ctl disconnect >/dev/null
     kill "${evils[@]}" 2>/dev/null
 }
 

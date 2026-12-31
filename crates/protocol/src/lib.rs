@@ -206,6 +206,9 @@ pub struct SessionDetails {
     /// Networks that the server or profile keeps outside the tunnel.
     #[serde(default)]
     pub excluded: Vec<String>,
+    /// What the user should know about this connection's protection.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

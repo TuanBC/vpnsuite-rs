@@ -209,6 +209,9 @@ fn print_status(s: &Status) {
         show("DNS", Some(d.dns.join(", ")));
         show("Routes", Some(d.routes.join(", ")));
         show("Outside", Some(d.excluded.join(", ")));
+        for warning in &d.warnings {
+            show("Warning", Some(warning.clone()));
+        }
     }
     show("Error", s.last_error.clone());
 }

@@ -569,3 +569,34 @@ async fn shutting_down_while_blocked_opens_traffic() {
     assert!(!lab.net.blocked("9.9.9.9") && lab.net.ours().is_empty());
     assert_eq!(lab.net.world().firewall, None);
 }
+
+#[test]
+fn a_full_tunnel_without_a_name_server_warns() {
+    let mut lab = Lab::new();
+    lab.connected();
+    let warnings = |lab: &Lab| lab.c.status().session.unwrap().warnings;
+    assert!(warnings(&lab).is_empty());
+    let silent = TunnelConfig { dns: DnsConfig::default(), ..full() };
+    lab.event(BackendEvent::Tunnel { id: 3, config: Box::new(silent.clone()) });
+    lab.event(BackendEvent::Tunnel { id: 4, config: Box::new(silent) });
+    assert_eq!(warnings(&lab), [NO_NAME_SERVER]);
+    assert_eq!(lab.c.logs.after(0).iter().filter(|l| l.message == NO_NAME_SERVER).count(), 1);
+    // Lookups stay refused outside the tunnel all the same.
+    assert!(lab.net.world().firewall.as_ref().unwrap().block_dns);
+
+    let split = TunnelConfig { full_ipv4: false, dns: DnsConfig::default(), ..full() };
+    lab.event(BackendEvent::Tunnel { id: 5, config: Box::new(split) });
+    assert!(warnings(&lab).is_empty());
+}
+
+#[test]
+fn a_server_name_that_leads_to_a_private_address_warns() {
+    let mut lab = Lab::new();
+    lab.connect().unwrap();
+    let warned = |lab: &Lab| lab.c.logs.after(0).iter().any(|l| l.message.contains("private address"));
+    lab.event(BackendEvent::Protect { id: 1, ip: "5.5.5.5".parse().unwrap() });
+    assert!(!warned(&lab));
+    lab.event(BackendEvent::Protect { id: 2, ip: "192.168.1.66".parse().unwrap() });
+    assert!(warned(&lab));
+    assert_eq!(lab.fakes.get().acks, [(1, true), (2, true)]);
+}

@@ -535,8 +535,13 @@ impl<B: Backend> Controller<B> {
                     Some(_) => self.net.configure_interface(&config),
                     None => self.net.activate(&config),
                 };
+                let warned = !s.details.warnings.is_empty();
                 describe(&mut s.details, &config);
                 s.tunnel = Some(*config);
+                let warnings = if warned { Vec::new() } else { s.details.warnings.clone() };
+                for warning in warnings {
+                    self.log(Severity::Warning, &warning);
+                }
                 self.answer(id, result);
             }
             BackendEvent::Connected { endpoint, transport, servers } => {
@@ -713,7 +718,11 @@ impl<B: Backend> Controller<B> {
             }
             for d in &dns {
                 if let Egress::Direct(dev) = &d.egress {
-                    problems.push(format!("DNS queries to {} leave through {dev} instead of the tunnel", d.server));
+                    let server = &d.server;
+                    problems.push(format!(
+                        "DNS queries to {server} would leave through {dev} instead of the tunnel; the firewall \
+                         refuses them"
+                    ));
                 }
             }
         } else if self.holding() {
@@ -747,6 +756,11 @@ fn servers(profile: &Profile) -> Vec<(String, u16, bool)> {
     }
 }
 
+/// A full tunnel refuses name lookups outside itself, so it needs a server inside.
+const NO_NAME_SERVER: &str = "The VPN sent no name server. Name servers on the local network are refused while \
+    connected, so names may not resolve. To choose one, add \"dhcp-option DNS <address>\" (OpenVPN) or \
+    \"DNS = <address>\" (WireGuard) to the profile.";
+
 fn describe(details: &mut SessionDetails, config: &TunnelConfig) {
     let address = |v6: bool| config.addresses.iter().find(|a| a.addr().is_ipv6() == v6).map(ToString::to_string);
     let mut routes: Vec<String> = config.routes.iter().map(ToString::to_string).collect();
@@ -765,6 +779,10 @@ fn describe(details: &mut SessionDetails, config: &TunnelConfig) {
         search_domains: config.dns.search.iter().chain(&config.dns.split_domains).cloned().collect(),
         mtu: config.mtu,
         excluded: config.excluded.iter().map(ToString::to_string).collect(),
+        warnings: (config.full_ipv4 && config.dns.servers.is_empty())
+            .then(|| NO_NAME_SERVER.into())
+            .into_iter()
+            .collect(),
         full_tunnel: config.full_ipv4,
         ipv6_mode: match config {
             c if c.full_ipv6 => Ipv6Mode::Tunneled,
