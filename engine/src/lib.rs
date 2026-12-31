@@ -400,6 +400,12 @@ fn tunnel_settings(interface: String, c: Capture) -> TunnelSettings {
     }
 }
 
+/// For the fuzz tests in `fuzz/`: read a line as if the engine had written it.
+#[cfg(fuzzing)]
+pub fn fuzz_line(line: &str) {
+    let _ = parse(line);
+}
+
 fn parse(line: &str) -> Vec<Event> {
     match serde_json::from_str(line) {
         Ok(Wire::Log { text }) => log(text),

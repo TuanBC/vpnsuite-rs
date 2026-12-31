@@ -53,6 +53,9 @@ file=scripts/build-tools.sh
 report cargo-auditable "$file" "$(pinned "$file" "^AUDITABLE=$v")" "$(newest_tag rust-secure-code/cargo-auditable "v$v")"
 report cargo-about "$file" "$(pinned "$file" "^ABOUT=$v")" "$(newest_tag EmbarkStudios/cargo-about "$v")"
 
+file=scripts/fuzz.sh
+report cargo-fuzz "$file" "$(pinned "$file" "^FUZZ_VERSION=$v")" "$(newest_tag rust-fuzz/cargo-fuzz "$v")"
+
 # Inno Setup names its tags is-6_7_4. A new major version is a decision, not an update.
 file=.github/workflows/package.yml
 inno="$(pinned "$file" ".*/innosetup-$v\.exe.*")"
