@@ -207,3 +207,37 @@ fn import_notes_tell_warnings_from_success() {
     let (kind, text) = import_notes(&p, &["ignored: up".into()], None);
     assert!(kind == Kind::Warning && text.ends_with("left out: up."), "{text}");
 }
+
+/// The service names no profile once a session is over, unless traffic is held.
+#[tokio::test]
+async fn a_rejected_password_is_not_saved_by_a_later_connection() {
+    let (link, listener) = Link::start();
+    let a = profile("link-rejected", "a");
+    let mut service = Service::accept(&listener, vec![a.clone()]).await;
+    link.sign_in(&a, "wrong");
+    let request = service.request().await;
+    service.reply(request.id, Reply::Ok).await;
+    service.status(State::Connecting, &a.id, false).await;
+    let status = Status { auth_failed: true, ..Default::default() };
+    let event = Event::Status(Box::new(status));
+    write_message(&mut service.writer, &ServerMsg::Event { event }).await.unwrap();
+    service.status(State::Connecting, &a.id, false).await; // say from vpnctl
+    service.status(State::Connected, &a.id, false).await;
+    assert_eq!(saved(&a.id).await, None);
+}
+
+#[tokio::test]
+async fn a_sign_in_that_was_given_up_is_not_saved() {
+    let (link, listener) = Link::start();
+    let a = profile("link-gave-up", "a");
+    let mut service = Service::accept(&listener, vec![a.clone()]).await;
+    link.sign_in(&a, "typed");
+    let request = service.request().await;
+    service.reply(request.id, Reply::Ok).await;
+    service.status(State::Connecting, &a.id, false).await;
+    assert_eq!(saved(&a.id).await, None);
+    let _ = link.tx.send(ToLink::GiveUp);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    service.status(State::Connected, &a.id, false).await;
+    assert_eq!(saved(&a.id).await, None);
+}

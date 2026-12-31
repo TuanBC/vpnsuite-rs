@@ -39,6 +39,8 @@ pub enum ToLink {
         credentials: Credentials,
         remember: bool,
     },
+    /// The sign-in was given up: what was typed for it is not to be saved.
+    GiveUp,
     /// Remove the remembered sign-in, and say so if `announce`.
     Forget {
         id: String,
@@ -194,6 +196,7 @@ async fn run(
                     // Given on the command line, or to a second copy.
                     Some(ToLink::Import(files)) if !files.is_empty() => waiting.extend(files),
                     Some(ToLink::Forget { id, .. }) => drop(keychain::forget(&id).await),
+                    Some(ToLink::GiveUp) => {}
                     Some(_) => deliver(ToUi::Message(Kind::Error, "The VPN service is not running".into())),
                 },
             }
@@ -237,12 +240,12 @@ impl Session {
     /// attempt is over without that.
     fn follow(&mut self, status: &Status, deliver: &Deliver) {
         let Some(pending) = &mut self.pending else { return };
-        if status.profile_id.as_deref() != Some(&pending.profile_id) {
-            return;
-        }
+        // Once a session is over, the service names its profile only if traffic
+        // stays blocked or a question is open.
+        let ours = status.profile_id.as_deref() == Some(&pending.profile_id);
         match status.state {
-            State::Connecting => pending.started = true,
-            State::Connected | State::Paused => {
+            State::Connecting if ours => pending.started = true,
+            State::Connected | State::Paused if ours => {
                 let pending = self.pending.take().expect("just seen");
                 if pending.remember {
                     let deliver = deliver.clone();
@@ -256,10 +259,12 @@ impl Session {
             }
             // With a question, the same attempt goes on once it is answered.
             State::Disconnected | State::Blocked
-                if (pending.started && status.challenge.is_none()) || status.auth_failed =>
+                if (pending.started && status.challenge.is_none()) || (ours && status.auth_failed) =>
             {
                 self.pending = None;
             }
+            // Another profile has the session, so this attempt is over.
+            _ if !ours && pending.started && status.profile_id.is_some() => self.pending = None,
             _ => {}
         }
     }
@@ -398,6 +403,7 @@ async fn session(
                             started: false,
                         });
                     }
+                    ToLink::GiveUp => state.pending = None,
                     ToLink::Forget { id, announce } => {
                         if state.pending.as_ref().is_some_and(|p| p.profile_id == id) {
                             state.pending = None;

@@ -201,6 +201,8 @@ export component AppWindow inherits Window {
     background: Theme.page;
     default-font-size: 14px;
     forward-focus: keys;
+    // A closed dialog takes the focus with it.
+    changed modal => { if !root.modal { keys.focus(); } }
 
     // Ctrl with 1 to 5 changes the view, Ctrl+O imports, Ctrl+Q quits.
     keys := FocusScope {

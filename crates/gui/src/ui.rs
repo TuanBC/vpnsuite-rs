@@ -707,6 +707,7 @@ pub fn wire(window: &AppWindow) {
             if ui.asking == Asking::Waiting && ui.status.state == State::Connecting {
                 ui.send(Command::Cancel);
             }
+            ui.request(ToLink::GiveUp);
             ui.asking = Asking::SignIn;
             let state = ui.state();
             state.set_password(SharedString::new());

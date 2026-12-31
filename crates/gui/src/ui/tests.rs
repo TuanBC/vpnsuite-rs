@@ -1,6 +1,7 @@
 use super::*;
 use crate::settings::Settings;
 use i_slint_backend_testing::ElementHandle;
+use std::time::Duration;
 use slint::platform::{Key, WindowEvent};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -113,7 +114,7 @@ fn the_sign_in_dialog_forgets_secrets_and_escape_closes_it() {
     update(ask());
     press(&window, Key::Escape);
     assert_eq!((state.get_password().as_str(), state.get_asking()), ("", false));
-    assert!(sent(&mut rx).is_empty());
+    assert!(matches!(sent(&mut rx)[..], [ToLink::GiveUp]), "nothing but giving up");
 }
 
 #[test]
@@ -132,7 +133,7 @@ fn keys_do_not_reach_what_is_behind_a_dialog() {
         }
         press(&window, " ");
     }
-    let behind = sent(&mut rx).into_iter().filter(|r| !matches!(r, ToLink::SignIn { .. })).count();
+    let behind = sent(&mut rx).into_iter().filter(|r| !matches!(r, ToLink::SignIn { .. } | ToLink::GiveUp)).count();
     assert_eq!(behind, 0);
     assert_eq!(window.get_view(), 0);
 }
@@ -268,4 +269,23 @@ fn leak_reports_do_not_call_an_open_connection_safe() {
     report.problems.push("something leaks".into());
     let (summary, lines, bad) = leak_text(&report, State::Connected);
     assert!(bad && summary == "1 problem found." && lines.starts_with("Problem: Something leaks"), "{lines}");
+}
+
+#[test]
+fn shortcuts_work_again_after_the_sign_in_dialog() {
+    let (window, _rx) = lab(Settings::default());
+    snapshot(vec![profile("a", "work", true)], Status::default());
+    let control = |key: &str| {
+        window.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+        press(&window, key);
+        window.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+    };
+    control("2");
+    assert_eq!(window.get_view(), 1);
+    update(ToUi::AskCredentials { profile: profile("a", "work", true), known: Box::default(), question: None });
+    press(&window, Key::Escape);
+    assert!(!window.global::<AppState>().get_asking(), "Escape closes it");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20)); // change handlers run
+    control("3");
+    assert_eq!(window.get_view(), 2);
 }
