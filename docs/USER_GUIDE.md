@@ -127,8 +127,10 @@ remembered.
 If the profile asks for a code (`static-challenge`), or the server asks for one while you sign in, the app shows its
 question and `vpnctl connect` prompts for the answer. With `vpnctl connect --password-stdin`, give one line each, as needed:
 the password, the code, the key passphrase, and then codes the server asks for. If a server is waiting for an answer and no
-program is asking for it, `vpnctl status` shows the question and `vpnctl respond` answers it. Codes were tried by hand on
-Linux with an OpenVPN 2.6 server only. Signing in with a browser is not supported.
+program is asking for it, `vpnctl status` shows the question and `vpnctl respond` answers it. **Cancel** in the app's
+dialog ends an attempt that has not connected yet; if you were **Blocked**, you stay Blocked. While reconnecting, it only
+closes the dialog, and **Answer the VPN's question** opens it again. Codes were tried by hand on Linux with an OpenVPN 2.6
+server only. Signing in with a browser is not supported.
 
 - **Paused:** your traffic is **not** protected. You stay signed in, so resuming needs no password. A timed pause resumes by
   itself; the longest is 24 hours. If the VPN ends during a timed pause, or cannot resume, you are **Blocked**. If it ends

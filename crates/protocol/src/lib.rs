@@ -104,6 +104,10 @@ pub enum Command {
         credentials: Credentials,
     },
     Disconnect,
+    /// Give up a connection that is still being set up, such as when its
+    /// question is not answered. Unlike [`Command::Disconnect`], it never opens
+    /// traffic that is held: from [`State::Blocked`], it ends there again.
+    Cancel,
     /// Answer [`Status::challenge`] while the session that asked is running. If
     /// it has ended, connect again with [`Credentials::response`].
     Respond {
@@ -352,6 +356,7 @@ mod tests {
                 },
             },
             Command::Respond { response: Secret("123456".into()) },
+            Command::Cancel,
         ] {
             let json = serde_json::to_string(&Request { id: 7, command }).unwrap();
             assert!(!json.contains('\n'));

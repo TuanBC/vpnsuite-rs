@@ -56,6 +56,9 @@ export global AppState {
     in-out property <bool> log-frozen;
     in property <string> notice;
 
+    // A running session waits for an answer to the server's question
+    in property <bool> question-waiting;
+
     // Sign-in dialog
     in-out property <bool> asking;
     in-out property <ProfileRow> asking-for;
@@ -78,6 +81,7 @@ export global AppState {
     callback connect(ProfileRow);
     callback submit-credentials();
     callback cancel-credentials();
+    callback answer-question();
     callback disconnect();
     callback reconnect();
     callback pause(int); // seconds, 0 for no limit

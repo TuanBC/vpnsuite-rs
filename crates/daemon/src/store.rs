@@ -126,6 +126,10 @@ impl Store {
         self.known.clone()
     }
 
+    pub fn info(&self, id: &str) -> Option<&ProfileInfo> {
+        self.known.iter().find(|p| p.id == id)
+    }
+
     pub fn import(&mut self, name: &str, config: &str) -> Result<(ProfileInfo, Vec<String>)> {
         let name: String = printable(name).chars().take(100).collect();
         let name = name.trim();

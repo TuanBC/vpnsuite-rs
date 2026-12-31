@@ -327,6 +327,7 @@ impl<B: Backend> Controller<B> {
                     bail!("this profile is in use; disconnect first");
                 }
                 self.store.remove(&profile_id)?;
+                self.question.take_if(|q| q.profile_id() == profile_id);
                 self.profiles_changed();
                 Reply::Ok
             }
@@ -336,6 +337,10 @@ impl<B: Backend> Controller<B> {
             }
             Command::Disconnect => {
                 self.disconnect()?;
+                Reply::Ok
+            }
+            Command::Cancel => {
+                self.cancel()?;
                 Reply::Ok
             }
             Command::Respond { response } => {
@@ -488,6 +493,21 @@ impl<B: Backend> Controller<B> {
             self.net.teardown().context("cannot restore all network settings, will retry")?;
             self.log(Severity::Info, "Disconnected");
         }
+        Ok(())
+    }
+
+    /// End an attempt that has not come up. Only Pause and Disconnect open
+    /// direct access, so one that holds traffic ends Blocked.
+    fn cancel(&mut self) -> Result<()> {
+        let Some(s) = self.session.as_mut().filter(|s| s.connected.is_none() && s.stopping.is_none()) else {
+            bail!("not connecting");
+        };
+        if !s.held {
+            return self.disconnect(); // nothing was protected before it
+        }
+        s.error.get_or_insert_with(|| "The sign-in was cancelled".into());
+        self.question = None;
+        self.stop();
         Ok(())
     }
 
@@ -747,8 +767,12 @@ impl<B: Backend> Controller<B> {
             ..Status::default()
         };
         let Some(s) = &self.session else {
-            if let Some(profile) = &self.blocked {
+            // A question that outlived its session says whom to connect again.
+            let asked = self.question.as_ref().and_then(|q| self.store.info(q.profile_id()));
+            if self.blocked.is_some() {
                 status.state = State::Blocked;
+            }
+            if let Some(profile) = self.blocked.as_ref().or(asked) {
                 status.profile_id = Some(profile.id.clone());
                 status.profile_name = Some(profile.name.clone());
             }

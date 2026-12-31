@@ -234,6 +234,10 @@ impl Ui {
         });
         state.set_detail(status.detail.as_str().into());
         state.set_pause_timed(status.pause_remaining_secs.is_some());
+        // Its dialog may have been closed; the session still waits.
+        state.set_question_waiting(
+            status.challenge.is_some() && !matches!(status.state, State::Disconnected | State::Blocked),
+        );
         let profile = self.profiles.iter().find(|p| Some(&p.id) == status.profile_id.as_ref());
         state.set_profile_name(status.profile_name.as_deref().unwrap_or_default().into());
         state.set_profile_kind(profile.map(|p| p.kind.label()).unwrap_or_default().into());
@@ -445,9 +449,10 @@ fn wire(window: &AppWindow) {
     });
     state.on_cancel_credentials(|| {
         with_ui(|ui| {
-            // Without the answer the sign-in cannot go on.
+            // Without the answer the sign-in cannot go on. Traffic that is held
+            // while it does stays held.
             if ui.asking == Asking::Waiting && ui.status.state == State::Connecting {
-                ui.send(Command::Disconnect);
+                ui.send(Command::Cancel);
             }
             ui.asking = Asking::SignIn;
             let state = ui.state();
@@ -455,6 +460,15 @@ fn wire(window: &AppWindow) {
             state.set_passphrase(SharedString::new());
             state.set_code(SharedString::new());
             state.set_asking(false);
+        });
+    });
+    state.on_answer_question(|| {
+        act(|ui| {
+            let status = &ui.status;
+            let profile = ui.profiles.iter().find(|p| Some(&p.id) == status.profile_id.as_ref()).cloned();
+            if let (Some(question), Some(profile)) = (status.challenge.clone(), profile) {
+                ui.ask(&profile, Credentials::default(), "", Asking::Waiting, Some(question));
+            }
         });
     });
     state.on_reconnect(|| {

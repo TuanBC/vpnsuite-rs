@@ -21,6 +21,11 @@ impl Question {
         Self { profile_id: profile_id.to_owned(), challenge: Challenge { text, ..challenge }, cookie }
     }
 
+    /// The profile whose session asked.
+    pub fn profile_id(&self) -> &str {
+        &self.profile_id
+    }
+
     /// Whether the session that asked is waiting for the answer.
     pub fn is_live(&self) -> bool {
         self.cookie.is_none()

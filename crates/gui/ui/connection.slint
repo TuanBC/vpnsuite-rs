@@ -132,6 +132,12 @@ component SessionCard inherits Card {
 
         if AppState.profile-weakness != "": Weakness { text: AppState.profile-weakness; }
 
+        if AppState.question-waiting: ActionButton {
+            text: "Answer the VPN's question";
+            primary: true;
+            clicked => { AppState.answer-question(); }
+        }
+
         if AppState.phase == Phase.blocked: Text {
             text: "The VPN connection ended without you asking for it. Your traffic is blocked, so that nothing gets out unprotected.";
             color: Theme.text;

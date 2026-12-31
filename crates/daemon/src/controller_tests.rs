@@ -486,6 +486,79 @@ fn disconnecting_a_connect_from_blocked_opens_traffic() {
     assert!(lab.net.ours().is_empty());
 }
 
+// The server asks during the sign-in.
+
+fn ask(lab: &mut Lab, cookie: Option<&str>) {
+    let question = vpnsuite_protocol::Challenge { text: "Code".into(), echo: false };
+    let cookie = cookie.map(|c| vpnsuite_protocol::Secret(c.into()));
+    lab.event(BackendEvent::Challenge { question, cookie });
+}
+
+#[test]
+fn cancelling_a_connect_from_blocked_stays_blocked() {
+    let mut lab = Lab::new();
+    lab.blocked();
+    lab.connect().unwrap();
+    ask(&mut lab, None);
+    assert!(lab.c.status().challenge.is_some());
+    lab.command(Command::Cancel).unwrap();
+    assert!(!lab.open(), "opened by cancelling");
+    assert_eq!(lab.fakes.get().stopped, 1);
+    assert!(lab.command(Command::Cancel).is_err(), "it is stopping already");
+    lab.exit(None);
+    assert!(!lab.open() && lab.state() == State::Blocked);
+    let status = lab.c.status();
+    assert!(status.challenge.is_none());
+    assert_eq!(status.last_error.as_deref(), Some("The sign-in was cancelled"));
+}
+
+#[test]
+fn cancelling_a_first_connect_leaves_the_network_as_it_was() {
+    let mut lab = Lab::new();
+    lab.connect().unwrap();
+    ask(&mut lab, None);
+    lab.command(Command::Cancel).unwrap();
+    lab.exit(None);
+    assert!(lab.open() && lab.state() == State::Disconnected);
+    assert!(lab.net.ours().is_empty() && lab.c.status().last_error.is_none());
+}
+
+#[test]
+fn only_a_connect_can_be_cancelled() {
+    let mut lab = Lab::new();
+    assert!(lab.command(Command::Cancel).is_err());
+    lab.connected();
+    assert!(lab.command(Command::Cancel).is_err());
+    lab.event(BackendEvent::Progress(Progress::Retrying));
+    assert!(lab.command(Command::Cancel).is_err());
+    lab.command(pause(None)).unwrap();
+    assert!(lab.command(Command::Cancel).is_err());
+    assert_eq!(lab.fakes.get().stopped, 0);
+    lab.command(Command::Disconnect).unwrap();
+    lab.exit(None);
+    lab.blocked();
+    assert!(lab.command(Command::Cancel).is_err(), "there is nothing to cancel");
+    assert!(!lab.open() && lab.state() == State::Blocked);
+}
+
+// A window that opens later must learn whom the question was for.
+#[test]
+fn a_question_that_ended_the_session_names_its_profile() {
+    let mut lab = Lab::new();
+    lab.connect().unwrap();
+    ask(&mut lab, Some("CRV1:c"));
+    lab.exit(None);
+    let status = lab.c.status();
+    assert_eq!(status.state, State::Disconnected);
+    assert!(status.challenge.is_some());
+    assert_eq!(status.profile_id.as_ref(), Some(&lab.profile));
+    assert_eq!(status.profile_name.as_deref(), Some("office"));
+    // And nobody is asked about a profile that is gone.
+    lab.command(Command::RemoveProfile { profile_id: lab.profile.clone() }).unwrap();
+    let status = lab.c.status();
+    assert!(status.challenge.is_none() && status.profile_id.is_none());
+}
+
 // A timed pause is a promise of protection afterwards.
 
 #[test]
