@@ -26,9 +26,20 @@ pub const MAX_PAUSE_SECS: u64 = 24 * 60 * 60;
 /// codes (C0 and C1), and invisible or direction-changing ones. For everything
 /// that a server or profile can influence and a person will read.
 pub fn printable(text: &str) -> String {
-    let disguise =
-        |c: char| matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
-    text.chars().filter(|c| !c.is_control() && !disguise(*c)).collect()
+    text.chars().filter(|c| !c.is_control() && !disguises(*c)).collect()
+}
+
+/// Unicode's format characters (category Cf, as of Unicode 16), the line and
+/// paragraph separators, and letters that show as nothing.
+fn disguises(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{890}'..='\u{891}'
+        | '\u{8e2}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
+        | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        // Tags, which can carry a whole hidden text, and the rest of that invisible block.
+        | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// A string that is wiped on drop and never shown by `Debug`.
@@ -331,6 +342,12 @@ mod tests {
     #[test]
     fn untrusted_text_is_defused() {
         assert_eq!(printable("a\x1b[31m\u{9b}b\u{202e}c\r\n\u{200b}é"), "a[31mbcé");
+        // Arabic letter mark, soft hyphen, Mongolian vowel separator, tags, fillers.
+        for hidden in ['\u{61c}', '\u{ad}', '\u{180e}', '\u{e0001}', '\u{e0041}', '\u{e007f}', '\u{3164}', '\u{2066}'] {
+            assert_eq!(printable(&format!("a{hidden}b")), "ab", "{hidden:?}");
+        }
+        // Ordinary text of other scripts stays.
+        assert_eq!(printable("Zürich 東京 العربية 🔒"), "Zürich 東京 العربية 🔒");
     }
 
     #[test]
