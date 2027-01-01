@@ -249,3 +249,16 @@ async fn a_sign_in_that_was_given_up_is_not_saved() {
     service.status(State::Connected, &a.id, false).await;
     assert_eq!(saved(&a.id).await, None);
 }
+
+#[test]
+fn a_remembered_sign_in_is_not_sent_where_more_is_needed_than_it_holds() {
+    let saved = Credentials { username: "u".into(), password: Secret("p".into()), ..Default::default() };
+    let mut asks = profile("a", "work");
+    assert!(enough(&asks, &saved));
+    // The settings or the file changed since: sending it again would only fail.
+    asks.sign_in_proxy = Some("proxy:3128".into());
+    assert!(!enough(&asks, &saved));
+    assert!(enough(&asks, &Credentials { proxy_username: "x".into(), ..saved.clone() }));
+    asks.sign_in_proxy = None;
+    assert!(!enough(&asks, &Credentials::default()));
+}

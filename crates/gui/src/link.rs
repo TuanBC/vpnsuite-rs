@@ -396,8 +396,7 @@ async fn session(
                         let (tx, deliver) = (tx.clone(), deliver.clone());
                         tokio::spawn(async move {
                             match keychain::load(&profile.id).await {
-                                // A one-time code has to be asked for every time.
-                                Ok(Some(credentials)) if profile.static_challenge.is_none() => {
+                                Ok(Some(credentials)) if enough(&profile, &credentials) => {
                                     let command = Command::Connect { profile_id: profile.id, credentials, retry };
                                     let _ = tx.send(ToLink::Command(command));
                                 }
@@ -561,6 +560,15 @@ fn import(files: Vec<PathBuf>, tx: Sender, deliver: Deliver) {
             }
         }
     });
+}
+
+/// Whether a remembered sign-in can be sent without asking. The profile may ask
+/// for more than when it was saved, after a change of its settings or file.
+fn enough(profile: &ProfileInfo, saved: &Credentials) -> bool {
+    // A one-time code has to be asked for every time.
+    profile.static_challenge.is_none()
+        && (!profile.needs_credentials || !saved.username.is_empty())
+        && (profile.sign_in_proxy.is_none() || !saved.proxy_username.is_empty())
 }
 
 fn replace(profile_id: String, tx: Sender, deliver: Deliver) {
