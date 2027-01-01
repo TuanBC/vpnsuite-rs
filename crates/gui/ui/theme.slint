@@ -135,6 +135,8 @@ export component IconButton inherits Rectangle {
     in property <bool> enabled: true;
     callback clicked;
 
+    public function take-focus() { focus.focus(); }
+
     width: 36px;
     height: 36px;
     border-radius: 18px;

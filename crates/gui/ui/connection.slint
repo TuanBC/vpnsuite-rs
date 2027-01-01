@@ -112,7 +112,7 @@ component CustomPause inherits VerticalLayout {
         spacing: 8px;
         field := LineEdit {
             horizontal-stretch: 1;
-            placeholder-text: "Other length, e.g. 45 or 2h";
+            placeholder-text: "Other, e.g. 45 or 2h";
             accessible-label: "Pause length: minutes, or hours such as 2h";
             accepted => { AppState.pause-custom(self.text); }
         }
@@ -273,6 +273,11 @@ component ProfileCard inherits Card {
     private property <int> mode;
     private property <bool> signs-in: root.profile.needs-credentials || root.profile.needs-passphrase;
 
+    function close() {
+        more.take-focus();
+        root.mode = 0;
+    }
+
     VerticalLayout {
         padding: 14px;
         spacing: 10px;
@@ -293,7 +298,7 @@ component ProfileCard inherits Card {
             }
             VerticalLayout {
                 alignment: center;
-                IconButton {
+                more := IconButton {
                     icon: Icons.more;
                     label: "Options for " + root.profile.name;
                     clicked => { root.mode = root.mode == 0 ? 1 : 0; }
@@ -316,36 +321,51 @@ component ProfileCard inherits Card {
             if root.signs-in: ActionButton {
                 text: "Forget saved sign-in";
                 height: 34px;
-                clicked => { root.mode = 0; AppState.forget-sign-in(root.profile); }
+                clicked => { AppState.forget-sign-in(root.profile); root.close(); }
             }
             ActionButton { text: "Delete"; height: 34px; clicked => { root.mode = 3; } }
         }
-        if root.mode == 2: VerticalLayout {
-            spacing: 8px;
-            LineEdit {
-                text <=> AppState.rename-text;
-                accessible-label: "New name for " + root.profile.name;
-                init => { self.focus(); }
-                accepted => { root.mode = 0; AppState.rename(root.profile, self.text); }
+        // Escape leaves both, and the focus goes back to where they came from.
+        if root.mode == 2: FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.Escape { root.close(); return accept; }
+                reject
             }
-            HorizontalLayout {
+            VerticalLayout {
                 spacing: 8px;
-                ActionButton { text: "Cancel"; height: 34px; horizontal-stretch: 1; clicked => { root.mode = 0; } }
-                ActionButton {
-                    text: "Save";
-                    height: 34px;
-                    primary: true;
-                    horizontal-stretch: 1;
-                    enabled: AppState.rename-text != "";
-                    clicked => { root.mode = 0; AppState.rename(root.profile, AppState.rename-text); }
+                LineEdit {
+                    text <=> AppState.rename-text;
+                    accessible-label: "New name for " + root.profile.name;
+                    // Typing replaces the old name.
+                    init => { self.focus(); self.select-all(); }
+                    accepted => { AppState.rename(root.profile, self.text); root.close(); }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ActionButton { text: "Cancel"; height: 34px; horizontal-stretch: 1; clicked => { root.close(); } }
+                    ActionButton {
+                        text: "Save";
+                        height: 34px;
+                        primary: true;
+                        horizontal-stretch: 1;
+                        enabled: AppState.rename-text != "";
+                        clicked => { AppState.rename(root.profile, AppState.rename-text); root.close(); }
+                    }
                 }
             }
         }
-        if root.mode == 3: HorizontalLayout {
-            spacing: 8px;
-            Text { text: "Delete this profile?"; color: Theme.text; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
-            ActionButton { text: "Keep"; height: 34px; clicked => { root.mode = 0; } }
-            ActionButton { text: "Delete"; height: 34px; primary: true; clicked => { root.mode = 0; AppState.remove(root.profile); } }
+        if root.mode == 3: FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.Escape { root.close(); return accept; }
+                reject
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: "Delete this profile?"; color: Theme.text; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
+                // The safe answer has the focus.
+                ActionButton { text: "Keep"; height: 34px; init => { self.take-focus(); } clicked => { root.close(); } }
+                ActionButton { text: "Delete"; height: 34px; primary: true; clicked => { root.mode = 0; AppState.remove(root.profile); } }
+            }
         }
     }
 }
@@ -357,78 +377,83 @@ export component ConnectionView inherits VerticalLayout {
 
     HorizontalLayout { alignment: center; StatusPill { } }
 
-    if !AppState.service-available: Card {
-        VerticalLayout {
-            padding: 18px;
-            spacing: 8px;
-            Text { text: AppState.service-title; color: Theme.text; font-size: 16px; font-weight: 600; wrap: word-wrap; }
-            Selectable { text: AppState.service-message; color: Theme.text-soft; accessible-label: AppState.service-message; }
-            ActionButton { text: "Try again now"; height: 36px; clicked => { AppState.retry-service(); } }
-        }
-    }
+    // Everything between the status and the import button scrolls, so that
+    // nothing is out of reach in a small window.
+    // A new message is at the top: show it, wherever the view was.
+    property <string> error: AppState.error;
+    changed error => { if self.error != "" { scroll.content-y = 0px; } }
 
-    if AppState.error != "": banner := Card {
-        property <color> tint: AppState.error-kind == 2 ? Theme.good : AppState.error-kind == 1 ? Theme.warning : Theme.critical;
-        border-color: self.tint;
-        VerticalLayout {
-            padding: 12px;
-            spacing: 8px;
-            HorizontalLayout {
-                spacing: 10px;
-                VerticalLayout {
-                    alignment: center;
-                    Icon { source: AppState.error-kind == 2 ? Icons.info : Icons.alert; colorize: banner.tint; }
-                }
-                Text {
-                    horizontal-stretch: 1;
-                    text: AppState.error;
-                    color: Theme.text;
-                    font-size: 13px;
-                    wrap: word-wrap;
-                    vertical-alignment: center;
-                }
-                VerticalLayout {
-                    alignment: center;
-                    IconButton { icon: Icons.close; label: "Dismiss"; clicked => { AppState.dismiss-error(); } }
-                }
-            }
-            if AppState.error-kind == 0: ActionButton {
-                text: "Show the logs";
-                height: 34px;
-                clicked => { root.show-logs(); }
-            }
-        }
-    }
-
-    if AppState.session: SessionCard { }
-
-    if !AppState.session && AppState.service-available && AppState.profiles.length == 0: Card {
-        VerticalLayout {
-            padding: 24px;
-            spacing: 8px;
-            Text { text: "Add your first VPN"; color: Theme.text; font-size: 17px; font-weight: 600; horizontal-alignment: center; }
-            Text {
-                text: "Import the .ovpn or WireGuard .conf file from your VPN provider or administrator.";
-                color: Theme.text-soft;
-                font-size: 13px;
-                wrap: word-wrap;
-                horizontal-alignment: center;
-            }
-        }
-    }
-
-    if !AppState.session && AppState.profiles.length > 0: ScrollView {
+    scroll := ScrollView {
         vertical-stretch: 1;
         horizontal-scrollbar-policy: always-off;
         VerticalLayout {
             alignment: start;
-            spacing: 10px;
-            for profile in AppState.profiles: ProfileCard { profile: profile; }
+            spacing: Theme.gap;
+
+            if !AppState.service-available: Card {
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 8px;
+                    Text { text: AppState.service-title; color: Theme.text; font-size: 16px; font-weight: 600; wrap: word-wrap; }
+                    Selectable { text: AppState.service-message; color: Theme.text-soft; accessible-label: AppState.service-message; }
+                    ActionButton { text: "Try again now"; height: 36px; clicked => { AppState.retry-service(); } }
+                }
+            }
+
+            if AppState.error != "": banner := Card {
+                property <color> tint: AppState.error-kind == 2 ? Theme.good : AppState.error-kind == 1 ? Theme.warning : Theme.critical;
+                border-color: self.tint;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            Icon { source: AppState.error-kind == 2 ? Icons.info : Icons.alert; colorize: banner.tint; }
+                        }
+                        // Selectable: a message may name a file.
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            Selectable { text: AppState.error; accessible-label: AppState.error; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton { icon: Icons.close; label: "Dismiss"; clicked => { AppState.dismiss-error(); } }
+                        }
+                    }
+                    if AppState.error-kind == 0: ActionButton {
+                        text: "Show the logs";
+                        height: 34px;
+                        clicked => { root.show-logs(); }
+                    }
+                }
+            }
+
+            if AppState.session: SessionCard { }
+
+            if !AppState.session && AppState.service-available && AppState.profiles.length == 0: Card {
+                VerticalLayout {
+                    padding: 24px;
+                    spacing: 8px;
+                    Text { text: "Add your first VPN"; color: Theme.text; font-size: 17px; font-weight: 600; horizontal-alignment: center; }
+                    Text {
+                        text: "Import the .ovpn or WireGuard .conf file from your VPN provider or administrator.";
+                        color: Theme.text-soft;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+
+            if !AppState.session && AppState.profiles.length > 0: VerticalLayout {
+                spacing: 10px;
+                for profile in AppState.profiles: ProfileCard { profile: profile; }
+            }
         }
     }
-
-    // Large enough to win over texts, which also like to grow.
-    if AppState.session || AppState.profiles.length == 0: Rectangle { vertical-stretch: 1000; }
 
     if !AppState.session: ActionButton {
         text: "Import profile";

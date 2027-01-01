@@ -1,4 +1,4 @@
-import { AboutSlint, CheckBox, LineEdit, Palette } from "std-widgets.slint";
+import { AboutSlint, CheckBox, LineEdit, Palette, ScrollView } from "std-widgets.slint";
 import { Theme, Icons, Icon, Card, ActionButton, IconButton } from "theme.slint";
 import { AppState, Phase, ProfileRow, DetailRow, LogRow, TrayProfile } from "state.slint";
 import { SettingsView } from "settings.slint";
@@ -54,6 +54,7 @@ component NavItem inherits Rectangle {
 // Dims the window and blocks clicks behind a centered card. Escape leaves it.
 // What is behind is hidden meanwhile, so that Tab stays in the card.
 component Overlay inherits Rectangle {
+    in property <length> spacing: 12px;
     callback escape();
     background: #000000.with-alpha(0.55);
     TouchArea { }
@@ -62,12 +63,25 @@ component Overlay inherits Rectangle {
             if event.text == Key.Escape { root.escape(); return accept; }
             reject
         }
-        VerticalLayout {
-            alignment: center;
-            padding: 20px;
-            Card { VerticalLayout { padding: 20px; spacing: 12px; @children } }
+        // A card taller than a small window scrolls.
+        ScrollView {
+            horizontal-scrollbar-policy: always-off;
+            VerticalLayout {
+                alignment: center;
+                padding: 20px;
+                Card { VerticalLayout { padding: 20px; spacing: root.spacing; @children } }
+            }
         }
     }
+}
+
+// A part of the sign-in card that is not always there, and takes no room then.
+component Part inherits VerticalLayout {
+    in property <bool> shown: true;
+    visible: root.shown;
+    height: root.shown ? self.preferred-height : 0px;
+    spacing: 6px;
+    padding-bottom: root.shown ? 12px : 0px;
 }
 
 component SignIn inherits Overlay {
@@ -81,27 +95,40 @@ component SignIn inherits Overlay {
     }
     function passphrase-first() { key.focus(); }
     function code-first() { code.focus(); }
+    // Enter goes on to the next field that is asked for, then sends.
+    function after-password() {
+        if AppState.asking-for.needs-passphrase { key.focus(); }
+        else { root.next(); }
+    }
     function next() {
         if AppState.asking-code { code.focus(); }
         else { AppState.submit-credentials(); }
     }
 
-    Text { text: "Sign in"; color: Theme.text; font-size: 18px; font-weight: 600; }
-    Text { text: AppState.asking-for.name; color: Theme.text-soft; font-size: 13px; overflow: elide; }
-    if AppState.asking-error != "": HorizontalLayout {
-        spacing: 8px;
-        VerticalLayout { alignment: center; Icon { source: Icons.alert; colorize: Theme.critical; size: 18px; } }
-        Text { horizontal-stretch: 1; text: AppState.asking-error; color: Theme.text; font-size: 13px; wrap: word-wrap; }
+    spacing: 0px;
+
+    Part {
+        spacing: 12px;
+        Text { text: "Sign in"; color: Theme.text; font-size: 18px; font-weight: 600; }
+        Text { text: AppState.asking-for.name; color: Theme.text-soft; font-size: 13px; overflow: elide; }
     }
-    VerticalLayout {
-        visible: AppState.asking-for.needs-credentials && !AppState.code-only;
-        height: self.visible ? self.preferred-height : 0px;
-        spacing: 6px;
+    Part {
+        shown: AppState.asking-error != "";
+        HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout { alignment: center; Icon { source: Icons.alert; colorize: Theme.critical; size: 18px; } }
+            Text { horizontal-stretch: 1; text: AppState.asking-error; color: Theme.text; font-size: 13px; wrap: word-wrap; }
+        }
+    }
+    Part {
+        shown: AppState.asking-for.needs-credentials && !AppState.code-only;
         Text { text: "Username"; color: Theme.text; font-size: 13px; }
         user := LineEdit {
             text <=> AppState.username;
             accessible-label: "Username";
-            accepted => { pass.focus(); }
+            accepted => {
+                if AppState.ask-password { pass.focus(); } else { root.after-password(); }
+            }
         }
         VerticalLayout {
             visible: AppState.ask-password;
@@ -112,14 +139,12 @@ component SignIn inherits Overlay {
                 text <=> AppState.password;
                 input-type: password;
                 accessible-label: "Password";
-                accepted => { root.next(); }
+                accepted => { root.after-password(); }
             }
         }
     }
-    VerticalLayout {
-        visible: AppState.asking-for.needs-passphrase && !AppState.code-only;
-        height: self.visible ? self.preferred-height : 0px;
-        spacing: 6px;
+    Part {
+        shown: AppState.asking-for.needs-passphrase && !AppState.code-only;
         Text { text: "Private key passphrase"; color: Theme.text; font-size: 13px; }
         key := LineEdit {
             text <=> AppState.passphrase;
@@ -128,10 +153,8 @@ component SignIn inherits Overlay {
             accepted => { root.next(); }
         }
     }
-    VerticalLayout {
-        visible: AppState.asking-code;
-        height: self.visible ? self.preferred-height : 0px;
-        spacing: 6px;
+    Part {
+        shown: AppState.asking-code;
         Text { text: "The VPN asks:"; color: Theme.text-soft; font-size: 12px; }
         Text { text: AppState.code-question; color: Theme.text; font-size: 13px; wrap: word-wrap; }
         code := LineEdit {
@@ -141,9 +164,12 @@ component SignIn inherits Overlay {
             accepted => { AppState.submit-credentials(); }
         }
     }
-    if !AppState.code-only && AppState.ask-password: CheckBox {
-        text: "Remember in the system keychain";
-        checked <=> AppState.remember;
+    Part {
+        shown: !AppState.code-only && AppState.ask-password;
+        CheckBox {
+            text: "Remember in the system keychain";
+            checked <=> AppState.remember;
+        }
     }
     HorizontalLayout {
         spacing: 10px;

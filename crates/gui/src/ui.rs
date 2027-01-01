@@ -200,6 +200,11 @@ impl Ui {
     }
 
     fn message(&mut self, kind: Kind, text: &str) {
+        // OpenSSL's words for a wrong passphrase help nobody; the log has them.
+        let text = match kind {
+            Kind::Error if text.to_lowercase().contains("bad decrypt") => "The private key passphrase is wrong.",
+            _ => text,
+        };
         let advice = advice(text).filter(|_| kind == Kind::Error);
         let text = match advice {
             Some(advice) => format!("{}. {advice}", text.trim_end_matches('.')),

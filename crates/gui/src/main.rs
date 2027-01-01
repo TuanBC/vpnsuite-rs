@@ -78,7 +78,8 @@ fn main() -> anyhow::Result<()> {
     // Not at every start: only after the program was not closed properly.
     if let Some((_, file)) = records.and_then(|dir| vpnsuite_protocol::crash::take_new(&dir, "vpn-gui")) {
         let message = format!("VPN Suite closed unexpectedly last time. What happened is in {}", file.display());
-        deliver(ToUi::Message(link::Kind::Error, message));
+        // A warning: the log, which an error offers to show, has nothing on it.
+        deliver(ToUi::Message(link::Kind::Warning, message));
     }
 
     let clock = slint::Timer::default();

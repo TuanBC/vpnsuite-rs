@@ -296,3 +296,151 @@ fn shortcuts_work_again_after_the_sign_in_dialog() {
     control("3");
     assert_eq!(window.get_view(), 2);
 }
+
+/// The smallest window the program allows.
+fn smallest(window: &AppWindow) {
+    window.window().set_size(slint::LogicalSize::new(340., 520.));
+    settle();
+}
+
+/// Let change handlers run, and views finish scrolling.
+fn settle() {
+    for _ in 0..3 {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    }
+}
+
+/// Whether the one control with this name lies wholly in the smallest window,
+/// above the row that changes the view.
+fn in_reach(window: &AppWindow, label: &str) -> bool {
+    // What is scrolled out of sight is not found at all.
+    let Some(element) = ElementHandle::find_by_accessible_label(window, label).next() else { return false };
+    let (at, size) = (element.absolute_position(), element.size());
+    at.x >= 0. && at.x + size.width <= 340. && at.y >= 52. && at.y + size.height <= 520. - 62.
+}
+
+#[test]
+fn the_log_buttons_fit_the_smallest_window() {
+    let (window, _rx) = lab(Settings { view: 3, ..Default::default() });
+    smallest(&window);
+    for label in ["Copy", "Export", "Diagnostics"] {
+        assert!(in_reach(&window, label), "{label}");
+    }
+}
+
+#[test]
+fn tab_scrolls_to_what_the_smallest_window_cuts_off() {
+    let (window, _rx) = lab(Settings::default());
+    smallest(&window);
+    let profiles = (0..8).map(|i| profile(&format!("p{i}"), &format!("vpn{i}"), false)).collect();
+    snapshot(profiles, Status::default());
+    settle();
+    let last = "Connect to vpn7";
+    assert!(!in_reach(&window, last), "the list is longer than the window");
+    // Forward until it is there, then back to the first. Both would take more
+    // presses than this if the view did not follow the focus.
+    let follows = |key: Key, label: &str| {
+        (0..24).any(|_| {
+            press(&window, key);
+            settle();
+            in_reach(&window, label)
+        })
+    };
+    assert!(follows(Key::Tab, last));
+    assert!(follows(Key::Backtab, "Connect to vpn0"));
+}
+
+#[test]
+fn a_blocked_session_with_its_error_can_be_left_in_the_smallest_window() {
+    let (window, mut rx) = lab(Settings::default());
+    smallest(&window);
+    snapshot(vec![profile("a", "work", false)], status(State::Connected, "a"));
+    let error = Some("the VPN engine stopped unexpectedly".into());
+    event(Status { last_error: error, ..status(State::Blocked, "a") });
+    settle();
+    sent(&mut rx);
+    let leave = "Use the normal connection";
+    let there = (0..12).any(|_| {
+        press(&window, Key::Tab);
+        settle();
+        in_reach(&window, leave)
+    });
+    assert!(there);
+}
+
+#[test]
+fn escape_leaves_rename_and_delete_and_the_safe_answer_has_the_focus() {
+    let (window, mut rx) = lab(Settings::default());
+    snapshot(vec![profile("a", "work", false)], Status::default());
+    sent(&mut rx);
+    let click = |label: &str| {
+        ElementHandle::find_by_accessible_label(&window, label).next().expect(label).invoke_accessible_default_action();
+        settle();
+    };
+    click("Options for work");
+    click("Rename");
+    // The old name is selected, so typing replaces it.
+    press(&window, "x");
+    press(&window, Key::Return);
+    settle();
+    let renamed = sent(&mut rx);
+    assert!(matches!(&renamed[..], [ToLink::Command(Command::RenameProfile { name, .. })] if name == "x"));
+    // The focus is back on the menu button.
+    press(&window, " ");
+    settle();
+    click("Rename");
+    press(&window, Key::Escape);
+    settle();
+    assert!(!labelled(&window, "Save") && sent(&mut rx).is_empty());
+    click("Options for work");
+    click("Delete");
+    press(&window, " "); // keeps it
+    settle();
+    assert!(!labelled(&window, "Keep") && sent(&mut rx).is_empty());
+}
+
+#[test]
+fn enter_goes_through_every_field_of_the_sign_in() {
+    let (window, mut rx) = lab(Settings::default());
+    let mut a = profile("a", "work", true);
+    a.needs_key_passphrase = true;
+    snapshot(vec![a.clone()], Status::default());
+    let question = Some(Challenge { text: "Code".into(), echo: true });
+    update(ToUi::AskCredentials { profile: a, known: Box::default(), question: None, saved: false });
+    with_ui(|ui| ui.ask(&ui.profiles[0].clone(), Credentials::default(), "", Asking::SignIn, question)).unwrap();
+    settle();
+    for typed in ["u", "p", "k", "c"] {
+        press(&window, typed);
+        press(&window, Key::Return);
+        settle();
+    }
+    let requests = sent(&mut rx);
+    let [ToLink::SignIn { credentials, .. }] = &requests[..] else { panic!("no sign-in") };
+    let secrets = [&credentials.password, &credentials.key_passphrase].map(|s| s.0.as_str());
+    assert_eq!((credentials.username.as_str(), secrets), ("u", ["p", "k"]));
+    assert_eq!(credentials.response.as_ref().map(|c| c.0.as_str()), Some("c"));
+}
+
+#[test]
+fn a_wrong_passphrase_is_said_in_plain_words() {
+    let (window, _rx) = lab(Settings::default());
+    update(ToUi::Message(Kind::Error, "PKey::parse_pem: error:1C800064:Provider routines::bad decrypt".into()));
+    assert_eq!(window.global::<AppState>().get_error(), "The private key passphrase is wrong.");
+}
+
+#[test]
+fn a_new_message_is_scrolled_into_view() {
+    let (window, _rx) = lab(Settings::default());
+    smallest(&window);
+    snapshot((0..8).map(|i| profile(&format!("p{i}"), &format!("vpn{i}"), false)).collect(), Status::default());
+    settle();
+    let reached = (0..24).any(|_| {
+        press(&window, Key::Tab);
+        settle();
+        in_reach(&window, "Connect to vpn7")
+    });
+    assert!(reached && !in_reach(&window, "Connect to vpn0"));
+    update(ToUi::Message(Kind::Error, "something failed".into()));
+    settle();
+    assert!(in_reach(&window, "Dismiss"));
+}

@@ -6,18 +6,18 @@ export component LogsView inherits VerticalLayout {
     padding: 16px;
     spacing: 10px;
 
+    ComboBox {
+        accessible-label: "Lowest severity to show";
+        model: ["Everything", "Warnings and errors", "Errors only"];
+        current-index: AppState.log-level - 1;
+        selected => { AppState.log-level = self.current-index + 1; AppState.log-level-changed(); }
+    }
+    // A row of their own: beside the list box they did not fit the window.
     HorizontalLayout {
         spacing: 8px;
-        ComboBox {
-            horizontal-stretch: 1;
-            accessible-label: "Lowest severity to show";
-            model: ["Everything", "Warnings and errors", "Errors only"];
-            current-index: AppState.log-level - 1;
-            selected => { AppState.log-level = self.current-index + 1; AppState.log-level-changed(); }
-        }
-        ActionButton { text: "Copy"; height: 34px; clicked => { clipboard.copy(AppState.log-text()); } }
-        ActionButton { text: "Export"; height: 34px; clicked => { AppState.export-logs(); } }
-        ActionButton { text: "Diagnostics"; height: 34px; clicked => { AppState.save-diagnostics(); } }
+        ActionButton { text: "Copy"; height: 34px; horizontal-stretch: 1; clicked => { clipboard.copy(AppState.log-text()); } }
+        ActionButton { text: "Export"; height: 34px; horizontal-stretch: 1; clicked => { AppState.export-logs(); } }
+        ActionButton { text: "Diagnostics"; height: 34px; horizontal-stretch: 1; clicked => { AppState.save-diagnostics(); } }
     }
     clipboard := Clipboard { }
     LineEdit {
@@ -63,21 +63,16 @@ export component LogsView inherits VerticalLayout {
         }
     }
 
-    HorizontalLayout {
-        spacing: 10px;
-        Switch {
-            text: "Freeze the view";
-            checked <=> AppState.log-frozen;
-            toggled => { if !self.checked { list.follow(); } }
-        }
-        Text {
-            horizontal-stretch: 1;
-            text: AppState.notice;
-            color: Theme.text-soft;
-            font-size: 12px;
-            overflow: elide;
-            horizontal-alignment: right;
-            vertical-alignment: center;
-        }
+    Switch {
+        text: "Freeze the view";
+        checked <=> AppState.log-frozen;
+        toggled => { if !self.checked { list.follow(); } }
+    }
+    // What was saved where: the whole path, over as many lines as it takes.
+    if AppState.notice != "": Selectable {
+        text: AppState.notice;
+        color: Theme.text-soft;
+        font-size: 12px;
+        accessible-label: AppState.notice;
     }
 }

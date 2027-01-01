@@ -9,6 +9,8 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 
 - Desktop VPN client for OpenVPN (OpenVPN 3 Core) and WireGuard, with a **Pause** button that keeps the session signed
   in. Graphical program `vpn-gui` and command line `vpnctl`.
+- The app's window can be used at its smallest size: it scrolls where the content is longer, and Rename, Delete and
+  the sign-in work from the keyboard. Looked at on a virtual X display on Linux only.
 - One-time codes: asked for by the profile (`static-challenge`), or by the server while signing in. `vpnctl respond`
   answers a waiting server. Checked by hand on Linux only.
 - Sign-in with a browser (`WEB_AUTH`, `OPEN_URL`, pending authentication): the app shows the server's page and opens it
