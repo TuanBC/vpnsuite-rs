@@ -31,10 +31,12 @@ normal network.
 The service manager starts a killed service again within seconds (on Linux systemd does, on Windows the service's recovery
 settings ask for it), and it then restores the normal network.
 
-Only Linux has end-to-end tests of these states, with OpenVPN and WireGuard servers in network namespaces. On Windows,
+Only Linux has end-to-end tests of all these states, with OpenVPN and WireGuard servers in network namespaces. On Windows,
 `crates/core-net/tests/windows_live.rs` (run by CI, except the full-tunnel test) checks routes, the filters that follow them,
-DNS rules and recovery on a real Windows. The filter rules for the server's address and for name lookups have unit tests
-only and have never run on Windows, and no test runs a VPN session there.
+DNS rules and recovery on a real Windows, and `tests/windows-e2e.ps1` connects and disconnects the installed version with
+OpenVPN and WireGuard test servers: split tunnels over IPv4, once with the local network blocked. Pause, Blocked, full
+tunnels and IPv6 have no end-to-end test there. The filter rule for the server's address is only needed by that run, not
+checked by itself; those for name lookups have unit tests only and have never run on Windows.
 
 Details that matter:
 

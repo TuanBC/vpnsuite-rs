@@ -91,9 +91,10 @@ computer.
   bridged onto the local network is a machine of its own there, and the VPN does not protect it. The same holds for what
   this computer routes back out of the bridge that it came in on.
 - With kernel WireGuard, packets are handled in the kernel.
-- On Windows, the CI's test on a real Windows covers the filters that follow the routes. The rules for the server's address
-  and for name lookups, and the lookup past the tunnel, have unit tests only: they have never run on Windows. No VPN
-  session has been run against a server there.
+- On Windows, the CI's tests on a real Windows cover the filters that follow the routes, and run OpenVPN and WireGuard
+  sessions with test servers: split tunnels over IPv4, once with the local network blocked. That run needs the rule for the
+  server's address, but nothing checks it by itself. The rules for name lookups, and the lookup past the tunnel, have unit
+  tests only: they have never run on Windows. No full tunnel and no IPv6 has been run against a server there.
 - On Windows, traffic forwarded for virtual machines is held by the routes only, so a more specific route can take it
   past the tunnel.
 

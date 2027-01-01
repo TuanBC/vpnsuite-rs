@@ -24,8 +24,8 @@ Both contain:
 For a release candidate `0.2.0-rc.1`, the Linux names say `0.2.0.rc.1` and the Windows names `0.2.0-rc.1`.
 
 A release is only published if every job succeeded, the Windows ones included. Windows is marked experimental because
-the CI installs and runs it but has no VPN server there; what runs a session with a server is the Windows engine under
-Wine. The files are not signed, so Windows warns about an unknown publisher; that takes a code-signing certificate.
+the CI only connects it to test servers on the same machine, with split tunnels over IPv4, and nobody has used it on their
+own computer. The files are not signed, so Windows warns about an unknown publisher; that takes a code-signing certificate.
 
 ## Make a release
 

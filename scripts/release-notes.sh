@@ -37,7 +37,7 @@ real desktop. Take `*_arm64.deb` with `SHA256SUMS-arm64`, or `*.rpm` with `SHA25
 `sudo dnf install ./vpnsuite-*.rpm`.
 
 **Windows 10 (version 2004) or newer, experimental:** the CI tests the installer and the portable version on
-Windows, but not yet with a VPN server. Prefer the installer: in the portable version, the part that talks to VPN
+Windows, and connects the installed one to test servers with split tunnels over IPv4 only. Prefer the installer: in the portable version, the part that talks to VPN
 servers keeps administrator rights. The files are not signed, so Windows warns about an unknown publisher.
 Compare the output of `Get-FileHash` for your download with its line in `SHA256SUMS-windows`.
 

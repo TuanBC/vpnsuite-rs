@@ -1,7 +1,7 @@
 VPN Suite, portable version for Windows 10 (2004 or later) and 11, 64-bit
 =========================================================================
 
-THIS HAS NOT BEEN TRIED WITH A VPN SERVER ON WINDOWS, NOR ON ANYBODY'S OWN COMPUTER.
+THE PORTABLE VERSION HAS NOT BEEN TRIED WITH A VPN SERVER, NOR ON ANYBODY'S OWN COMPUTER.
 Save your work first. If the network does not work
 afterwards, restart Windows; that removes the changes to routes and the firewall. If
 names still cannot be resolved, start and close VPN Suite once more.
