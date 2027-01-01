@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::SystemTime;
 use vpnsuite_backend::Account;
+use vpnsuite_core_net::FWMARK;
 use wireguard_control::{Backend, Device as Info, DeviceUpdate, InterfaceName, Key, PeerConfigBuilder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,12 @@ pub struct Options {
     pub helper: PathBuf,
     pub dev: String,
     pub account: Account,
+}
+
+/// The listen port of the profile, if only root may open it. User space gets it
+/// from `wg-userspace` at its start; later it could not.
+pub fn privileged_port(config: &Config) -> Option<u16> {
+    config.listen_port.filter(|port| (1..1024).contains(port))
 }
 
 /// An address inside the tunnel that an empty packet may be sent to.
@@ -69,8 +76,22 @@ impl Device {
 
     pub fn configure(&self, config: &Config) -> Result<()> {
         let mut update = DeviceUpdate::new().set_private_key(Key(config.private_key.0));
-        if let Some(port) = config.listen_port {
-            update = update.set_listen_port(port);
+        // The daemon's firewall lets only the VPN reach the server, and knows it
+        // by the kernel's mark, or by the account that owns the helper's socket.
+        match self.backend {
+            Backend::Kernel => {
+                update = update.set_fwmark(FWMARK);
+                if let Some(port) = config.listen_port {
+                    update = update.set_listen_port(port);
+                }
+            }
+            // The helper made its first socket before it gave up being root; this
+            // makes it open another. Zero means any port. A port below 1024 is
+            // open already, and marked.
+            Backend::Userspace if privileged_port(config).is_none() => {
+                update = update.set_listen_port(config.listen_port.unwrap_or(0));
+            }
+            Backend::Userspace => {}
         }
         Ok(update.apply(&self.interface, self.backend)?)
     }
@@ -180,6 +201,22 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_ports_of_root_are_opened_by_the_helper() {
+        let mut config = Config::parse(
+            "[Interface]\nPrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nAddress = 10.0.0.2\n\
+             [Peer]\nPublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\nEndpoint = 192.0.2.1:51820",
+        )
+        .unwrap()
+        .0;
+        for (port, expected) in [(None, None), (Some(0), None), (Some(53), Some(53)), (Some(1023), Some(1023))] {
+            config.listen_port = port;
+            assert_eq!(privileged_port(&config), expected, "{port:?}");
+        }
+        config.listen_port = Some(1024);
+        assert_eq!(privileged_port(&config), None);
+    }
 
     #[test]
     fn nudges_stay_inside_the_allowed_networks() {

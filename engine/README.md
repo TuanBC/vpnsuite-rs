@@ -9,7 +9,7 @@ Run [OpenVPN 3 Core](https://github.com/OpenVPN/openvpn3) from Rust, with your p
 - **No `unsafe` in your code**, and no C++ in your build: the library only starts the program `ovpn3-engine`.
 
 **Status: not published, name not final.** Tested on Linux against OpenVPN 2.6 and SoftEther servers. The Windows part
-compiles and was partly run under Wine, but never on Windows.
+is built; a complete session has only run under Wine, never against a server on Windows.
 
 ## Use
 
@@ -19,6 +19,12 @@ client:
 ```bash
 sudo VPN_PASSWORD=... target/debug/examples/connect build/ovpn3-engine office.ovpn alice
 ```
+
+A `<pkcs12>` block in the profile (the bundle in base64) is read by the helper; its passphrase goes in
+`Config::key_passphrase`.
+
+One-time codes work: give the answer to `static-challenge` in `Config::response`, and handle `Event::Challenge` for what the
+server asks (`CRV1` and `CR_TEXT`). With `concat`, append it to the password and set `Config::password_has_code`.
 
 ## Build the program
 
@@ -34,7 +40,7 @@ Install it so that ordinary users cannot change it, because it starts as root.
 
 ## Not supported
 
-Bridged (tap) and static-key profiles, `fragment`, one-time codes, signing in with a browser, external certificate stores,
+Bridged (tap) and static-key profiles, `fragment`, signing in with a browser, external certificate stores,
 and data channel offload.
 
 ## Licence

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Test the installed .deb as a real, sandboxed systemd service. Changes the
-# machine it runs on, so it only runs inside tests/vm.sh:
+# Test the installed .deb as a real, sandboxed systemd service, and upgrading,
+# removing and purging it. Changes the machine it runs on, so it only runs inside
+# tests/vm.sh, which installs the version to upgrade from first:
 #
-#   packaging/linux/build-deb.sh
+#   packaging/linux/build-deb.sh     (or scripts/package.sh)
 #   PREPARE=tests/package-prepare.sh tests/vm.sh --systemd tests/package.sh
 set -uo pipefail
 [[ -n "${IN_VM:-}" ]] || { echo "run this through tests/vm.sh"; exit 2; }
@@ -31,12 +32,47 @@ ip -n ovl-inet addr add 10.90.9.1/24 dev to-host && ip -n ovl-inet link set to-h
 resolvectl dns up0 203.0.113.53
 sleep 1
 
+# Upgrade while connected, from the version that package-prepare.sh installed.
+new="$(cat /root/vpnsuite-new 2>/dev/null)"
+[[ -f "$new" ]] || { echo "package-prepare.sh did not run: see tests/vm.sh"; exit 1; }
+old_version="$(dpkg-query -W -f='${Version}' vpnsuite)"
+new_version="$(dpkg-deb -f "$new" Version)"
+check "the old version runs ($old_version)" systemctl is-active vpnsuite
+cp /run/ovpn-lab/profiles/full.ovpn /tmp/kept.ovpn
+check "  with a profile" vpnctl import /tmp/kept.ovpn
+check "  and connected" bash -c 'echo test | vpnctl connect kept -u test --password-stdin'
+# A published version from before the packet filter has none to keep.
+filtered=0
+nft list table inet vpnsuite >/dev/null 2>&1 && filtered=1
+pid="$(systemctl show -p MainPID --value vpnsuite)"
+check "upgrade to $new_version" dpkg -i "$new"
+check "  the new version is installed" bash -c "[[ \$(dpkg-query -W -f='\${Version}' vpnsuite) == '$new_version' ]]"
+# It protects the traffic, so the upgrade leaves it running.
+check "  the service is not restarted while connected" bash -c "[[ \$(systemctl show -p MainPID --value vpnsuite) == $pid ]]"
+check "  and the tunnel stays" sees '10.8.0.*'
+((filtered)) && check "  and the packet filter" nft list table inet vpnsuite
+check "disconnect" vpnctl disconnect
+check "installing again while disconnected" dpkg -i "$new"
+check "  restarts the service" bash -c "[[ \$(systemctl show -p MainPID --value vpnsuite) != $pid ]]"
+check "  which runs" bash -c 'for i in {1..50}; do vpnctl status 2>/dev/null | grep -q Disconnected && exit; sleep 0.1; done; exit 1'
+check "  the profile is kept" bash -c 'vpnctl profiles | grep -q kept'
+check "  the network is as before" sees 10.90.9.2
+check "  none of our routes are left" bash -c '[[ -z $(ip route show proto 157; ip -6 route show proto 157) ]]'
+
 check "service is active" systemctl is-active vpnsuite
+check "  and starts at boot" systemctl is-enabled vpnsuite
+# From the package: some systems are set up not to unpack documentation.
+notices() {
+    dpkg-deb --fsys-tarfile "$new" | tar -xO ./usr/share/doc/vpnsuite/THIRD-PARTY-NOTICES.gz | gunzip >/tmp/notices &&
+        grep -q "OpenVPN 3 Core" /tmp/notices && grep -q "^Used by:" /tmp/notices
+}
+check "third-party notices are in the package" notices
 check "resolv.conf points at systemd-resolved" bash -c 'readlink /etc/resolv.conf | grep -q stub'
 check "direct access" sees 10.90.9.2
 check "direct DNS" resolves 203.0.113.53
 check "group owns the socket" bash -c '[[ $(stat -c %G:%a /run/vpnsuite/daemon.sock) == vpnsuite:660 ]]'
-useradd -m alice && useradd -m -G vpnsuite bob
+# Empty homes: CI runners keep gigabytes in /etc/skel, more than this machine can hold.
+useradd -m -k /dev/null alice && useradd -m -k /dev/null -G vpnsuite bob
 check "a user outside the group is refused" bash -c '! runuser -u alice -- vpnctl status 2>/dev/null'
 cp /run/ovpn-lab/profiles/full.ovpn /tmp/ && chmod 644 /tmp/full.ovpn
 check "a group member can import" runuser -u bob -- vpnctl import /tmp/full.ovpn
@@ -45,11 +81,22 @@ check "traffic uses the tunnel" sees '10.8.0.*'
 check "DNS uses the tunnel" resolves 10.8.0.1
 check "the engine runs as its own user" bash -c '[[ $(ps -o user= -C ovpn3-engine) == vpnsuite* ]]'
 check "no leaks" vpnctl leak-check
+check "the sandboxed service installed its packet filter" nft list table inet vpnsuite
+pid="$(systemctl show -p MainPID --value vpnsuite)"
+check "installing the package again while connected" dpkg -i "$new"
+check "  does not restart the service" bash -c "[[ \$(systemctl show -p MainPID --value vpnsuite) == $pid ]]"
+check "  and the tunnel stays" sees '10.8.0.*'
+check "  and the packet filter" nft list table inet vpnsuite
 resolvectl domain up0 '~.' # as another VPN would
-check "leak check reports a competing resolver" bash -c 'vpnctl leak-check 2>&1 | grep -q "DNS queries to 203.0.113.53 leave through up0"'
+check "leak check reports a competing resolver" bash -c 'vpnctl leak-check 2>&1 | grep -q "DNS queries to 203.0.113.53 would leave through up0"'
 resolvectl domain up0 ''
+# As an upgrade from a version without the filter finds it: only the status tells.
+nft delete table inet vpnsuite
+check "installing again with only the status to go by" dpkg -i "$new"
+check "  does not restart the service" bash -c "[[ \$(systemctl show -p MainPID --value vpnsuite) == $pid ]]"
 vpnctl pause >/dev/null
 check "pause: direct access" sees 10.90.9.2
+check "  no packet filter" bash -c '! nft list table inet vpnsuite'
 check "  direct DNS" resolves 203.0.113.53
 vpnctl resume >/dev/null
 check "resume: tunnel" sees '10.8.0.*'
@@ -64,9 +111,22 @@ check "  direct access again" sees 10.90.9.2
 check "  direct DNS again" resolves 203.0.113.53
 check "  the interface is gone" bash -c '! ip link show vpnsuite0'
 check "  none of our routes are left" bash -c '[[ -z $(ip route show proto 157; ip -6 route show proto 157) ]]'
+check "  nor the packet filter" bash -c '! nft list table inet vpnsuite'
 check "  profiles are kept" bash -c 'vpnctl profiles | grep -q full'
 check "graphical program starts" bash -c 'xvfb-run -a env SLINT_BACKEND=winit-software timeout 6 vpn-gui; [[ $? == 124 ]]'
-check "package removes cleanly" dpkg --purge vpnsuite
+
+check "WireGuard connects again" vpnctl connect wg
+check "remove while connected" dpkg -r vpnsuite
+check "  service is gone" bash -c '! systemctl is-active vpnsuite'
+check "  programs are gone" bash -c '! command -v vpnctl && [[ ! -e /usr/libexec/vpnsuite/vpn-daemon ]]'
+check "  the network is as before" sees 10.90.9.2
+check "  and DNS" resolves 203.0.113.53
+check "  the interface is gone" bash -c '! ip link show vpnsuite0'
+check "  profiles are kept" test -d /var/lib/vpnsuite
+check "install again" dpkg -i "$new"
+check "  the profiles are still there" bash -c 'for i in {1..50}; do vpnctl profiles 2>/dev/null | grep -q kept && exit; sleep 0.1; done; exit 1'
+check "purge" dpkg --purge vpnsuite
+check "  nothing is left installed" bash -c '[[ -z $(dpkg-query -W -f="\${Status}" vpnsuite 2>/dev/null | grep -v "not-installed") ]]'
 check "  service is gone" bash -c '! systemctl is-active vpnsuite'
 check "  state is gone" test ! -e /var/lib/vpnsuite
 ((failed)) && journalctl -u vpnsuite --no-pager | tail -40

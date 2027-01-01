@@ -6,9 +6,10 @@
 //! directives from [`ALLOWED`], and renders a fresh config with its own quoting.
 
 use base64::Engine as _;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::io::Read as _;
+use std::net::IpAddr;
 use std::path::Path;
 
 /// Directives that only affect the protocol, TLS or pushed network settings.
@@ -28,6 +29,7 @@ const ALLOWED: &[&str] = &[
     "data-ciphers",
     "data-ciphers-fallback",
     "dhcp-option",
+    "dns",
     "explicit-exit-notify",
     "float",
     "hand-window",
@@ -54,6 +56,7 @@ const ALLOWED: &[&str] = &[
     "remote-cert-ku",
     "remote-cert-tls",
     "remote-random",
+    "remote-random-hostname",
     "reneg-bytes",
     "reneg-pkts",
     "reneg-sec",
@@ -71,6 +74,7 @@ const ALLOWED: &[&str] = &[
     "tls-ciphersuites",
     "tls-client",
     "tls-groups",
+    "tls-remote",
     "tls-timeout",
     "tls-version-max",
     "tls-version-min",
@@ -104,8 +108,18 @@ const IGNORED: &[&str] = &[
 ];
 
 /// Material that may appear as an inline `<tag>` block.
-const INLINE: &[&str] =
-    &["ca", "cert", "crl-verify", "extra-certs", "key", "peer-fingerprint", "tls-auth", "tls-crypt", "tls-crypt-v2"];
+const INLINE: &[&str] = &[
+    "ca",
+    "cert",
+    "crl-verify",
+    "extra-certs",
+    "key",
+    "peer-fingerprint",
+    "pkcs12",
+    "tls-auth",
+    "tls-crypt",
+    "tls-crypt-v2",
+];
 
 /// OpenVPN 2 reads config files in 256-byte chunks. A longer line would be
 /// split there, and its tail could be read as a closing tag.
@@ -140,6 +154,59 @@ pub struct Remote {
     pub host: String,
     pub port: String,
     pub proto: String,
+}
+
+/// Why a profile with this directive must not be imported. Leaving it out would
+/// give a connection that checks less than the profile asks for, or one without
+/// the client certificate that it expects.
+fn refusal(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "http-proxy" => "http-proxy is not supported",
+        "socks-proxy" => "socks-proxy is not supported",
+        "secret" => "static-key profiles are not supported",
+        "verify-hash" => {
+            "this profile checks the server with \"verify-hash\", which OpenVPN 3 cannot do; ask for a profile that \
+             uses \"peer-fingerprint\" or \"verify-x509-name\" instead"
+        }
+        "x509-username-field" => {
+            "this profile uses \"x509-username-field\", which OpenVPN 3 does not support, so the server certificate \
+             would not be checked as it asks; ask for a profile without it"
+        }
+        "cryptoapicert" => "certificates from the Windows certificate store are not supported",
+        "pkcs11-id" | "pkcs11-id-management" => "certificates on smart cards and tokens (PKCS#11) are not supported",
+        _ => return None,
+    })
+}
+
+/// The `dns` settings that are used. Others, such as encrypted transport, are
+/// reported as left out. OpenVPN 3 parses the values again.
+fn valid_dns(tokens: &[String]) -> bool {
+    let domain = |d: &String| {
+        !d.is_empty() && d.len() <= 253 && d.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+    };
+    let address = |a: &String| !a.is_empty() && a.chars().all(|c| c.is_ascii_hexdigit() || ".:[]".contains(c));
+    match tokens.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [_, "search-domains", _, ..] => tokens[2..].iter().all(domain),
+        [_, "server", priority, "address", _, ..] => {
+            priority.parse::<i8>().is_ok() && tokens.len() <= 12 && tokens[4..].iter().all(address)
+        }
+        [_, "server", priority, "resolve-domains", _, ..] => {
+            priority.parse::<i8>().is_ok() && tokens[4..].iter().all(domain)
+        }
+        _ => false,
+    }
+}
+
+/// `static-challenge`: ask the user for more than a password, such as a one-time
+/// code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticChallenge {
+    /// What to ask, in the profile's words.
+    pub text: String,
+    /// Whether the answer may be shown while it is typed.
+    pub echo: bool,
+    /// The answer goes right after the password, instead of beside it.
+    pub concat: bool,
 }
 
 /// A profile reduced to directives that are safe for a privileged process.
@@ -259,6 +326,21 @@ fn render_items(items: &[Item]) -> String {
 fn block_content<'a>(tag: &str, lines: impl Iterator<Item = &'a str>) -> Result<Vec<String>, ProfileError> {
     let mut kept = Vec::new();
     let mut inside = false;
+    if tag == "pkcs12" {
+        // The bundle itself, in base64. The engine reads it.
+        let base64 = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=');
+        for line in lines.map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
+            if !line.chars().all(base64) {
+                return err("pkcs12 is damaged");
+            }
+            kept.push(line.to_owned());
+        }
+        // Every bundle is a DER sequence, which begins like this.
+        if !kept.first().is_some_and(|line| line.starts_with('M')) {
+            return err("pkcs12 contains no PKCS#12 bundle");
+        }
+        return Ok(kept);
+    }
     for line in lines.map(str::trim) {
         if tag == "peer-fingerprint" {
             if !line.is_empty() && line.chars().all(|c| c.is_ascii_hexdigit() || c == ':') {
@@ -293,7 +375,7 @@ fn block_content<'a>(tag: &str, lines: impl Iterator<Item = &'a str>) -> Result<
 
 /// Read a file that a profile refers to. The profile may be hostile, so only
 /// ordinary files next to it or below are read, and never more than fits.
-fn read_beside(base_dir: &Path, name: &str) -> Result<String, String> {
+fn read_beside(base_dir: &Path, name: &str) -> Result<Vec<u8>, String> {
     let base = base_dir.canonicalize().map_err(|e| e.to_string())?;
     let path = base.join(name).canonicalize().map_err(|e| e.to_string())?;
     if !path.starts_with(&base) {
@@ -302,14 +384,25 @@ fn read_beside(base_dir: &Path, name: &str) -> Result<String, String> {
     if !path.is_file() {
         return Err("it is not an ordinary file".into());
     }
-    let mut text = String::new();
+    let mut content = Vec::new();
     let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-    let read = file.take(MAX_PROFILE_BYTES as u64 + 1).read_to_string(&mut text);
-    read.map_err(|_| "it is not a text (PEM) file".to_owned())?;
-    if text.len() > MAX_PROFILE_BYTES {
+    file.take(MAX_PROFILE_BYTES as u64 + 1).read_to_end(&mut content).map_err(|e| e.to_string())?;
+    if content.len() > MAX_PROFILE_BYTES {
         return Err("it is too large".into());
     }
-    Ok(text)
+    Ok(content)
+}
+
+/// A file as the lines of its inline block.
+fn inline_lines(tag: &str, content: Vec<u8>) -> Result<Vec<String>, String> {
+    if tag == "pkcs12" {
+        // The one binary file. Base64 lines of the usual length.
+        let text = base64::engine::general_purpose::STANDARD.encode(content);
+        let lines = text.as_bytes().chunks(64).map(|line| String::from_utf8_lossy(line).into_owned());
+        return Ok(lines.collect());
+    }
+    let text = String::from_utf8(content).map_err(|_| "it is not a text (PEM) file".to_owned())?;
+    Ok(text.lines().map(str::to_owned).collect())
 }
 
 /// Replace `ca ca.crt`-style references with inline blocks.
@@ -334,12 +427,14 @@ pub fn inline_external_files(text: &str, base_dir: &Path) -> Result<String, Prof
             out.push(item);
             continue;
         };
-        let content =
-            read_beside(base_dir, file).map_err(|e| ProfileError(format!("{tag}: cannot use {file}: {e}")))?;
+        let lines = read_beside(base_dir, file)
+            .and_then(|content| inline_lines(tag, content))
+            .map_err(|e| ProfileError(format!("{tag}: cannot use {file}: {e}")))?;
         if let Some(direction) = tokens.get(2).filter(|_| tag == "tls-auth") {
             out.push(Item::Directive(vec!["key-direction".into(), direction.clone()]));
         }
-        out.push(Item::Inline { tag: tag.to_owned(), lines: block_content(tag, content.lines())? });
+        let lines = block_content(tag, lines.iter().map(String::as_str))?;
+        out.push(Item::Inline { tag: tag.to_owned(), lines });
     }
     Ok(render_items(&out))
 }
@@ -353,9 +448,27 @@ impl Profile {
         let mut dropped = BTreeSet::<String>::new();
         let keep = |tokens: &[String], dropped: &mut BTreeSet<String>| -> Result<bool, ProfileError> {
             let name = tokens[0].as_str();
+            if let Some(reason) = refusal(name) {
+                return err(reason);
+            }
             match name {
-                "http-proxy" | "socks-proxy" => return err(format!("{name} is not supported")),
-                "secret" => return err("static-key profiles are not supported"),
+                "static-challenge"
+                    if !matches!(&tokens[1..], [text, rest @ ..]
+                        if text.len() <= 256
+                            && rest.first().is_none_or(|echo| echo == "0" || echo == "1")
+                            && rest.get(1).is_none_or(|format| format == "scrv1" || format == "concat")
+                            && rest.len() <= 2) =>
+                {
+                    return err("\"static-challenge\" is invalid");
+                }
+                "tls-remote" if !matches!(&tokens[1..], [server] if !server.is_empty()) => {
+                    return err("\"tls-remote\" needs the name of the server");
+                }
+                "dns" if !valid_dns(tokens) => {
+                    let what = if tokens.get(1).is_some_and(|t| t == "server") { tokens.get(3) } else { tokens.get(1) };
+                    dropped.insert(what.map_or("dns".into(), |w| format!("dns {w}")));
+                    return Ok(false);
+                }
                 "fragment" if tokens.get(1).is_none_or(|size| size != "0") => {
                     return err(
                         "this profile uses \"fragment\", which OpenVPN 3 does not support; ask for a profile without it, \
@@ -400,10 +513,10 @@ impl Profile {
                     let lines = block_content(&tag, lines.iter().map(String::as_str))?;
                     items.push(Item::Inline { tag, lines });
                 }
-                Item::Inline { tag, .. } if tag == "pkcs12" => {
-                    return err("PKCS#12 bundles are not supported; convert the profile to PEM ca, cert and key");
-                }
                 Item::Inline { tag, .. } => {
+                    if let Some(reason) = refusal(&tag) {
+                        return err(reason);
+                    }
                     dropped.insert(tag);
                 }
                 Item::Connection(entries) => {
@@ -419,6 +532,18 @@ impl Profile {
         }
 
         let profile = Self { items };
+        // OpenVPN 3 also accepts a certificate without the Netscape type that this
+        // asks for, so it is left out (not in ALLOWED). Alone it must not be.
+        if dropped.contains("ns-cert-type") && !profile.checks_server() {
+            return err(
+                "this profile checks the server only with \"ns-cert-type\", which OpenVPN 3 cannot do; ask for a profile \
+                 that uses \"remote-cert-tls server\" or \"verify-x509-name\" instead",
+            );
+        }
+        let bundles = profile.items.iter().filter(|i| matches!(i, Item::Inline { tag, .. } if tag == "pkcs12")).count();
+        if bundles > 1 || bundles == 1 && (profile.has_inline("cert") || profile.has_inline("key")) {
+            return err("use either one \"pkcs12\" bundle or \"cert\" and \"key\"");
+        }
         if profile.render().lines().any(|l| l.len() > MAX_LINE) {
             return err(format!("the profile has a line longer than {MAX_LINE} characters"));
         }
@@ -454,6 +579,50 @@ impl Profile {
             ["BF-", "DES", "RC2", "CAST5", "IDEA"].iter().any(|old| c.starts_with(old))
         };
         list.split(':').all(outdated).then_some(list)
+    }
+
+    /// What makes a connection with this profile less safe than usual, each
+    /// completing the sentence "This profile ...". The profile is still used: the
+    /// server it was made for may need these settings.
+    pub fn weaknesses(&self) -> Vec<String> {
+        let ciphers = ["cipher", "data-ciphers", "data-ciphers-fallback", "ncp-ciphers"];
+        let no_cipher = ciphers
+            .iter()
+            .filter_map(|name| self.value(name))
+            .any(|list| list.split(':').any(|c| c.trim_start_matches('?').eq_ignore_ascii_case("none")));
+        let found = [
+            (no_cipher, "allows sending traffic without encryption (cipher none)"),
+            (
+                self.value("auth").is_some_and(|a| a.eq_ignore_ascii_case("none")),
+                "turns off message authentication (auth none)",
+            ),
+            (matches!(self.value("tls-version-min"), Some("1.0" | "1.1")), "allows the outdated TLS 1.0 or 1.1"),
+            (
+                self.value("tls-cert-profile") == Some("insecure"),
+                "accepts certificates with broken signatures (tls-cert-profile insecure)",
+            ),
+            // Without a check of its own, OpenVPN 3 still refuses a certificate
+            // that is marked for something else, but not an unmarked one.
+            (
+                !self.checks_server(),
+                "does not require the server's certificate to be marked for servers, so another certificate of this \
+                 VPN that has no stated purpose could pose as the server",
+            ),
+        ];
+        found.into_iter().filter(|(applies, _)| *applies).map(|(_, text)| text.to_owned()).collect()
+    }
+
+    /// Whether the profile says how to tell the server's certificate from others.
+    fn checks_server(&self) -> bool {
+        let checks = [
+            "peer-fingerprint",
+            "remote-cert-eku",
+            "remote-cert-ku",
+            "remote-cert-tls",
+            "tls-remote",
+            "verify-x509-name",
+        ];
+        checks.iter().any(|name| self.has(name)) || self.has_inline("peer-fingerprint")
     }
 
     pub fn render(&self) -> String {
@@ -506,12 +675,74 @@ impl Profile {
         out
     }
 
+    /// Write addresses where remotes have names, for when the engine cannot
+    /// look the names up itself. A name without a suitable address stays.
+    pub fn use_addresses(&mut self, addresses: &HashMap<String, Vec<IpAddr>>) {
+        /// How many addresses of one name are worth trying.
+        const MOST: usize = 4;
+        let default_proto = self.value("proto").unwrap_or("udp").to_owned();
+        // A protocol may name the address family it wants.
+        let suitable = |remote: &[String], proto: &str| -> Vec<String> {
+            let proto = remote.get(3).map_or(proto, String::as_str);
+            let fits = |ip: &&IpAddr| !(proto.contains('4') && ip.is_ipv6()) && !(proto.contains('6') && ip.is_ipv4());
+            let found = remote.get(1).and_then(|host| addresses.get(host));
+            found.into_iter().flatten().filter(fits).take(MOST).map(ToString::to_string).collect()
+        };
+        let with_host = |tokens: &[String], host: &str| {
+            let mut tokens = tokens.to_vec();
+            tokens[1] = host.to_owned();
+            tokens
+        };
+        let mut items = Vec::new();
+        for item in std::mem::take(&mut self.items) {
+            match item {
+                Item::Directive(t) if t[0] == "remote" => {
+                    let hosts = suitable(&t, &default_proto);
+                    match hosts.as_slice() {
+                        [] => items.push(Item::Directive(t)),
+                        _ => items.extend(hosts.iter().map(|h| Item::Directive(with_host(&t, h)))),
+                    }
+                }
+                // A connection block holds one server, so there is one per address.
+                Item::Connection(entries) => {
+                    let proto = entries.iter().find(|t| t[0] == "proto").and_then(|t| t.get(1));
+                    let proto = proto.unwrap_or(&default_proto);
+                    let remote = entries.iter().position(|t| t[0] == "remote");
+                    let hosts = remote.map(|i| suitable(&entries[i], proto)).unwrap_or_default();
+                    match remote {
+                        Some(i) if !hosts.is_empty() => items.extend(hosts.iter().map(|host| {
+                            let mut block = entries.clone();
+                            block[i] = with_host(&entries[i], host);
+                            Item::Connection(block)
+                        })),
+                        _ => items.push(Item::Connection(entries)),
+                    }
+                }
+                other => items.push(other),
+            }
+        }
+        self.items = items;
+    }
+
     pub fn needs_credentials(&self) -> bool {
         self.has("auth-user-pass")
     }
 
+    /// Only used together with a username and password.
+    pub fn static_challenge(&self) -> Option<StaticChallenge> {
+        let tokens = self.directives().filter(|t| t[0] == "static-challenge").last()?;
+        Some(StaticChallenge {
+            text: tokens.get(1)?.clone(),
+            echo: tokens.get(2).is_some_and(|echo| echo == "1"),
+            concat: tokens.get(3).is_some_and(|format| format == "concat"),
+        })
+    }
+
+    /// A PKCS#12 bundle always counts: only reading it would tell whether its
+    /// passphrase is empty, which can simply be entered.
     pub fn needs_key_passphrase(&self) -> bool {
         self.items.iter().any(|i| match i {
+            Item::Inline { tag, .. } if tag == "pkcs12" => true,
             Item::Inline { tag, lines } if tag == "key" => {
                 lines.iter().any(|l| l.contains("ENCRYPTED PRIVATE KEY") || l.starts_with("Proc-Type: 4,ENCRYPTED"))
             }
@@ -548,6 +779,34 @@ mod tests {
 
     fn parse(extra: &str) -> (Profile, Vec<String>) {
         Profile::parse(&format!("{BASE}{extra}")).unwrap()
+    }
+
+    #[test]
+    fn names_of_remotes_can_be_replaced_by_their_addresses() {
+        let extra = "remote two.example 443 tcp\nremote 192.0.2.9 80\nremote unknown.example\n\
+                     <connection>\nremote two.example\nproto udp4\n</connection>\n";
+        let (mut profile, _) = parse(extra);
+        let ips = |list: &[&str]| list.iter().map(|ip| ip.parse().unwrap()).collect::<Vec<IpAddr>>();
+        let two = ips(&["198.51.100.1", "2001:db8::1"]);
+        let vpn = ips(&["198.51.100.2"]);
+        profile.use_addresses(&HashMap::from([("two.example".into(), two), ("vpn.example.com".into(), vpn)]));
+        let remotes: Vec<String> =
+            profile.remotes().into_iter().map(|r| format!("{} {} {}", r.host, r.port, r.proto)).collect();
+        assert_eq!(
+            remotes,
+            [
+                "198.51.100.2 1194 udp",
+                "198.51.100.1 443 tcp",
+                "2001:db8::1 443 tcp",
+                "192.0.2.9 80 udp",
+                "unknown.example 1194 udp",
+                "198.51.100.1 1194 udp4",
+            ]
+        );
+        // What comes out is still a profile.
+        let (again, warnings) = Profile::parse(&profile.render()).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(again.remotes(), profile.remotes());
     }
 
     #[test]
@@ -664,6 +923,160 @@ mod tests {
         ] {
             let e = Profile::parse(text).unwrap_err().to_string();
             assert!(e.contains(want), "{e}");
+        }
+    }
+
+    #[test]
+    fn server_checks_are_kept_or_the_profile_is_refused() {
+        let (p, w) = parse("tls-remote vpn.example.com\n");
+        assert!(w.is_empty(), "{w:?}");
+        assert!(p.render().contains("tls-remote vpn.example.com\n"));
+        for (extra, want) in [
+            // Alone it would pass for a check that is not made.
+            ("ns-cert-type server\n", "ns-cert-type"),
+            ("--ns-cert-type server\n", "ns-cert-type"),
+            ("ns-cert-type client\n", "ns-cert-type"),
+            ("ns-cert-type\n", "ns-cert-type"),
+            ("<ns-cert-type>\nserver\n</ns-cert-type>\n", "ns-cert-type"),
+            ("<connection>\nremote b\nns-cert-type server\n</connection>\n", "ns-cert-type"),
+            ("tls-remote\n", "tls-remote"),
+            ("verify-hash AB:CD\n", "verify-hash"),
+            ("--verify-hash AB:CD SHA256\n", "verify-hash"),
+            ("<verify-hash>\nAB:CD\n</verify-hash>\n", "verify-hash"),
+            ("x509-username-field emailAddress\n", "x509-username-field"),
+            ("<connection>\nremote b\nverify-hash AB\n</connection>\n", "verify-hash"),
+        ] {
+            let e = Profile::parse(&format!("{BASE}{extra}")).unwrap_err().to_string();
+            assert!(e.contains(want), "{extra}: {e}");
+        }
+    }
+
+    #[test]
+    fn ns_cert_type_beside_a_real_check_is_reported_as_left_out() {
+        for check in [
+            "remote-cert-tls server\n",
+            "remote-cert-eku \"TLS Web Server Authentication\"\n",
+            "remote-cert-ku a0\n",
+            "verify-x509-name a name\n",
+            "tls-remote a\n",
+            "peer-fingerprint AB:CD\n",
+            "<peer-fingerprint>\nAB:CD\n</peer-fingerprint>\n",
+        ] {
+            let (p, w) = parse(&format!("ns-cert-type server\n{check}"));
+            assert_eq!(w, ["ignored: ns-cert-type"], "{check}");
+            assert!(!p.render().contains("ns-cert-type") && p.weaknesses().is_empty(), "{check}");
+        }
+    }
+
+    #[test]
+    fn a_client_certificate_elsewhere_is_not_silently_left_out() {
+        for (extra, want) in [
+            ("pkcs12 me.p12\n", "separate file"),
+            ("<pkcs12>\nQUJD\n</pkcs12>\n", "no PKCS#12 bundle"),
+            ("<pkcs12>\nMIIB setenv\n</pkcs12>\n", "damaged"),
+            ("<pkcs12>\nMIIB\n</pkcs12>\n<pkcs12>\nMIIB\n</pkcs12>\n", "either"),
+            (
+                "<pkcs12>\nMIIB\n</pkcs12>\n<key>\n-----BEGIN PRIVATE KEY-----\nQUJD\n-----END PRIVATE KEY-----\n</key>\n",
+                "either",
+            ),
+            ("cryptoapicert \"SUBJ:me\"\n", "Windows certificate store"),
+            ("pkcs11-providers /x.so\npkcs11-id 'vendor/1'\n", "PKCS#11"),
+            ("pkcs11-id-management\n", "PKCS#11"),
+        ] {
+            let e = Profile::parse(&format!("{BASE}{extra}")).unwrap_err().to_string();
+            assert!(e.contains(want), "{extra}: {e}");
+        }
+    }
+
+    #[test]
+    fn dns_settings_and_random_host_names_are_kept() {
+        let (p, w) = parse(
+            "remote-random-hostname\ndns search-domains corp.example lab.example\n\
+             dns server 1 address 10.0.0.1 fd00::1 [fd00::2]:5353\ndns server 1 resolve-domains corp.example\n",
+        );
+        assert!(w.is_empty(), "{w:?}");
+        for line in ["remote-random-hostname", "dns search-domains corp.example lab.example", "dns server 1 address"] {
+            assert!(p.render().contains(line), "{line}");
+        }
+        for (bad, want) in [
+            ("dns server 1 transport DoT\n", "ignored: dns transport"),
+            ("dns server 1 dnssec yes\n", "ignored: dns dnssec"),
+            ("dns server 200 address 10.0.0.1\n", "ignored: dns address"),
+            ("dns server 1 address /etc/passwd\n", "ignored: dns address"),
+            ("dns search-domains \"a b\"\n", "ignored: dns search-domains"),
+            ("dns\n", "ignored: dns"),
+        ] {
+            let (p, w) = parse(bad);
+            assert_eq!(w, [want], "{bad}");
+            assert!(!p.has("dns"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn weak_settings_are_named() {
+        let weak = |extra: &str| parse(extra).0.weaknesses();
+        let checked = "remote-cert-tls server\n";
+        assert!(weak(checked).is_empty());
+        assert_eq!(weak("").len(), 1);
+        // OpenVPN 3 refuses certificates marked for clients anyway: claim no more.
+        assert!(weak("")[0].contains("no stated purpose could pose as the server"));
+        for check in ["verify-x509-name a name\n", "peer-fingerprint AB:CD\n", "tls-remote a\n"] {
+            assert!(weak(check).is_empty(), "{check}");
+        }
+        assert!(weak("<peer-fingerprint>\nAB:CD\n</peer-fingerprint>\n").is_empty());
+        for (extra, want) in [
+            ("cipher none\n", "without encryption"),
+            ("data-ciphers AES-256-GCM:?NONE\n", "without encryption"),
+            ("data-ciphers-fallback none\n", "without encryption"),
+            ("auth NONE\n", "authentication"),
+            ("tls-version-min 1.0\n", "TLS 1.0"),
+            ("tls-version-min 1.1 or-highest\n", "TLS 1.0"),
+            ("tls-cert-profile insecure\n", "broken signatures"),
+        ] {
+            let found = weak(&format!("{checked}{extra}"));
+            assert!(matches!(&found[..], [one] if one.contains(want)), "{extra}: {found:?}");
+        }
+        for fine in ["tls-version-min 1.2\n", "tls-cert-profile preferred\n", "cipher AES-128-CBC\nauth SHA1\n"] {
+            assert!(weak(&format!("{checked}{fine}")).is_empty(), "{fine}");
+        }
+    }
+
+    #[test]
+    fn pkcs12_bundles_are_read_and_kept_as_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        // Binary, as such files are.
+        let bundle = [&[0x30, 0x82, 0x01, 0x00][..], &[0xff; 100]].concat();
+        std::fs::write(dir.path().join("me.p12"), bundle).unwrap();
+        let text = inline_external_files("client\nremote a\npkcs12 me.p12\n", dir.path()).unwrap();
+        let (profile, warnings) = Profile::parse(&text).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(profile.has_inline("pkcs12") && profile.needs_key_passphrase());
+        assert!(profile.render().contains("<pkcs12>\nMIIBAP//"), "{}", profile.render());
+
+        std::fs::write(dir.path().join("me.p12"), "-----BEGIN CERTIFICATE-----\n").unwrap();
+        let wrong = inline_external_files("remote a\npkcs12 me.p12\n", dir.path()).unwrap_err();
+        assert!(wrong.0.contains("no PKCS#12 bundle"), "{wrong:?}");
+    }
+
+    #[test]
+    fn static_challenges_are_read() {
+        let challenge = |extra: &str| parse(extra).0.static_challenge();
+        assert_eq!(challenge(""), None);
+        let asked = challenge("static-challenge \"Enter your code\" 1\n").unwrap();
+        assert_eq!((asked.text.as_str(), asked.echo, asked.concat), ("Enter your code", true, false));
+        assert!(!challenge("static-challenge PIN 0\n").unwrap().echo);
+        assert!(!challenge("static-challenge PIN\n").unwrap().echo);
+        assert!(challenge("static-challenge PIN 0 concat\n").unwrap().concat);
+        assert!(!challenge("static-challenge PIN 0 scrv1\n").unwrap().concat);
+        let long = format!("static-challenge {} 1\n", "x".repeat(200));
+        assert!(challenge(&long).is_some());
+        for bad in [
+            "static-challenge\n",
+            "static-challenge a 2\n",
+            "static-challenge a 1 b\n",
+            "static-challenge a 1 scrv1 x\n",
+        ] {
+            assert!(Profile::parse(&format!("{BASE}{bad}")).is_err(), "{bad}");
         }
     }
 

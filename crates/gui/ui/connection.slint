@@ -57,6 +57,15 @@ component Title inherits HorizontalLayout {
     if root.kind != "": VerticalLayout { alignment: center; Badge { text: root.kind; } }
 }
 
+// A warning for as long as the profile is used or offered: icon and words, not
+// color alone.
+component Weakness inherits HorizontalLayout {
+    in property <string> text;
+    spacing: 8px;
+    VerticalLayout { alignment: start; Icon { source: Icons.alert; size: 16px; colorize: Theme.warning; } }
+    Text { horizontal-stretch: 1; text: root.text; color: Theme.text-soft; font-size: 12px; wrap: word-wrap; }
+}
+
 component PauseChoice inherits Rectangle {
     in property <string> text;
     callback clicked;
@@ -119,6 +128,14 @@ component SessionCard inherits Card {
                     toggled => { self.checked = true; AppState.disconnect(); }
                 }
             }
+        }
+
+        if AppState.profile-weakness != "": Weakness { text: AppState.profile-weakness; }
+
+        if AppState.question-waiting: ActionButton {
+            text: "Answer the VPN's question";
+            primary: true;
+            clicked => { AppState.answer-question(); }
         }
 
         if AppState.phase == Phase.blocked: Text {
@@ -241,6 +258,7 @@ component ProfileCard inherits Card {
                 }
             }
         }
+        if root.profile.weakness != "": Weakness { text: root.profile.weakness; }
         if root.confirming: HorizontalLayout {
             spacing: 8px;
             Text { text: "Delete this profile?"; color: Theme.text; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }

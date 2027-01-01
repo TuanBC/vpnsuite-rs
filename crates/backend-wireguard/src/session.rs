@@ -1,8 +1,8 @@
 use crate::conf::{Config, Endpoint};
 use crate::device::{Device, Options};
 use anyhow::{Context, Result, anyhow};
-use std::collections::HashMap;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -29,6 +29,7 @@ const KEEPALIVE_BYTES: u64 = 32;
 
 enum Request {
     Ack(u64, bool),
+    Resolved(u64, Option<Vec<IpAddr>>),
     Reconnect,
     Stop,
     Dormant(bool),
@@ -83,6 +84,7 @@ impl WireGuard {
             inbox,
             shared: shared.clone(),
             next_id: 1,
+            pending: VecDeque::new(),
             addresses: HashMap::new(),
             earlier: (0, 0),
             current: (0, 0),
@@ -95,6 +97,9 @@ impl WireGuard {
 impl TunnelSession for WireGuard {
     fn ack(&mut self, id: u64, ok: bool) {
         let _ = self.requests.send(Request::Ack(id, ok));
+    }
+    fn resolved(&mut self, id: u64, addresses: Option<Vec<IpAddr>>) {
+        let _ = self.requests.send(Request::Resolved(id, addresses));
     }
     fn reconnect(&mut self) {
         let _ = self.requests.send(Request::Reconnect);
@@ -154,11 +159,31 @@ struct Session {
     inbox: Receiver<Request>,
     shared: Arc<Shared>,
     next_id: u64,
+    /// Requests that arrived while an answer was awaited.
+    pending: VecDeque<Request>,
     /// Resolved endpoints by peer.
     addresses: HashMap<[u8; 32], SocketAddr>,
     /// Bytes counted before the peers were last recreated.
     earlier: (u64, u64),
     current: (u64, u64),
+}
+
+/// The daemon's answer to a lookup, or the system's. The system is also asked
+/// when the daemon found nothing: it knows names that no name server does, and
+/// the packet filter decides what it may send for that.
+fn addresses(answer: Option<Vec<IpAddr>>, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    match answer {
+        Some(found) if !found.is_empty() => Ok(found.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()),
+        _ => (host, port).to_socket_addrs().map(Iterator::collect),
+    }
+}
+
+/// Whether a process has given up every identity but `uid`.
+#[cfg(unix)]
+fn runs_as(pid: u32, uid: u32) -> bool {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let ids = status.lines().find_map(|l| l.strip_prefix("Uid:"));
+    ids.is_some_and(|ids| ids.split_whitespace().all(|id| id.parse() == Ok(uid)))
 }
 
 impl Session {
@@ -189,7 +214,7 @@ impl Session {
             match self.inbox.recv() {
                 Ok(Request::Ack(answered, ok)) if answered == id => return Ok(ok),
                 Ok(Request::Stop) | Err(_) => return Err(Stopped),
-                Ok(_) => {} // nothing is connected yet that could be paused or moved
+                Ok(other) => self.pending.push_back(other),
             }
         }
     }
@@ -221,7 +246,11 @@ impl Session {
         let mut announced = false;
         let mut explained = false;
         loop {
-            match self.inbox.recv_timeout(POLL) {
+            let request = match self.pending.pop_front() {
+                Some(request) => Ok(request),
+                None => self.inbox.recv_timeout(POLL),
+            };
+            match request {
                 Ok(Request::Stop) | Err(RecvTimeoutError::Disconnected) => return Err(End::Stopped),
                 Ok(Request::Dormant(true)) => {
                     self.remove_peers()?;
@@ -233,7 +262,7 @@ impl Session {
                     self.progress(Progress::Retrying);
                     link = Link::Waiting(Instant::now() + RETRY);
                 }
-                Ok(Request::Ack(..)) | Err(RecvTimeoutError::Timeout) => {}
+                Ok(Request::Ack(..) | Request::Resolved(..)) | Err(RecvTimeoutError::Timeout) => {}
             }
             let before = self.current;
             let stats = self.poll()?;
@@ -288,14 +317,34 @@ impl Session {
         }
     }
 
+    /// The addresses of a server. While traffic is held, only the daemon can
+    /// look a name up: the system's lookups would lead into the tunnel.
+    fn look_up(&mut self, endpoint: &Endpoint) -> Result<std::io::Result<Vec<SocketAddr>>, Stopped> {
+        let (host, port) = (endpoint.host.as_str(), endpoint.port);
+        if let Ok(ip) = host.parse() {
+            return Ok(Ok(vec![SocketAddr::new(ip, port)]));
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.shared.emit(BackendEvent::Resolve { id, host: host.to_owned() });
+        let answer = loop {
+            match self.inbox.recv() {
+                Ok(Request::Resolved(answered, addresses)) if answered == id => break addresses,
+                Ok(Request::Stop) | Err(_) => return Err(Stopped),
+                Ok(other) => self.pending.push_back(other),
+            }
+        };
+        Ok(addresses(answer, host, port))
+    }
+
     /// Look up every endpoint and have its address kept outside the tunnel.
     /// An address that cannot be looked up now keeps its earlier value.
     fn resolve(&mut self) -> Result<(), Stopped> {
         let endpoints: Vec<([u8; 32], Endpoint)> =
             self.config.peers.iter().filter_map(|p| Some((p.public_key, p.endpoint.clone()?))).collect();
         for (peer, endpoint) in endpoints {
-            let found: Vec<SocketAddr> = match (endpoint.host.as_str(), endpoint.port).to_socket_addrs() {
-                Ok(addresses) => addresses.collect(),
+            let found = match self.look_up(&endpoint)? {
+                Ok(addresses) => addresses,
                 Err(e) => {
                     self.log(format!("Cannot look up {}: {e}", endpoint.host));
                     continue;
@@ -336,6 +385,7 @@ impl Session {
             .arg(&self.options.dev)
             .arg(self.options.account.uid.to_string())
             .arg(self.options.account.gid.to_string())
+            .args(crate::device::privileged_port(&self.config).map(|port| port.to_string()))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()
@@ -346,8 +396,10 @@ impl Session {
             self.shared.emit(BackendEvent::Process(process));
         }
         let device = Device::userspace(&self.options.dev)?;
+        let uid = self.options.account.uid;
         for _ in 0..100 {
-            if device.read().is_ok() {
+            // Configured only once it runs as that account: see `Device::configure`.
+            if device.read().is_ok() && runs_as(pid, uid) {
                 return Ok(device);
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -387,5 +439,21 @@ impl Session {
             tx_bytes: self.earlier.1 + self.current.1,
             last_handshake_secs: reading.handshake_age,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_system_is_asked_when_the_daemon_finds_nothing() {
+        let found = addresses(Some(vec![IpAddr::from([192, 0, 2, 1])]), "localhost", 5).unwrap();
+        assert_eq!(found, [SocketAddr::from(([192, 0, 2, 1], 5))]);
+        for answer in [None, Some(Vec::new())] {
+            let found = addresses(answer, "localhost", 5).unwrap();
+            assert!(found.iter().all(|a| a.ip().is_loopback() && a.port() == 5) && !found.is_empty());
+        }
+        assert!(addresses(Some(Vec::new()), "nowhere.invalid", 5).is_err());
     }
 }

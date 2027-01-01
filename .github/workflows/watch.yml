@@ -1,0 +1,182 @@
+name: Watch
+
+# What changes without a commit: newer versions of what is pinned by hand, and
+# vulnerabilities found in what has been published. Also the slow checks that run
+# too long for every push. Findings become an issue.
+# Dependabot (.github/dependabot.yml) proposes updates for the rest.
+on:
+  schedule:
+    - cron: "37 5 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: watch
+  cancel-in-progress: false
+
+jobs:
+  updates:
+    name: Newer versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/check-updates.sh | tee updates.md
+        shell: bash # with pipefail, so that a failed check fails the step
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: updates
+          path: updates.md
+          retention-days: 5
+
+  published:
+    name: Vulnerabilities in what is published
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: OpenVPN 3 Core and its CVEs
+        run: scripts/security-scan.sh core
+      # The bills of materials of the newest release and the newest nightly.
+      - name: Get what was published
+        if: ${{ !cancelled() }}
+        run: |
+          scripts/previous-release.sh dist/release '*.cdx.json'
+          scripts/previous-release.sh --nightly dist/release-windows '*.cdx.json'
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Scan it
+        if: ${{ !cancelled() }}
+        run: scripts/security-scan.sh sbom
+
+  sanitize:
+    name: The engine with sanitizers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libxkbcommon-dev pkg-config \
+            cmake ninja-build g++ libasio-dev libssl-dev liblz4-dev libxxhash-dev libjsoncpp-dev \
+            openvpn wireguard-tools iproute2 iperf3 dnsutils jq
+      - run: rustup toolchain install
+      - name: Build, the engine with AddressSanitizer and UndefinedBehaviorSanitizer
+        run: |
+          scripts/fetch-openvpn3-core.sh
+          cmake -S engine -B engine/build/sanitize -G Ninja -DCMAKE_BUILD_TYPE=Release -DENGINE_SANITIZE=ON
+          cmake --build engine/build/sanitize
+          cargo build --locked --release --workspace
+          cargo build --locked --release -p ovpn-engine --example connect
+      - name: End-to-end tests with it
+        run: |
+          sudo sysctl -q vm.mmap_rnd_bits=28 # more confuses AddressSanitizer on some kernels
+          sudo VPNSUITE_STRICT=1 ENGINE="$PWD/engine/build/sanitize/ovpn3-engine" \
+            tests/integration.sh basics pause network crash attacks old
+      # An error at the very end of a session would fail no test.
+      - name: Look for findings
+        if: ${{ !cancelled() }}
+        run: |
+          shopt -s nullglob
+          findings=(/tmp/ovpn3-sanitizer.*)
+          ((${#findings[@]} == 0)) || { sudo cat "${findings[@]}"; exit 1; }
+
+  fuzz:
+    name: Fuzz for longer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      # The inputs that reached new code in earlier weeks.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - run: scripts/fuzz.sh 600
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !cancelled() }}
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+      - name: Keep the inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-findings
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+
+  # The only job that may write. It runs no code from the repository.
+  report:
+    needs: [updates, published, sanitize, fuzz]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      UPDATES: ${{ needs.updates.result }}
+      PUBLISHED: ${{ needs.published.result }}
+      SANITIZE: ${{ needs.sanitize.result }}
+      FUZZ: ${{ needs.fuzz.result }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.updates.result == 'success'
+        with:
+          name: updates
+      # tests/release-scripts.sh runs this script: it must stay the last step.
+      # GitHub tells nobody about an edited issue, but does about a comment.
+      - name: Open an issue, or update the open one
+        run: |
+          {
+            [[ "$UPDATES" == success ]] || echo "The check for newer versions failed."
+            [[ "$PUBLISHED" == success ]] ||
+              echo "Something published, or OpenVPN 3 Core, has a finding, or could not be checked."
+            [[ "$SANITIZE" == success ]] || echo "The engine with sanitizers failed."
+            [[ "$FUZZ" == success ]] || echo "Fuzzing found something, or failed: see the run."
+            cat updates.md 2>/dev/null || true
+          } >findings.md
+          title="Updates and findings"
+          number="$(gh issue list --state open --limit 100 --json number,title \
+            -q "[.[] | select(.title == \"$title\") | .number] | first // \"\"")"
+          if [[ ! -s findings.md ]]; then
+            # An issue that still lists old findings would mislead.
+            [[ -z "$number" ]] || gh issue close "$number" --comment "Nothing left to report: $RUN"
+            exit 0
+          fi
+          found="$(cat findings.md)"
+          printf '\nFrom %s\n' "$RUN" >>findings.md
+          if [[ -z "$number" ]]; then
+            gh issue create --title "$title" --body-file findings.md
+            exit 0
+          fi
+          before="$(gh issue view "$number" --json body -q .body | tr -d '\r' | sed '/^From http/,$d')"
+          gh issue edit "$number" --body-file findings.md
+          # A failed check is news every time; a list of newer versions only when it changes.
+          if [[ "$UPDATES $PUBLISHED $SANITIZE $FUZZ" != "success success success success" || "$found" != "$before" ]]; then
+            gh issue comment "$number" --body-file findings.md
+          fi

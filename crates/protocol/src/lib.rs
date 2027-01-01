@@ -26,9 +26,20 @@ pub const MAX_PAUSE_SECS: u64 = 24 * 60 * 60;
 /// codes (C0 and C1), and invisible or direction-changing ones. For everything
 /// that a server or profile can influence and a person will read.
 pub fn printable(text: &str) -> String {
-    let disguise =
-        |c: char| matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
-    text.chars().filter(|c| !c.is_control() && !disguise(*c)).collect()
+    text.chars().filter(|c| !c.is_control() && !disguises(*c)).collect()
+}
+
+/// Unicode's format characters (category Cf, as of Unicode 16), the line and
+/// paragraph separators, and letters that show as nothing.
+fn disguises(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{890}'..='\u{891}'
+        | '\u{8e2}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
+        | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        // Tags, which can carry a whole hidden text, and the rest of that invisible block.
+        | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// A string that is wiped on drop and never shown by `Debug`.
@@ -49,6 +60,23 @@ pub struct Credentials {
     pub password: Secret,
     /// Passphrase of an encrypted private key, if the profile has one.
     pub key_passphrase: Secret,
+    /// The answer to a [`Challenge`] of the profile ([`ProfileInfo::static_challenge`])
+    /// or of the server ([`Status::challenge`]), such as a one-time code. It is
+    /// only good once: never keep it.
+    pub response: Option<Secret>,
+    /// What the server needs to match the answer to its question. Only the
+    /// daemon has it and sets it; it never crosses the socket.
+    #[serde(skip)]
+    pub challenge_cookie: Secret,
+}
+
+/// A question that only the user can answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Challenge {
+    /// The server's or profile's words, not ours.
+    pub text: String,
+    /// Whether the answer may be shown while it is typed.
+    pub echo: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +104,15 @@ pub enum Command {
         credentials: Credentials,
     },
     Disconnect,
+    /// Give up a connection that is still being set up, such as when its
+    /// question is not answered. Unlike [`Command::Disconnect`], it never opens
+    /// traffic that is held: from [`State::Blocked`], it ends there again.
+    Cancel,
+    /// Answer [`Status::challenge`] while the session that asked is running. If
+    /// it has ended, connect again with [`Credentials::response`].
+    Respond {
+        response: Secret,
+    },
     /// Send traffic outside the tunnel while keeping the session alive.
     /// `None` pauses until an explicit resume.
     Pause {
@@ -159,6 +196,10 @@ pub struct Status {
     pub last_error: Option<String>,
     /// The last failure was a rejected username, password or passphrase.
     pub auth_failed: bool,
+    /// The server waits for an answer. Disconnected or blocked, it takes a new
+    /// [`Command::Connect`]; otherwise [`Command::Respond`].
+    #[serde(default)]
+    pub challenge: Option<Challenge>,
     pub session: Option<SessionDetails>,
 }
 
@@ -206,6 +247,9 @@ pub struct SessionDetails {
     /// Networks that the server or profile keeps outside the tunnel.
     #[serde(default)]
     pub excluded: Vec<String>,
+    /// What the user should know about this connection's protection.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +274,12 @@ pub struct ProfileInfo {
     pub transport: String,
     pub needs_credentials: bool,
     pub needs_key_passphrase: bool,
+    /// Ask this together with the username and password, every time.
+    #[serde(default)]
+    pub static_challenge: Option<Challenge>,
+    /// See [`profile::Profile::weaknesses`].
+    #[serde(default)]
+    pub weaknesses: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -301,9 +351,12 @@ mod tests {
                 credentials: Credentials {
                     username: "u".into(),
                     password: Secret("p\"\n".into()),
+                    response: Some(Secret("123456".into())),
                     ..Default::default()
                 },
             },
+            Command::Respond { response: Secret("123456".into()) },
+            Command::Cancel,
         ] {
             let json = serde_json::to_string(&Request { id: 7, command }).unwrap();
             assert!(!json.contains('\n'));
@@ -331,6 +384,12 @@ mod tests {
     #[test]
     fn untrusted_text_is_defused() {
         assert_eq!(printable("a\x1b[31m\u{9b}b\u{202e}c\r\n\u{200b}é"), "a[31mbcé");
+        // Arabic letter mark, soft hyphen, Mongolian vowel separator, tags, fillers.
+        for hidden in ['\u{61c}', '\u{ad}', '\u{180e}', '\u{e0001}', '\u{e0041}', '\u{e007f}', '\u{3164}', '\u{2066}'] {
+            assert_eq!(printable(&format!("a{hidden}b")), "ab", "{hidden:?}");
+        }
+        // Ordinary text of other scripts stays.
+        assert_eq!(printable("Zürich 東京 العربية 🔒"), "Zürich 東京 العربية 🔒");
     }
 
     #[test]
@@ -339,8 +398,18 @@ mod tests {
             username: "u".into(),
             password: Secret("hunter2".into()),
             key_passphrase: Secret("k3y".into()),
+            response: Some(Secret("424242".into())),
+            challenge_cookie: Secret("CRV1:cookie".into()),
         };
-        let s = format!("{c:?}");
-        assert!(!s.contains("hunter2") && !s.contains("k3y"));
+        let s = format!("{c:?} {:?}", Command::Respond { response: Secret("424242".into()) });
+        assert!(!s.contains("hunter2") && !s.contains("k3y") && !s.contains("424242") && !s.contains("CRV1"));
+    }
+
+    #[test]
+    fn a_client_cannot_set_or_see_the_cookie() {
+        let sent = Credentials { challenge_cookie: Secret("CRV1:cookie".into()), ..Default::default() };
+        assert!(!serde_json::to_string(&sent).unwrap().contains("cookie"));
+        let received: Credentials = serde_json::from_str(r#"{"challenge_cookie":"CRV1:forged"}"#).unwrap();
+        assert!(received.challenge_cookie.0.is_empty());
     }
 }

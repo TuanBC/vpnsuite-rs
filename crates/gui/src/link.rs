@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use vpnsuite_protocol::profile::inline_external_files;
 use vpnsuite_protocol::transport::{self, Client};
 use vpnsuite_protocol::{
-    Command, Credentials, Event, LogLine, ProfileInfo, ProfileKind, Reply, Sample, ServerMsg, Status,
+    Challenge, Command, Credentials, Event, LogLine, ProfileInfo, ProfileKind, Reply, Sample, ServerMsg, Status,
 };
 
 const RETRY: Duration = Duration::from_secs(2);
@@ -18,6 +18,12 @@ pub enum ToLink {
     Command(Command),
     /// Connect with remembered credentials, or ask for them.
     Connect(ProfileInfo),
+    /// The server asked and the session ended: ask the user, with what is
+    /// remembered filled in.
+    Ask {
+        profile: ProfileInfo,
+        question: Challenge,
+    },
     /// Remember or forget credentials, then connect.
     SignIn {
         profile: ProfileInfo,
@@ -47,7 +53,8 @@ pub enum ToUi {
     Notice(String),
     AskCredentials {
         profile: ProfileInfo,
-        known: Credentials,
+        known: Box<Credentials>,
+        question: Option<Challenge>,
     },
     /// Another copy of the program was started.
     Raise,
@@ -135,14 +142,10 @@ async fn session(
             message = client.recv() => match message? {
                 ServerMsg::Event { event } => deliver(ToUi::Event(event)),
                 ServerMsg::Reply { reply: Reply::Error(e), .. } => deliver(ToUi::Error(capitalize(&e))),
-                ServerMsg::Reply { reply: Reply::Imported { profile, warnings }, .. } if !warnings.is_empty() => {
-                    let ignored: Vec<_> = warnings.iter().filter_map(|w| w.strip_prefix("ignored: ")).collect();
-                    let mut notes: Vec<String> =
-                        warnings.iter().filter(|w| !w.starts_with("ignored: ")).map(|w| capitalize(w)).collect();
-                    if !ignored.is_empty() {
-                        notes.push(format!("These settings are not supported and were left out: {}", ignored.join(", ")));
+                ServerMsg::Reply { reply: Reply::Imported { profile, warnings }, .. } => {
+                    if let Some(message) = import_notes(&profile, &warnings) {
+                        deliver(ToUi::Error(message));
                     }
-                    deliver(ToUi::Error(format!("\"{}\" was imported. {}", profile.name, notes.join(". "))));
                 }
                 ServerMsg::Reply { .. } => {}
             },
@@ -158,12 +161,25 @@ async fn session(
                         let (tx, deliver) = (tx.clone(), deliver.clone());
                         tokio::spawn(async move {
                             match keychain::load(&profile.id).await {
-                                Ok(Some(credentials)) => {
+                                // A one-time code has to be asked for every time.
+                                Ok(Some(credentials)) if profile.static_challenge.is_none() => {
                                     let command = Command::Connect { profile_id: profile.id, credentials };
                                     let _ = tx.send(ToLink::Command(command));
                                 }
-                                _ => deliver(ToUi::AskCredentials { profile, known: Credentials::default() }),
+                                known => {
+                                    let known = known.ok().flatten().unwrap_or_default();
+                                    let known = Box::new(known);
+                                    deliver(ToUi::AskCredentials { profile, known, question: None });
+                                }
                             }
+                        });
+                    }
+                    ToLink::Ask { profile, question } => {
+                        let deliver = deliver.clone();
+                        tokio::spawn(async move {
+                            let known = keychain::load(&profile.id).await.ok().flatten().unwrap_or_default();
+                            let known = Box::new(known);
+                            deliver(ToUi::AskCredentials { profile, known, question: Some(question) });
                         });
                     }
                     ToLink::SignIn { profile, credentials, remember } => {
@@ -232,6 +248,23 @@ fn export(text: String, deliver: impl Fn(ToUi) + Send + 'static) {
             });
         }
     });
+}
+
+pub fn weak_security(profile: &ProfileInfo) -> Option<String> {
+    let reasons = &profile.weaknesses;
+    (!reasons.is_empty()).then(|| format!("Weak security: this profile {}.", reasons.join("; it ")))
+}
+
+/// What to say after an import, if anything.
+fn import_notes(profile: &ProfileInfo, warnings: &[String]) -> Option<String> {
+    let ignored: Vec<_> = warnings.iter().filter_map(|w| w.strip_prefix("ignored: ")).collect();
+    let mut notes: Vec<String> =
+        warnings.iter().filter(|w| !w.starts_with("ignored: ")).map(|w| format!("{}.", capitalize(w))).collect();
+    if !ignored.is_empty() {
+        notes.push(format!("These settings are not supported and were left out: {}.", ignored.join(", ")));
+    }
+    notes.extend(weak_security(profile));
+    (!notes.is_empty()).then(|| format!("\"{}\" was imported. {}", profile.name, notes.join(" ")))
 }
 
 pub fn capitalize(text: &str) -> String {

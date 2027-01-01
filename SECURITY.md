@@ -12,14 +12,92 @@ Only the latest version gets fixes.
 
 | Attacker | Defence |
 | :--- | :--- |
-| Malicious VPN server | The OpenVPN engine and user-space WireGuard run without any privileges, and drop them before they read input. Addresses, routes and domains from the server are parsed strictly by the daemon |
+| Malicious VPN server | The OpenVPN engine and user-space WireGuard give up their privileges before they read input (the Windows portable version is the exception, see below). Addresses, routes and domains from the server are parsed strictly by the daemon |
 | Malicious profile | Profiles are parsed and rebuilt from an allowlist. Commands in them (`up`, `PostUp`, plugins) are never run |
 | Other users of the computer | Only root and members of the `vpnsuite` group can reach the daemon. Its files are readable by root only |
-| Someone on the network | A lost connection holds traffic instead of leaking it. IPv6 is blocked if the VPN cannot carry it |
+| Someone on the network | A lost connection holds traffic instead of leaking it. IPv6 is blocked if the VPN cannot carry it. A packet filter holds what routes cannot |
 
 Members of the `vpnsuite` group are trusted to choose which VPN the computer uses, and so where its traffic goes. They are
 not trusted with root.
 
-Known limits: a network can hand out routes that are more specific than the VPN's (known as TunnelVision) and so pull chosen
-addresses out of the tunnel; `vpnctl leak-check` does not look for that yet. While paused, traffic is not protected, which is the purpose of pausing. With kernel WireGuard, packets are
-handled in the kernel.
+## While connected or blocked
+
+Routes send traffic into the tunnel, or refuse it. A packet filter (Linux: the nftables table `inet vpnsuite`; Windows:
+filters of this program's provider) repeats that for traffic that does not follow the routes: routes a network hands out
+(TunnelVision) and programs bound to a network card.
+
+- The way to the VPN server is open to the VPN's own programs only, on the profile's ports: by user id or socket mark on
+  Linux, by program path on Windows. **Except WireGuard on Windows:** its driver sends from the kernel, so there is no
+  program to name, and any program can reach that address on that UDP port, outside the tunnel.
+- In a full tunnel, name lookups (ports 53 and 853) pass only through the tunnel, also to a resolver in the local network.
+  A split tunnel leaves lookups alone.
+- On Linux, what stays in this computer is let through: private addresses on the way to containers and virtual machines
+  (veth and dummy interfaces, bridges with only those or tap devices on them, vxlan, geneve and ipip overlays), name
+  lookups included. An interface with a gateway or a public route on it (for an overlay: a public route) is not one of them.
+- On Linux, private networks that another tunnel (a tun or WireGuard interface) leads to stay reachable through it, so
+  that another VPN, and remote administration over it, keeps working. 100.64.0.0/10 counts as private here. Name lookups
+  to them are refused in a full tunnel. The other VPN's own connection to its servers is held like any other traffic, so it
+  goes through this tunnel or is refused. This is tested with a stand-in interface, not with Tailscale or another VPN.
+- "Local network" means private and link-local ranges only. A public range that the network declares to be local goes
+  through the tunnel. DHCP and neighbor discovery stay open.
+- To find a server's address while the tunnel is down, the daemon reads the hosts file, then asks the name servers that
+  were in use before the VPN, completing a single word with the search domains of that time. For WireGuard, the system is
+  asked as a last resort; what it sends is held by the same filter. The answer is not authenticated, as with any first
+  connection; it only decides which address the VPN programs may contact, and the VPN protocol authenticates the server.
+  After a move to another network those name servers may not answer; disconnecting and connecting again helps.
+- `vpnctl leak-check` and `vpnctl status` report routes that lead past the tunnel and public ranges declared as local.
+
+A server can push more than can be applied. At a first connection, that connection fails and the network stays as it was.
+Where traffic has to be held instead, as when a timed pause ends, all traffic off the local network is refused, also in a
+split tunnel.
+
+While the service runs, only Pause and Disconnect remove the protection. **Stopping the service removes it too**, and so
+do shutting down and restarting after a crash: the service puts the network back as it was. A package upgrade on Linux
+therefore does not restart a service that is protecting traffic; the new version starts after the next
+`systemctl restart vpnsuite` or reboot.
+
+If the service is gone and the network stays blocked, as root:
+
+```bash
+/usr/libexec/vpnsuite/vpn-daemon --recover   # routes, DNS and filter, from the journal
+```
+
+If the program is gone too, this opens the network, but leaves DNS as the VPN set it (the original is in
+`/var/lib/vpnsuite/journal.json`):
+
+```bash
+nft delete table inet vpnsuite
+ip route flush proto 157
+ip -6 route flush proto 157
+```
+
+Removing the package does both. On Windows, restarting the service removes the filters, and so does restarting the
+computer.
+
+## Known limits
+
+- While paused, traffic is not protected, which is the purpose of pausing.
+- A network that uses private addresses is trusted as local: whoever runs it sees what you send to those addresses. That
+  includes a private range that it routes to make you believe a public service is local (by DNS, for example).
+- Anybody who can run a program as root, or as the VPN's own user, can pass the filter.
+- A resolver that runs on this computer and forwards over the network is refused in a full tunnel unless it uses the tunnel.
+- Traffic that containers and virtual machines send out through this computer is held by the same filter on Linux. That,
+  and what stays on the computer, is tested with a stand-in for a container network (network namespaces), not with a
+  container runtime or a virtual machine.
+- A bridge that holds a network card is a way out, also if containers share it; lookups that they send through this
+  computer to the network there are refused in a full tunnel.
+- What a Linux bridge only switches from one of its ports to another is not filtered: a virtual machine or container
+  bridged onto the local network is a machine of its own there, and the VPN does not protect it. The same holds for what
+  this computer routes back out of the bridge that it came in on.
+- With kernel WireGuard, packets are handled in the kernel.
+- On Windows, the CI's test on a real Windows covers the filters that follow the routes. The rules for the server's address
+  and for name lookups, and the lookup past the tunnel, have unit tests only: they have never run on Windows. No VPN
+  session has been run against a server there.
+- On Windows, traffic forwarded for virtual machines is held by the routes only, so a more specific route can take it
+  past the tunnel.
+
+In the installed Windows version the engine runs with almost no rights. The portable version leaves it administrator rights:
+use the installer where the VPN server is not fully trusted.
+
+What each state lets through, per platform: [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md). What the program stores and
+sends: [PRIVACY.md](PRIVACY.md).

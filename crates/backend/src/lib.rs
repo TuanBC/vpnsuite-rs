@@ -7,6 +7,7 @@
 
 use std::net::IpAddr;
 use vpnsuite_core_net::{ProcessRef, TunnelConfig};
+use vpnsuite_protocol::{Challenge, Secret};
 
 /// Reported by a running session, in order.
 #[derive(Debug)]
@@ -15,6 +16,13 @@ pub enum BackendEvent {
     Progress(Progress),
     /// The session ends by itself soon, for this reason.
     Fatal(Failure),
+    /// The server wants an answer from the user. Without a `cookie` it goes to
+    /// [`TunnelSession::respond`]. With one, this session is over and the next
+    /// one needs the answer and the cookie.
+    Challenge {
+        question: Challenge,
+        cookie: Option<Secret>,
+    },
     /// About to contact this server. Waits for [`TunnelSession::ack`].
     Protect {
         id: u64,
@@ -32,6 +40,11 @@ pub enum BackendEvent {
     },
     /// A helper process was started; it must not outlive the session.
     Process(ProcessRef),
+    /// Look up a server's name. Waits for [`TunnelSession::resolved`].
+    Resolve {
+        id: u64,
+        host: String,
+    },
     /// The tunnel is negotiated. Waits for [`TunnelSession::ack`].
     Tunnel {
         id: u64,
@@ -92,12 +105,18 @@ pub struct Account {
 pub trait TunnelSession: Send {
     /// Answer an event that waits.
     fn ack(&mut self, id: u64, ok: bool);
+    /// Answer [`BackendEvent::Resolve`]. `None`: the system can look the name
+    /// up itself. Otherwise what was found past the tunnel. If that is nothing,
+    /// the system may still know the name, as one only multicast answers.
+    fn resolved(&mut self, _id: u64, _addresses: Option<Vec<IpAddr>>) {}
     /// The network changed: contact the server again.
     fn reconnect(&mut self);
     /// End the session; [`BackendEvent::Exit`] follows.
     fn stop(&mut self);
     /// End it by force, after `stop` had no effect.
     fn kill(&mut self);
+    /// The user's answer to a [`BackendEvent::Challenge`] without a cookie.
+    fn respond(&mut self, _answer: &Secret) {}
     /// Whether [`Self::set_dormant`] works.
     fn supports_dormant(&self) -> bool {
         false

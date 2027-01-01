@@ -28,6 +28,10 @@ allow = [
     "Unlicense",
     "Zlib",
 ]
+exceptions = [
+    # libFuzzer, for the tests in fuzz/ only, which are not distributed.
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
+]
 
 [bans]
 multiple-versions = "allow"

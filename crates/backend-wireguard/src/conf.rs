@@ -315,10 +315,11 @@ impl PartialPeer {
                 }
             }
             "persistentkeepalive" => {
-                self.keepalive = match value.to_ascii_lowercase().as_str() {
-                    "off" | "0" => None,
-                    secs => Some(secs.parse().map_err(|_| "PersistentKeepalive must be 0 to 65535 seconds")?),
-                }
+                let secs = match value.to_ascii_lowercase().as_str() {
+                    "off" => 0,
+                    secs => secs.parse().map_err(|_| "PersistentKeepalive must be 0 to 65535 seconds")?,
+                };
+                self.keepalive = Some(secs).filter(|s| *s != 0); // 0 is "off"
             }
             _ => return Err(format!("unknown setting \"{name}\" in [Peer]")),
         }
@@ -353,6 +354,16 @@ mod tests {
             b64(2),
             b64(3)
         )
+    }
+
+    // Found by fuzzing: "000" was kept as an interval, which was then read as "off".
+    #[test]
+    fn every_way_to_write_no_keepalive_is_the_same() {
+        for off in ["off", "0", "000", "+0"] {
+            let (c, _) = Config::parse(&sample().replace("Keepalive = 25", &format!("Keepalive = {off}"))).unwrap();
+            assert_eq!(c.peers[0].keepalive, None, "{off}");
+            assert_eq!(Config::parse(&c.render()).unwrap().0, c);
+        }
     }
 
     #[test]

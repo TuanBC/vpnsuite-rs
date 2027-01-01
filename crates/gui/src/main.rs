@@ -13,12 +13,25 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use vpnsuite_protocol::{Command, Credentials, Event, Ipv6Mode, LogLine, ProfileInfo, Sample, Secret, State, Status};
+use vpnsuite_protocol::{
+    Challenge, Command, Credentials, Event, Ipv6Mode, LogLine, ProfileInfo, Sample, Secret, State, Status,
+};
 
 slint::include_modules!();
 
 const MAX_LOGS: usize = 5000;
 const MAX_SAMPLES: usize = 1200;
+
+/// What the open sign-in dialog is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asking {
+    /// Before connecting.
+    SignIn,
+    /// The server asked and ended the session: connect again with the answer.
+    Again,
+    /// The server waits for an answer.
+    Waiting,
+}
 
 /// UI thread state. Slint models and handles must stay on this thread.
 struct Ui {
@@ -30,6 +43,7 @@ struct Ui {
     status_at: Instant,
     /// The error the user has dismissed.
     dismissed: Option<String>,
+    asking: Asking,
     profiles: Vec<ProfileInfo>,
     samples: VecDeque<Sample>,
     logs: VecDeque<LogLine>,
@@ -65,6 +79,7 @@ fn row(p: &ProfileInfo) -> ProfileRow {
         server: format!("{} · {}", p.server, p.transport).into(),
         needs_credentials: p.needs_credentials,
         needs_passphrase: p.needs_key_passphrase,
+        weakness: link::weak_security(p).unwrap_or_default().into(),
     }
 }
 
@@ -130,7 +145,13 @@ impl Ui {
                 self.dismissed = None;
             }
             ToUi::Notice(message) => self.state().set_notice(message.into()),
-            ToUi::AskCredentials { profile, known } => self.ask(&profile, known, ""),
+            ToUi::AskCredentials { profile, known, question: Some(question) } => {
+                self.ask(&profile, *known, "", Asking::Again, Some(question));
+            }
+            ToUi::AskCredentials { profile, known, question: None } => {
+                let question = profile.static_challenge.clone();
+                self.ask(&profile, *known, "", Asking::SignIn, question);
+            }
             ToUi::Raise => {
                 let _ = self.window.show();
                 self.window.window().set_minimized(false);
@@ -138,15 +159,60 @@ impl Ui {
         }
     }
 
-    fn ask(&self, profile: &ProfileInfo, known: Credentials, error: &str) {
-        let state = self.state();
+    fn ask(
+        &mut self,
+        profile: &ProfileInfo,
+        known: Credentials,
+        error: &str,
+        asking: Asking,
+        question: Option<Challenge>,
+    ) {
+        self.asking = asking;
+        let state = self.window.global::<AppState>();
+        // An open dialog is built anew, so that the right field has the focus.
+        state.set_asking(false);
         state.set_asking_for(row(profile));
-        state.set_username(known.username.as_str().into());
-        state.set_password(SharedString::new());
-        state.set_passphrase(SharedString::new());
+        // A question alone leaves the name that was typed before.
+        if !known.username.is_empty() || asking == Asking::SignIn {
+            state.set_username(known.username.as_str().into());
+        }
+        if !known.password.0.is_empty() || !known.key_passphrase.0.is_empty() {
+            state.set_remember(true); // it came from the keychain
+        }
+        state.set_password(known.password.0.as_str().into());
+        state.set_passphrase(known.key_passphrase.0.as_str().into());
         state.set_asking_error(error.into());
+        state.set_asking_code(question.is_some());
+        state.set_code(SharedString::new());
+        state.set_code_echo(question.as_ref().is_some_and(|q| q.echo));
+        state.set_code_question(question.map(|q| q.text).unwrap_or_default().into());
+        state.set_code_only(asking == Asking::Waiting);
+        state.set_ask_password(asking == Asking::SignIn);
         state.set_asking(true);
         let _ = self.window.show();
+    }
+
+    /// Ask the user what the server asks, or take the question back.
+    fn follow_question(&mut self, status: &Status) {
+        if status.challenge == self.status.challenge {
+            return;
+        }
+        let over = matches!(status.state, State::Disconnected | State::Blocked);
+        // Once the session has ended, its profile is only in the last status.
+        let id = status.profile_id.as_ref().or(self.status.profile_id.as_ref());
+        let profile = self.profiles.iter().find(|p| Some(&p.id) == id).cloned();
+        match (status.challenge.clone(), profile) {
+            (Some(question), Some(profile)) if over => self.request(ToLink::Ask { profile, question }),
+            (Some(question), Some(profile)) => {
+                self.ask(&profile, Credentials::default(), "", Asking::Waiting, Some(question));
+            }
+            (None, _) if self.asking == Asking::Waiting => {
+                self.asking = Asking::SignIn;
+                self.state().set_code(SharedString::new());
+                self.state().set_asking(false);
+            }
+            _ => {}
+        }
     }
 
     fn set_profiles(&mut self, profiles: Vec<ProfileInfo>) {
@@ -168,10 +234,15 @@ impl Ui {
         });
         state.set_detail(status.detail.as_str().into());
         state.set_pause_timed(status.pause_remaining_secs.is_some());
+        // Its dialog may have been closed; the session still waits.
+        state.set_question_waiting(
+            status.challenge.is_some() && !matches!(status.state, State::Disconnected | State::Blocked),
+        );
         let profile = self.profiles.iter().find(|p| Some(&p.id) == status.profile_id.as_ref());
         state.set_profile_name(status.profile_name.as_deref().unwrap_or_default().into());
         state.set_profile_kind(profile.map(|p| p.kind.label()).unwrap_or_default().into());
         state.set_profile_server(profile.map(|p| row(p).server).unwrap_or_default());
+        state.set_profile_weakness(profile.map(|p| row(p).weakness).unwrap_or_default());
 
         if self.status.state != State::Connecting && status.state == State::Connecting {
             state.set_error(SharedString::new());
@@ -184,16 +255,28 @@ impl Ui {
         }
         let over = |s: State| matches!(s, State::Disconnected | State::Blocked);
         let ended = !over(self.status.state) && over(status.state);
-        let retry = self.profiles.iter().find(|p| Some(&p.id) == self.status.profile_id.as_ref());
+        let retry = self.profiles.iter().find(|p| Some(&p.id) == self.status.profile_id.as_ref()).cloned();
+        self.follow_question(&status);
         match (&status.last_error, retry) {
+            // The question is shown instead of an error.
+            _ if status.challenge.is_some() => {}
             (Some(error), Some(profile)) if ended && status.auth_failed => {
-                self.ask(profile, Credentials { username: state.get_username().into(), ..Default::default() }, error);
+                let known = Credentials { username: state.get_username().into(), ..Default::default() };
+                let question = profile.static_challenge.clone();
+                self.ask(&profile, known, error, Asking::SignIn, question);
             }
             (Some(error), _) if self.dismissed.as_ref() != Some(error) => {
                 state.set_error(link::capitalize(error).into())
             }
             (None, _) => self.dismissed = None,
             _ => {}
+        }
+
+        // Shown once, when it first applies; dismissing it then sticks.
+        let warnings = |s: &Status| s.session.as_ref().map(|d| d.warnings.clone()).unwrap_or_default();
+        let new = warnings(&status);
+        if !new.is_empty() && new != warnings(&self.status) && status.last_error.is_none() {
+            state.set_error(new.join("\n").into());
         }
 
         if let Some(tray) = &self.tray {
@@ -335,28 +418,57 @@ fn wire(window: &AppWindow) {
     });
     state.on_submit_credentials(|| {
         with_ui(|ui| {
-            let state = ui.state();
+            let window = ui.window.clone_strong(); // so `ui` stays free to change
+            let state = window.global::<AppState>();
             let wanted = state.get_asking_for().id;
-            if let Some(profile) = ui.profiles.iter().find(|x| x.id == wanted.as_str()) {
+            let code = state.get_asking_code().then(|| Secret(state.get_code().into()));
+            if ui.asking == Asking::Waiting {
+                ui.send(Command::Respond { response: code.unwrap_or_default() });
+            } else if let Some(profile) = ui.profiles.iter().find(|x| x.id == wanted.as_str()) {
                 let credentials = Credentials {
                     username: state.get_username().into(),
                     password: Secret(state.get_password().into()),
                     key_passphrase: Secret(state.get_passphrase().into()),
+                    response: code,
+                    ..Default::default()
                 };
-                let remember = state.get_remember();
-                ui.request(ToLink::SignIn { profile: profile.clone(), credentials, remember });
+                if ui.asking == Asking::Again {
+                    // The password was not asked for, so the keychain stays as it is.
+                    ui.send(Command::Connect { profile_id: profile.id.clone(), credentials });
+                } else {
+                    let remember = state.get_remember();
+                    ui.request(ToLink::SignIn { profile: profile.clone(), credentials, remember });
+                }
             }
+            ui.asking = Asking::SignIn;
             state.set_password(SharedString::new());
             state.set_passphrase(SharedString::new());
+            state.set_code(SharedString::new());
             state.set_asking(false);
         });
     });
     state.on_cancel_credentials(|| {
         with_ui(|ui| {
+            // Without the answer the sign-in cannot go on. Traffic that is held
+            // while it does stays held.
+            if ui.asking == Asking::Waiting && ui.status.state == State::Connecting {
+                ui.send(Command::Cancel);
+            }
+            ui.asking = Asking::SignIn;
             let state = ui.state();
             state.set_password(SharedString::new());
             state.set_passphrase(SharedString::new());
+            state.set_code(SharedString::new());
             state.set_asking(false);
+        });
+    });
+    state.on_answer_question(|| {
+        act(|ui| {
+            let status = &ui.status;
+            let profile = ui.profiles.iter().find(|p| Some(&p.id) == status.profile_id.as_ref()).cloned();
+            if let (Some(question), Some(profile)) = (status.challenge.clone(), profile) {
+                ui.ask(&profile, Credentials::default(), "", Asking::Waiting, Some(question));
+            }
         });
     });
     state.on_reconnect(|| {
@@ -461,6 +573,7 @@ fn main() -> anyhow::Result<()> {
         status: Status::default(),
         status_at: Instant::now(),
         dismissed: None,
+        asking: Asking::SignIn,
         profiles: vec![],
         samples: VecDeque::new(),
         logs: VecDeque::new(),

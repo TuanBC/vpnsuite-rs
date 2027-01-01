@@ -11,8 +11,10 @@
 //   Windows  ovpn3-engine DEV
 //
 // Protocol: one JSON object per line.
-//   stdin   {"cmd":"start","config":..,"username":..,"password":..,
-//            "key_passphrase":..,"allow_legacy_ciphers":bool}
+//   stdin   {"cmd":"start","config":..,"username":..,"password":..,"response":..,
+//            "password_has_code":bool,"cookie":..,"key_passphrase":..,
+//            "allow_legacy_ciphers":bool}
+//           {"cmd":"respond","text":..}         answers a CR_TEXT event
 //           {"cmd":"ack","id":N,"ok":bool}
 //           {"cmd":"reconnect"}   {"cmd":"stop"}   end of file also stops
 //   stdout  {"t":"log","text":..}
@@ -26,6 +28,7 @@
 // Must come before any other openvpn/ include, as in the core's own client.
 #include <client/ovpncli.cpp> // NOLINT(bugprone-suspicious-include): the core is built this way
 
+#include "pkcs12.hpp"
 #include "protocol.hpp"
 #ifdef _WIN32
 #include "tun_windows.hpp"
@@ -54,8 +57,23 @@ class EngineClient : public platform::Client
   public:
     using platform::Client::Client;
 
+    // Set before connect(). The password holds a one-time code.
+    bool password_has_code = false;
+
     void event(const api::Event &ev) override
     {
+        if (password_has_code && would_send_code_again(ev.name))
+        {
+            Json::Value m;
+            m["t"] = "event";
+            m["name"] = "SESSION_EXPIRED";
+            m["info"] = "";
+            m["error"] = true;
+            m["fatal"] = true;
+            emit(m);
+            stop(); // takes effect before the next sign-in
+            return;
+        }
         if (ev.name == "CONNECTED")
         {
             const api::ConnectionInfo info = connection_info();
@@ -111,6 +129,21 @@ class EngineClient : public platform::Client
         m["ip"] = remote;
         return acks_.request(m);
     }
+
+  private:
+    // When the server no longer accepts its session token, the core drops it and
+    // signs in again with the password, here with the used code in it.
+    bool would_send_code_again(const std::string &event)
+    {
+        api::SessionToken token;
+        const bool has_token = session_token(token);
+        if (has_token)
+            OPENSSL_cleanse(token.session_id.data(), token.session_id.size());
+        had_token_ = had_token_ || has_token;
+        return had_token_ && !has_token && event == "RECONNECTING";
+    }
+
+    bool had_token_ = false;
 };
 
 bool read_command(Json::Value &out)
@@ -141,6 +174,8 @@ int run(platform::Device &device)
     config.guiVersion = start["client"].asString();
     config.tunPersist = true; // also caches resolved server addresses
     config.info = true;
+    // Let the server ask for a one-time code while it signs us in (CR_TEXT).
+    config.ssoMethods = "crtext";
     // Old servers compress, and then nothing would get through. Accept what they
     // send, but never compress our own data: its size would reveal its content.
     config.compressionMode = "asym";
@@ -153,8 +188,28 @@ int run(platform::Device &device)
         config.tlsCertProfileOverride = "legacy-default";
     }
 
+    const Pkcs12 bundle = expand_pkcs12(config.content, config.privateKeyPassword);
+    if (bundle == Pkcs12::wrong_passphrase)
+    {
+        // As an event too, so that the daemon asks for the passphrase again.
+        Json::Value m;
+        m["t"] = "event";
+        m["name"] = "PKCS12_PASSPHRASE";
+        m["info"] = "";
+        m["fatal"] = true;
+        emit(m);
+        emit_exit(true, "The passphrase of the PKCS#12 bundle is wrong");
+        return 1;
+    }
+    if (bundle != Pkcs12::ok)
+    {
+        emit_exit(true, "The PKCS#12 bundle cannot be read; it is damaged or uses encryption that is not supported");
+        return 1;
+    }
+
     Acks acks;
     EngineClient client(acks, device);
+    client.password_has_code = start["password_has_code"].asBool();
 
     const api::EvalConfig eval = client.eval_config(config);
     if (eval.error)
@@ -167,6 +222,9 @@ int run(platform::Device &device)
         api::ProvideCreds creds;
         creds.username = start["username"].asString();
         creds.password = start["password"].asString();
+        // Answers of static and dynamic challenges; both may be empty.
+        creds.response = start["response"].asString();
+        creds.dynamicChallengeCookie = start["cookie"].asString();
         const api::Status status = client.provide_creds(creds);
         if (status.error)
         {
@@ -185,6 +243,8 @@ int run(platform::Device &device)
             const std::string cmd = m["cmd"].isString() ? m["cmd"].asString() : "";
             if (cmd == "ack" && m["id"].isInt() && m["ok"].isBool())
                 acks.resolve(m["id"].asInt(), m["ok"].asBool());
+            else if (cmd == "respond" && m["text"].isString())
+                client.post_cc_msg("CR_RESPONSE," + openvpn::base64->encode(m["text"].asString()));
             else if (cmd == "reconnect")
                 client.reconnect(0);
             else if (cmd == "stop")

@@ -6,25 +6,42 @@ signed in, so resuming takes milliseconds and never asks for your password. Paus
 ![Connection, telemetry, paused and log views](docs/images/views.png)
 
 - **OpenVPN** servers, including older ones (AES-128-CBC), and **WireGuard**, in the kernel or in user space.
+- One-time codes: asked for by the profile, or by the server during sign-in.
+- PKCS#12 (`.p12`) certificates, in the profile or in a file next to it. The bundle stays encrypted as it is; leave the
+  passphrase empty if it has none.
 - Live speed graph, session details, log viewer, tray icon, light and dark theme.
 - Full tunnels cover DNS, and block IPv6 when the VPN cannot carry it. `vpnctl leak-check` shows where traffic goes.
-- After a crash or `kill -9`, routes and DNS are restored when the service restarts.
+- A packet filter holds traffic that does not follow the routes. In a full tunnel, name servers in the local network are
+  refused; if the VPN sends no name server, the app says so, and a `dhcp-option DNS` line in the profile adds one.
+- After a crash or `kill -9`, routes, DNS and the filter are restored when the service restarts.
+  [SECURITY.md](SECURITY.md) says how to remove them by hand.
 
-**Status:** Linux works. The Windows version is tested by the CI on a real Windows, but not yet with a VPN server.
+**Status:** Linux works. The Windows version is tested by the CI on a real Windows, but not yet with a VPN server, and its
+newest packet filter rules have never run on Windows. One-time codes and PKCS#12 were checked by hand on Linux only, and
+have no end-to-end test. That containers and other VPNs stay reachable was tested with stand-ins, not with the real ones.
+
+**Help:** [user guide](docs/USER_GUIDE.md), [troubleshooting](docs/TROUBLESHOOTING.md), [privacy](PRIVACY.md).
 
 ## Windows (experimental)
+
+Download the installer or the portable version from the Releases page. The files are not signed, so Windows warns
+about an unknown publisher; check them against `SHA256SUMS-windows`.
 
 There is an installer and a portable version, which needs no installation but administrator rights at every start. The
 installer is the better choice: only then does the part that talks to VPN servers give up its rights. The CI builds both
 on Windows, see `.github/workflows/package.yml`.
 
 The installer asks who may use the VPN: only you, or everyone who signs in to the computer. You can use it right away,
-without signing out. Unattended setup takes `/VPNUSERS=me` or `/VPNUSERS=everyone`.
+without signing out. Unattended setup takes `/VPNUSERS=me` or `/VPNUSERS=everyone`. `vpnctl` is on the `PATH`.
+Uninstalling keeps your imported VPN profiles unless you choose otherwise; unattended, `/PURGE` deletes them.
 
 ## Install on Ubuntu 24.04
 
+Download the `.deb` and `SHA256SUMS` from the Releases page into one folder, then:
+
 ```bash
-sudo apt install ./dist/vpnsuite_0.1.0_amd64.deb
+sha256sum --ignore-missing -c SHA256SUMS
+sudo apt install ./vpnsuite_*_amd64.deb      # a package you built (below): ./dist/vpnsuite_*_amd64.deb
 sudo usermod -aG vpnsuite "$USER"   # who may control the VPN; sign out and in again
 vpn-gui
 ```
@@ -39,18 +56,23 @@ vpnctl resume
 ```
 
 While paused your traffic is **not** protected. If the connection drops by itself, traffic is held back instead, until the
-VPN is back or you pause or disconnect.
+VPN is back or you pause or disconnect. Connecting again from that state keeps traffic held until the new tunnel is up, and
+so does a timed pause that ends when the VPN is gone. Stopping the service or shutting down the computer removes the
+protection.
+
+The Linux service needs `nftables`, which the package depends on. Without a working packet filter it does not connect.
 
 ## Security and releases
 
-How the program protects itself and how to report a problem: [SECURITY.md](SECURITY.md). How versions and nightly builds are
+How the program protects itself and how to report a problem: [SECURITY.md](SECURITY.md) and
+[what each state lets through](docs/SECURITY_MODEL.md). How versions and nightly builds are
 made: [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Build
 
 See the commands in [CLAUDE.md](CLAUDE.md). `packaging/linux/build-deb.sh` builds the package.
 
-Not supported yet: one-time codes and browser sign-in, proxies, PKCS#12 files. Not planned: bridged (tap) and static-key
+Not supported yet: browser sign-in, proxies. Not planned: bridged (tap) and static-key
 profiles, `fragment`, and Blowfish or 3DES encryption.
 Commands in profiles (`up`, `PostUp`, plugins) are never run.
 

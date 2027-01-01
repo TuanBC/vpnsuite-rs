@@ -2,3 +2,4 @@
 # in scripts/fetch-openvpn3-core.sh. One per line: ID, then why it does not apply.
 CVE-2021-3547 affects 3.6 and 3.6.1; later releases are fixed
 CVE-2023-6247 affects versions up to 3.8.3; later releases are fixed
+CVE-2026-106017 affects 3.4 to 3.11.7; later releases are fixed

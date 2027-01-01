@@ -1,0 +1,15 @@
+{{#each licenses}}
+--------------------------------------------------------------------------------
+{{! The output is a plain text file, where HTML escaping would garble names and licences. }}
+{{! nosemgrep }}
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+  {{! nosemgrep }}
+  {{crate.name}} {{crate.version}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}
+{{/each}}
+
+{{! nosemgrep }}
+{{{text}}}
+{{/each}}

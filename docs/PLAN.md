@@ -12,7 +12,7 @@ vpn-gui (Slint, unprivileged, tray)      vpnctl (headless)
         └──────────── JSON lines over a Unix socket / named pipe ───────────┐
 vpn-daemon (root / Windows service)                                         │
    ├── controller   one task, owns the session; all changes are sequential ◄┘
-   ├── core-net     routes, DNS, IPv6 guard, crash journal
+   ├── core-net     routes, DNS, IPv6 guard, packet filter, crash journal
    └── backend      asks for changes, never makes them
          ├── OpenVPN     ovpn3-engine, a process without privileges
          └── WireGuard   the kernel, or wg-userspace, also without privileges
@@ -21,7 +21,7 @@ vpn-daemon (root / Windows service)                                         │
 | Path | Role |
 | :--- | :--- |
 | `crates/protocol` | IPC types, `.ovpn` parser and sanitizer |
-| `crates/core-net` | Journaled route, DNS and IPv6 changes; the only code that alters the system |
+| `crates/core-net` | Journaled route, DNS, IPv6 and packet filter changes; the only code that alters the system |
 | `crates/backend` | The contract between the daemon and a tunnel protocol |
 | `crates/backend-openvpn`, `crates/backend-wireguard` | The two protocols |
 | `crates/daemon` | Session state machine, telemetry, logs, local socket |
@@ -37,10 +37,27 @@ Traffic is **not protected** while paused, and the UI says so.
 ### What happens when the VPN ends by itself
 
 While it reconnects, routes stay in place and traffic waits. If the session ends for good without the user asking (rejected
-password, wrong certificate, crashed engine), the state becomes **Blocked**: traffic is refused until the user connects again
-or disconnects. Behind every tunnel route stands a second one that refuses the traffic, so there is no gap even when the
-tunnel disappears suddenly. Only Pause and Disconnect allow normal traffic, and a restart of the service after a crash, which
-restores the network.
+password, wrong certificate, crashed engine) after it had protected traffic, the state becomes **Blocked**: traffic is
+refused until the user connects again or disconnects. Behind every tunnel route stands a second one that refuses the
+traffic, so there is no gap even when the tunnel disappears suddenly. Connecting again from Blocked stays blocked until the
+new tunnel is up, and a timed pause that cannot end in protection ends in Blocked. A session that ends during an open-ended
+pause ends Disconnected, because the user had opened the traffic. Apart from Pause and Disconnect, only stopping the service,
+or its restart after a crash, puts the normal network back. [SECURITY_MODEL.md](SECURITY_MODEL.md) has every state.
+
+### What routes cannot hold
+
+A network can hand out more specific routes, and a program can bind to a network card. A packet filter (nftables, Windows
+filters) stands next to the routes for that: the server is reachable only by the VPN's programs on the profile's ports
+(with WireGuard on Windows by any program: a driver has no program to name), name lookups pass only through a full tunnel,
+and only private and link-local networks count as local. The filter is journaled like a route, installed only while traffic
+is protected, and removed by Pause and Disconnect, and by stopping the service. On Linux it leaves containers, virtual
+machines and other tunnels' private networks reachable. A package upgrade does not restart a service that is protecting
+traffic. Linux needs `nftables`; without a filter, connecting fails. See [SECURITY.md](../SECURITY.md) for the limits.
+
+While traffic is held, the system's lookups lead nowhere, so the daemon reads the hosts file and asks the name servers
+from before the VPN for the server's address. **Open:** keeping traffic blocked across a restart of the service; today
+the service restores the network when it stops. **Open:** OpenVPN 3 Core keeps the addresses of a session, so a server
+that moves while connected needs a new connection.
 
 ## Part A: OpenVPN
 
@@ -51,12 +68,28 @@ restores the network.
 | **M3** Slint UI: four views, tray, `AboutSlint` | **done** on Linux. The file dialogs (import, export) are not tested: they need a desktop portal |
 | **M4** Packages, soak tests | `.deb` **done**, tested as a sandboxed service under systemd. Wi-Fi/LAN switch, forced kill and 200 pause/resume cycles pass. **Open:** a soak test over days, other distributions |
 | VPN Gate | Tested against SoftEther, the server software VPN Gate runs, with an original VPN Gate client certificate. All 97 profiles listed on 2026-12-31 import. **Open:** a session with a public server; the cloud container only lets web traffic out |
-| Windows: routes, DNS, IPv6 guard, firewall filters | **built**: compiles, and its logic has tests, but it has never run on Windows. Needs Windows 10 2004 or newer |
-| Windows: service, named pipe, OpenVPN 3 engine, WireGuardNT | **built**, never run on Windows. Under Wine the pipe works, and the engine runs a complete session with a real server through a stand-in for `wintun.dll` (`tests/windows-engine/run.sh`) |
-| Windows: installer, CI job | written, never built or run. `tests/windows-package.ps1` checks an installation |
+| Leak protection (packet filter, DNS, server exception) | **done** on Linux, groups `blocked` and `filter` in `tests/integration.sh`; containers and another VPN only with stand-ins |
+| Windows: routes, DNS, IPv6 guard, firewall filters | **done** for what CI runs on a real Windows (`windows_live`): routes, firewall filters, DNS rules, crash recovery. Not run there: the full-tunnel test, which needs a spare adapter. **Built** only, never run on Windows: the filter rules for the server's address and for name lookups, and the lookup past the tunnel (unit tests). Needs Windows 10 2004 or newer |
+| Windows: service, named pipe, OpenVPN 3 engine, WireGuardNT | **built**. CI on a real Windows runs the service and named pipe, and starts the OpenVPN engine with its adapter against a server that never answers. **Not tested on Windows:** a session with a VPN server, and WireGuardNT. Under Wine the engine runs a complete session with a real server through a stand-in for `wintun.dll` (`tests/windows-engine/run.sh`) |
+| Windows: installer, CI job | **done** for what CI runs: builds the installer and the portable ZIP, then `tests/windows-package.ps1` installs, uses and removes it, and `tests/windows-portable.ps1` runs the portable one. **Not tested:** the window of `vpn-gui`, a restart of Windows, sleep, and a desktop edition on someone's own computer |
 
-Known gaps: the UI uses about 30 MB of memory, above the 9–17 MB goal. One-time codes, browser sign-in, proxies, tap and
-PKCS#12 are not supported.
+Known gaps: the UI uses about 30 MB of memory, above the 9–17 MB goal. Browser sign-in, proxies and tap are not
+supported.
+
+One-time codes (`static-challenge`, the dynamic challenge `CRV1`, and `CR_TEXT` questions during sign-in) are **built**. On
+2026-12-31 the daemon, `vpnctl` and the engine passed a session of each kind with an OpenVPN 2.6 server, run by hand on
+Linux, and the app's dialogs were checked against a stand-in for the daemon. With `static-challenge ... concat` the code is
+part of the password; the engine does not let OpenVPN 3 send it again when the server refuses its session token (checked by
+hand with the engine alone against an OpenVPN 2.6 server with `auth-gen-token`). **Open:** a group in
+`tests/integration.sh`.
+
+PKCS#12 bundles are **built**. The client puts the file into the profile as `<pkcs12>`, and the engine helper, which has no
+privileges, turns it into PEM in memory. Checked by hand on 2026-12-31 with bundles from OpenSSL 3 (AES, and RC2 with
+`-legacy`) against an OpenVPN 2.6 server; the AES one also with the Windows build under Wine. The MinGW build used under Wine
+has OpenSSL without the legacy provider, so it cannot read RC2 bundles. The released engine is built with MSVC and vcpkg,
+whose static OpenSSL has that provider built in, going by its build files: RC2 bundles should work there, but that is not
+built or tested here. **Open:** a group in `tests/integration.sh`; a bundle with
+intermediate certificates.
 
 ### Old OpenVPN profiles
 
@@ -66,21 +99,31 @@ reveal its content. Blowfish (`BF-CBC`), 3DES and the like stay unsupported (own
 profile warns, connecting works if the server also offers AES, and otherwise the reason is given. `fragment`, bridged (tap)
 and static-key profiles are refused at import with the reason. The group `old` in `tests/integration.sh` covers this.
 
+OpenVPN 3 does not enforce `ns-cert-type`: it also accepts a certificate without the Netscape type. A profile whose only
+server check this is, is refused at import; beside `remote-cert-tls`, `verify-x509-name` or the like it is left out with a
+warning (unit tests). Old PKIs that need it have to name the server with `verify-x509-name`.
+
 ### Security checks
 
 `scripts/security-scan.sh` runs the same checks locally and in CI, on every push and weekly: Semgrep (public rules plus
 `.semgrep/rules.yml` for this project's own), Trivy, cargo-deny, gitleaks, zizmor, cppcheck, ShellCheck, and searches for
 binaries, invisible characters and unsafe downloads. Clang's static analyzer checks the engine. All of them are free and
-open source, and `scripts/ci.sh` runs everything without GitHub. Actions are pinned to commits, scanners to
+open source, and `scripts/ci.sh` runs the Linux checks without GitHub. Actions are pinned to commits, scanners to
 checksums. Every check was tried against a planted problem.
+
+The C libraries and drivers that ship are in no lock file, so releases and nightlies scan their SBOMs with grype, and the
+programs are built with `cargo auditable`, so that scanners can read their crates. CI fuzzes what reads hostile input
+(`fuzz/`). A weekly workflow runs longer fuzzing and the end-to-end tests with a sanitized engine, and checks what was
+published and what is pinned by hand (`.github/workflows/watch.yml`).
 
 **Attack review (2026-12-31).** An independent review attacked the code with proofs of concept and about 27 million fuzzing
 runs. It found no way to root, no access to root's files and no memory error, but 11 problems, all fixed. The worst: anyone
 on the way to the server could end a session with a wrong certificate, and traffic went out unprotected. The group `attacks`
 in `tests/integration.sh` repeats these attacks.
 
-Not covered: no scanner recognises the vendored OpenVPN 3 Core, so watch its releases and update the pin in
-`scripts/fetch-openvpn3-core.sh`. Scanners find known patterns; they do not prove that there are no vulnerabilities.
+Not covered: no scanner reads the version of the vendored OpenVPN 3 Core from the programs. The SBOMs name it, so that
+grype finds its CVEs there, the CVE database is searched for it by name, and the weekly run
+reports a new release, but updating the pin in `scripts/fetch-openvpn3-core.sh` is by hand. Scanners find known patterns; they do not prove that there are no vulnerabilities.
 
 Decisions that differ from the first draft:
 

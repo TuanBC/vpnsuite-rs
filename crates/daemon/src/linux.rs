@@ -44,10 +44,17 @@ struct Args {
     /// Name of the tunnel interface
     #[arg(long, default_value = "vpnsuite0")]
     dev: String,
+    /// Put back routes, DNS and the packet filter as they were before the VPN,
+    /// and exit. For when the service is gone after a crash and cannot start.
+    #[arg(long)]
+    recover: bool,
 }
 
 pub fn main() -> Result<()> {
     let args = Args::parse();
+    if args.recover {
+        return crate::recover(&args.state_dir, &args.dev);
+    }
     let account = find_account(&args.engine_user)
         .with_context(|| format!("the account \"{}\" does not exist or is root", args.engine_user))?;
     let programs = Programs {

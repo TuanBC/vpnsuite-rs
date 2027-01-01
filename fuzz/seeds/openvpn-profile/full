@@ -1,0 +1,17 @@
+client
+dev tun
+proto udp
+remote vpn.example.com 1194
+auth-user-pass saved.txt
+auth SHA256 # note
+; comment
+verify-x509-name "CN=a \"b\" c" subject
+up /tmp/x
+<ca>
+-----BEGIN CERTIFICATE-----
+QUJD
+-----END CERTIFICATE-----
+</ca>
+<connection>
+remote 2001:db8::1 443 tcp
+</connection>
