@@ -259,7 +259,11 @@ impl Lab {
     }
 
     fn connect(&mut self) -> Result<()> {
-        self.command(Command::Connect { profile_id: self.profile.clone(), credentials: Credentials::default() })
+        self.command(Command::Connect {
+            profile_id: self.profile.clone(),
+            credentials: Credentials::default(),
+            retry: false,
+        })
     }
 
     fn command(&mut self, command: Command) -> Result<()> {
@@ -753,7 +757,7 @@ fn a_name_is_looked_up_by_the_daemon_while_traffic_is_held() {
     let (named, _) = lab.c.store.import("named", &PROFILE.replace("5.5.5.5", "vpn.example")).unwrap();
     let connect = |lab: &mut Lab| {
         let profile_id = named.id.clone();
-        lab.command(Command::Connect { profile_id, credentials: Credentials::default() }).unwrap();
+        lab.command(Command::Connect { profile_id, credentials: Credentials::default(), retry: false }).unwrap();
     };
     let resolve = |lab: &mut Lab, id| lab.event(BackendEvent::Resolve { id, host: "vpn.example".into() });
 
@@ -1118,7 +1122,7 @@ fn a_lie_about_the_tunnel_of_a_running_session_keeps_traffic_blocked() {
 fn other(lab: &mut Lab) -> (String, Command) {
     let text = PROFILE.replace("5.5.5.5", "6.6.6.6");
     let id = lab.c.store.import("home", &text).unwrap().0.id;
-    (id.clone(), Command::Connect { profile_id: id, credentials: Credentials::default() })
+    (id.clone(), Command::Connect { profile_id: id, credentials: Credentials::default(), retry: false })
 }
 
 #[test]
@@ -1197,7 +1201,7 @@ fn a_switch_that_cannot_work_changes_nothing_and_disconnect_ends_one() {
     let (id, connect) = other(&mut lab);
     lab.connected();
     assert!(lab.connect().is_err(), "the same profile again");
-    let missing = Command::Connect { profile_id: "gone".into(), credentials: Credentials::default() };
+    let missing = Command::Connect { profile_id: "gone".into(), credentials: Credentials::default(), retry: false };
     assert!(lab.command(missing).is_err());
     assert_eq!((lab.fakes.get().stopped, lab.state()), (0, State::Connected));
     lab.command(connect).unwrap();
@@ -1206,4 +1210,107 @@ fn a_switch_that_cannot_work_changes_nothing_and_disconnect_ends_one() {
     lab.exit(None);
     assert!(lab.open() && lab.state() == State::Disconnected);
     assert_eq!(lab.fakes.get().started, 1);
+}
+
+// A connect that is to be retried goes on until it is up or given up.
+
+fn connect_and_retry(lab: &mut Lab) {
+    let profile_id = lab.profile.clone();
+    lab.command(Command::Connect { profile_id, credentials: Credentials::default(), retry: true }).unwrap();
+}
+
+/// Let the wait before the next attempt pass.
+fn wait_out(lab: &mut Lab) {
+    lab.c.retry.as_mut().expect("retrying").due = Some(Instant::now());
+    lab.tick();
+}
+
+#[test]
+fn a_failed_connect_is_retried_with_longer_waits_until_it_is_up() {
+    let mut lab = Lab::new();
+    connect_and_retry(&mut lab);
+    let mut waits = Vec::new();
+    for attempt in 1..=8 {
+        assert_eq!(lab.fakes.get().started, attempt);
+        lab.exit(Some("The server cannot be found or reached"));
+        let status = lab.c.status();
+        assert_eq!(status.state, State::Connecting);
+        assert!(!status.held && lab.open(), "nothing was protected");
+        assert!(status.last_error.is_some() && status.profile_id.is_some());
+        lab.tick();
+        assert_eq!(lab.fakes.get().started, attempt, "tried again at once");
+        waits.push(lab.c.retry.as_ref().unwrap().wait.as_secs());
+        wait_out(&mut lab);
+        assert!(lab.c.status().last_error.is_some(), "the reason is gone");
+    }
+    assert_eq!(waits, [4, 8, 16, 32, 60, 60, 60, 60]);
+    lab.come_up();
+    assert_eq!(lab.state(), State::Connected);
+    assert!(lab.c.retry.is_none() && lab.c.status().last_error.is_none());
+    // A loss after that is an ordinary one.
+    lab.exit(Some("gone"));
+    assert_eq!(lab.state(), State::Blocked);
+}
+
+#[test]
+fn a_start_that_fails_on_a_later_attempt_is_retried() {
+    let mut lab = Lab::new();
+    connect_and_retry(&mut lab);
+    lab.exit(Some("no answer"));
+    lab.fakes.get().fail_start = true;
+    wait_out(&mut lab);
+    assert_eq!(lab.state(), State::Connecting);
+    wait_out(&mut lab);
+    assert_eq!(lab.fakes.get().started, 2);
+}
+
+#[test]
+fn retrying_ends_when_asked_or_when_it_cannot_help() {
+    // Between attempts and during one.
+    for command in [Command::Disconnect, Command::Cancel] {
+        for during in [false, true] {
+            let mut lab = Lab::new();
+            connect_and_retry(&mut lab);
+            if !during {
+                lab.exit(Some("no answer"));
+            }
+            lab.command(command.clone()).unwrap();
+            if during {
+                lab.exit(None);
+            }
+            assert_eq!(lab.state(), State::Disconnected, "{command:?} {during}");
+            assert!(lab.c.retry.is_none() && lab.open());
+        }
+    }
+    // A rejected password must not be sent again, nor anything without the user.
+    let mut lab = Lab::new();
+    connect_and_retry(&mut lab);
+    lab.event(BackendEvent::Fatal(Failure { message: "wrong password".into(), credentials: true }));
+    lab.exit(None);
+    assert!(lab.state() == State::Disconnected && lab.c.retry.is_none());
+    let mut lab = Lab::new();
+    connect_and_retry(&mut lab);
+    ask(&mut lab, Some("CRV1:x"));
+    lab.exit(Some("the server asks"));
+    assert!(lab.state() == State::Disconnected && lab.c.retry.is_none());
+}
+
+#[test]
+fn a_retry_from_blocked_keeps_traffic_blocked() {
+    let mut lab = Lab::new();
+    lab.blocked();
+    connect_and_retry(&mut lab);
+    lab.exit(Some("no answer"));
+    assert!(!lab.open() && lab.c.status().held);
+    assert_eq!(lab.state(), State::Connecting);
+    lab.tick();
+    assert!(!lab.open());
+    wait_out(&mut lab);
+    assert!(!lab.open() && lab.fakes.get().started == 3);
+    lab.exit(Some("no answer"));
+    // Giving up the attempt stays blocked; only disconnecting opens.
+    lab.command(Command::Cancel).unwrap();
+    assert!(!lab.open() && lab.state() == State::Blocked);
+    lab.command(Command::Disconnect).unwrap();
+    assert!(lab.open() && lab.state() == State::Disconnected);
 }

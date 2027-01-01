@@ -19,7 +19,9 @@ PartOf=vpnsuite.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-TimeoutStartSec=120
+# It goes on until the tunnel is up, also when the server or the network is not there
+# yet. "vpnctl disconnect" ends it; stopping this unit does not.
+TimeoutStartSec=infinity
 # No rights of its own: only the group that may control the VPN.
 DynamicUser=yes
 SupplementaryGroups=vpnsuite
@@ -29,7 +31,7 @@ EnvironmentFile=-/etc/vpnsuite-secrets/%i.env
 LoadCredential=secrets:/etc/vpnsuite-secrets/%i
 # The service counts as started before it listens, so wait until it answers.
 # Not %I: that would turn every "-" of the name into "/".
-ExecStart=/bin/sh -c 'n=0; until /usr/bin/vpnctl status >/dev/null 2>&1 || [ $$n -ge 50 ]; do n=$$((n+1)); sleep 0.2; done; exec /usr/bin/vpnctl connect "$${VPN_PROFILE:-$$1}" $${VPN_USERNAME:+--username "$$VPN_USERNAME"} --password-stdin <"$$CREDENTIALS_DIRECTORY/secrets"' sh %i
+ExecStart=/bin/sh -c 'n=0; until /usr/bin/vpnctl status >/dev/null 2>&1 || [ $$n -ge 50 ]; do n=$$((n+1)); sleep 0.2; done; exec /usr/bin/vpnctl connect --retry "$${VPN_PROFILE:-$$1}" $${VPN_USERNAME:+--username "$$VPN_USERNAME"} --password-stdin <"$$CREDENTIALS_DIRECTORY/secrets"' sh %i
 # No ExecStop on purpose: disconnecting opens direct access, so it is left to you.
 NoNewPrivileges=yes
 ProtectSystem=strict

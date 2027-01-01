@@ -57,6 +57,8 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - A saved password is stored only after the server has accepted it.
 - Choosing another profile while connected or paused switches to it (app, tray and `vpnctl connect`), holding
   traffic in between; a switch that fails ends Blocked.
+- The connection that the app makes on start, and `vpnctl connect --retry` (used by the example systemd unit), are tried
+  again with longer waits until they are up or you disconnect.
 - `vpnctl rename` gives a profile another name.
 - `vpnctl logs` gives the date and the offset from UTC (ISO 8601, local time), `vpnctl status` gives lengths of time in
   words and says that traffic is unprotected while paused, and a service that cannot be reached is answered with what to

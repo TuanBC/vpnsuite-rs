@@ -226,13 +226,20 @@ impl Ui {
 
     fn reconnect(&self) {
         if let Some(profile) = self.profiles.iter().find(|p| Some(&p.id) == self.status.profile_id.as_ref()) {
-            self.request(ToLink::Connect(profile.clone()));
+            self.request(ToLink::Connect(profile.clone(), false));
         }
     }
 
     fn connect(&self, id: &str) {
         if let Some(profile) = self.profiles.iter().find(|p| p.id == id) {
-            self.request(ToLink::Connect(profile.clone()));
+            self.request(ToLink::Connect(profile.clone(), false));
+        }
+    }
+
+    /// Nobody may be watching, and the network may not be there yet.
+    fn connect_on_launch(&self, id: &str) {
+        if let Some(profile) = self.profiles.iter().find(|p| p.id == id) {
+            self.request(ToLink::Connect(profile.clone(), true));
         }
     }
 
@@ -305,7 +312,7 @@ impl Ui {
                     && self.status.state == State::Disconnected
                     && let Some(id) = &self.settings.last_profile
                 {
-                    self.connect(id);
+                    self.connect_on_launch(id);
                 }
             }
             ToUi::Unavailable { title, message } => {
@@ -697,7 +704,7 @@ pub fn wire(window: &AppWindow) {
     state.on_connect(|p| {
         with_ui(|ui| {
             if let Some(profile) = ui.profiles.iter().find(|x| x.id == p.id.as_str()) {
-                ui.request(ToLink::Connect(profile.clone()));
+                ui.request(ToLink::Connect(profile.clone(), false));
             }
         });
     });
@@ -719,7 +726,7 @@ pub fn wire(window: &AppWindow) {
                 };
                 if ui.asking == Asking::Again {
                     // The password was not asked for, so the keychain stays as it is.
-                    ui.send(Command::Connect { profile_id: profile.id.clone(), credentials });
+                    ui.send(Command::Connect { profile_id: profile.id.clone(), credentials, retry: false });
                 } else {
                     let remember = state.get_remember();
                     ui.request(ToLink::SignIn { profile: profile.clone(), credentials, remember });
@@ -862,7 +869,7 @@ fn tray() -> Option<AppTray> {
     tray.on_connect(|index| {
         act(|ui| {
             if let Some(profile) = usize::try_from(index).ok().and_then(|i| ui.profiles.get(i)) {
-                ui.request(ToLink::Connect(profile.clone()));
+                ui.request(ToLink::Connect(profile.clone(), false));
             }
         });
     });

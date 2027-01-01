@@ -420,6 +420,31 @@ unwatch_direct() {
     grep -q got "$work/seen" && ! grep -F "got 10.80." "$work/seen"
 }
 
+waiting_to_retry() { [[ "$(ctl --json status | jq -r '"\(.state) \(.detail)"')" == "connecting Waiting to try again" ]]; }
+
+# A connect that is to be retried goes on by itself, until told to stop.
+retrying() {
+    "$lab" stop-server full >/dev/null 2>&1
+    ctl connect full --retry -u test --password-stdin --no-wait <<<test >/dev/null
+    pkill -KILL -x ovpn3-engine # the attempt fails
+    check "a failed attempt is to be tried again" until_true 5 waiting_to_retry
+    check "  with traffic direct meanwhile, as before it" equal "$(web)" 10.80.1.2
+    "$lab" start-server full >/dev/null 2>&1
+    check "  and connects when the server is there" until_true 90 is state connected
+    check "  through the tunnel" in_tunnel
+    ctl disconnect >/dev/null
+    "$lab" stop-server full >/dev/null 2>&1
+    ctl connect full --retry -u test --password-stdin --no-wait <<<test >/dev/null
+    pkill -KILL -x ovpn3-engine
+    until_true 5 waiting_to_retry
+    check "disconnect ends the retrying" ctl disconnect
+    sleep 5
+    check "  for good" equal "$(state)" disconnected
+    check "  leaving no engine" no_engine
+    check "  and nothing changed" clean
+    "$lab" start-server full >/dev/null 2>&1
+}
+
 # Another profile takes over without traffic ever going direct.
 switching() {
     connect full
@@ -445,6 +470,7 @@ switching() {
 
 # Only Pause and Disconnect may open direct traffic: not connecting again.
 test_blocked() {
+    retrying
     switching
     connect full
     check "a crashed engine blocks" crash_engine
@@ -1017,6 +1043,15 @@ test_wireguard() {
     check "  and leaves traffic alone" equal "$(web)" 10.80.1.2
     ctl disconnect >/dev/null
     check "  and cleans up" clean
+
+    sed "s|^Endpoint = .*|Endpoint = nowhere.invalid:51820|" "$lab_dir/profiles/wg.conf" >"$work/unnamed.conf"
+    ctl import "$work/unnamed.conf" >/dev/null 2>&1
+    ctl connect unnamed --retry --no-wait >/dev/null
+    check "a server name that cannot be looked up is tried again" until_true 15 waiting_to_retry
+    check "  and said" bash -c "ip netns exec ovl-client '$bin/vpnctl' status | grep -q 'cannot be found'"
+    ctl disconnect >/dev/null
+    check "  until disconnect" equal "$(state)" disconnected
+    check "  leaving nothing" clean
 
     start=$(now_ms)
     check "connects" ctl connect wg

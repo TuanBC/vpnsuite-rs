@@ -127,6 +127,11 @@ struct SignIn {
     /// Return immediately
     #[arg(long)]
     no_wait: bool,
+    /// If it cannot connect, have the service try again, with longer waits,
+    /// until it can or until `vpnctl disconnect`. Not after a rejected sign-in,
+    /// and not with a one-time code
+    #[arg(long)]
+    retry: bool,
 }
 
 #[derive(clap::Args, Default)]
@@ -479,8 +484,10 @@ async fn connect_and_wait(
     profile_id: &str,
     mut credentials: Credentials,
     from_stdin: bool,
+    retry: bool,
 ) -> Result<Status> {
     let connect = |credentials: &Credentials| Command::Connect {
+        retry,
         profile_id: profile_id.to_owned(),
         credentials: credentials.clone(),
     };
@@ -488,7 +495,15 @@ async fn connect_and_wait(
     let Reply::Status(mut status) = call(client, Command::Subscribe).await? else { bail!("unexpected reply") };
     let mut answered = None;
     let mut page = None;
+    let mut failure = None;
     loop {
+        // While the service goes on trying, say why the last attempt failed.
+        if retry && status.state == State::Connecting && status.last_error != failure {
+            failure.clone_from(&status.last_error);
+            if let Some(e) = &failure {
+                eprintln!("{}. Trying again; `vpnctl disconnect` stops that.", printable(e));
+            }
+        }
         if status.sign_in_url != page {
             page = status.sign_in_url.clone();
             if let Some(url) = &page {
@@ -530,7 +545,7 @@ async fn version_mismatch(client: &mut Client) -> Option<String> {
 
 /// Ask for what the profile needs, and connect.
 async fn connect(client: &mut Client, profile: &ProfileInfo, how: SignIn) -> Result<Reply> {
-    let SignIn { username, password_stdin, no_wait } = how;
+    let SignIn { username, password_stdin, no_wait, retry } = how;
     let mut credentials = Credentials::default();
     if profile.needs_credentials {
         credentials.username = match username {
@@ -557,9 +572,9 @@ async fn connect(client: &mut Client, profile: &ProfileInfo, how: SignIn) -> Res
         };
     }
     if no_wait {
-        call(client, Command::Connect { profile_id: profile.id.clone(), credentials }).await
+        call(client, Command::Connect { profile_id: profile.id.clone(), credentials, retry }).await
     } else {
-        let status = connect_and_wait(client, &profile.id, credentials, password_stdin).await?;
+        let status = connect_and_wait(client, &profile.id, credentials, password_stdin, retry).await?;
         Ok(Reply::Status(Box::new(status)))
     }
 }

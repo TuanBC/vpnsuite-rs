@@ -109,7 +109,7 @@ impl Service {
         asked
             .iter()
             .filter_map(|c| match c {
-                Command::Connect { profile_id, credentials: c } => {
+                Command::Connect { profile_id, credentials: c, .. } => {
                     Some((profile_id.clone(), c.username.clone(), c.password.0.clone(), c.key_passphrase.0.clone()))
                 }
                 _ => None,
@@ -222,4 +222,18 @@ fn completions_and_manual_pages_need_no_service() {
     let page = std::fs::read_to_string(dir.join("vpnctl-connect.1")).unwrap();
     assert!(page.starts_with(".ie") || page.contains(".TH"), "{page}");
     assert!(dir.join("vpnctl.1").exists() && dir.join("vpnctl-reconnect.1").exists());
+}
+
+#[test]
+fn the_service_is_asked_to_keep_trying_only_when_told_to() {
+    for (args, wanted) in [
+        (&["connect", "keyed", "--password-stdin"][..], false),
+        (&["connect", "keyed", "--retry", "--password-stdin"], true),
+    ] {
+        let service = service(State::Disconnected);
+        let done = service.run(args, "\n");
+        assert!(done.status.success(), "{}", text(&done.stderr));
+        let asked = service.asked.lock().unwrap();
+        assert!(asked.iter().any(|c| matches!(c, Command::Connect { retry, .. } if *retry == wanted)));
+    }
 }

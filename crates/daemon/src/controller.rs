@@ -34,6 +34,10 @@ const MAX_PENDING_TIME: Duration = Duration::from_secs(10 * 60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const ROLLBACK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// How long to wait before the first new attempt of a connect that is to be
+/// retried; each further wait is twice as long, up to the longest.
+const FIRST_RETRY: Duration = Duration::from_secs(2);
+const LONGEST_RETRY: Duration = Duration::from_secs(60);
 /// What may wait to be processed, so that an engine gone wild cannot fill the
 /// memory: log lines and other events separately, so that a flood of lines does
 /// not push out the events a connection needs.
@@ -96,6 +100,8 @@ struct Session {
     /// Started while traffic was blocked, so however it ends, traffic stays
     /// blocked unless the user asks otherwise.
     held: bool,
+    /// Signing in needed a person, so nobody may try again without one.
+    asked_user: bool,
     /// Server addresses that the profile states itself.
     literals: Vec<IpAddr>,
     /// Routes past the tunnel that have been reported.
@@ -107,6 +113,16 @@ struct Session {
 struct Next {
     profile: ProfileInfo,
     credentials: Credentials,
+    retry: bool,
+}
+
+/// A connect that is to be tried again until it comes up.
+struct Retry {
+    profile: ProfileInfo,
+    credentials: Credentials,
+    wait: Duration,
+    /// When to, while no session runs.
+    due: Option<Instant>,
 }
 
 /// Helpers the backends start.
@@ -230,6 +246,7 @@ pub struct Controller<B: Backend> {
     events: broadcast::Sender<Event>,
     session: Option<Session>,
     next: Option<Next>,
+    retry: Option<Retry>,
     /// The profile of a session that ended by itself. Its traffic is refused.
     blocked: Option<ProfileInfo>,
     question: Option<Question>,
@@ -276,6 +293,7 @@ impl<B: Backend> Controller<B> {
             events,
             session: None,
             next: None,
+            retry: None,
             blocked: None,
             question: None,
             waiting: Arc::default(),
@@ -333,6 +351,9 @@ impl<B: Backend> Controller<B> {
     pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Msg>) {
         loop {
             let mut wake = self.next_tick;
+            if let Some(due) = self.retry.as_ref().and_then(|r| r.due) {
+                wake = wake.min(due);
+            }
             if let Some(flush) = self.log_flush {
                 wake = wake.min(flush);
             }
@@ -382,6 +403,9 @@ impl<B: Backend> Controller<B> {
         }
         if self.change_due.is_some_and(|due| due <= now) {
             self.follow_network_change(now);
+        }
+        if self.retry.as_ref().and_then(|r| r.due).is_some_and(|due| due <= now) {
+            self.try_again();
         }
         if self.next_tick > now {
             return;
@@ -503,6 +527,7 @@ impl<B: Backend> Controller<B> {
                     bail!("this profile is about to be connected; disconnect first");
                 }
                 self.store.remove(&profile_id)?;
+                self.retry.take_if(|r| r.profile.id == profile_id);
                 self.question.take_if(|q| q.profile_id() == profile_id);
                 self.profiles_changed();
                 Reply::Ok
@@ -525,8 +550,8 @@ impl<B: Backend> Controller<B> {
                 self.profiles_changed();
                 Reply::Ok
             }
-            Command::Connect { profile_id, credentials } => {
-                self.connect(&profile_id, credentials)?;
+            Command::Connect { profile_id, credentials, retry } => {
+                self.connect(&profile_id, credentials, retry)?;
                 Reply::Ok
             }
             Command::Disconnect => {
@@ -585,13 +610,68 @@ impl<B: Backend> Controller<B> {
         let _ = self.events.send(Event::Profiles(self.store.list()));
     }
 
-    fn connect(&mut self, profile_id: &str, credentials: Credentials) -> Result<()> {
+    fn connect(&mut self, profile_id: &str, credentials: Credentials, retry: bool) -> Result<()> {
         // Before anything else: settings that no longer suit must change nothing.
         let (info, profile) = self.prepare(profile_id, &credentials)?;
         if self.session.is_some() {
-            return self.switch(Next { profile: info, credentials });
+            return self.switch(Next { profile: info, credentials, retry });
         }
-        self.start(info, profile, credentials)
+        self.start_and_retry(info, profile, credentials, retry)
+    }
+
+    /// Start what was asked for, which ends what was being retried.
+    fn start_and_retry(
+        &mut self,
+        info: ProfileInfo,
+        profile: Profile,
+        credentials: Credentials,
+        retry: bool,
+    ) -> Result<()> {
+        // A one-time code is good once.
+        let again = retry && credentials.response.is_none() && info.static_challenge.is_none();
+        let again = again.then(|| Retry {
+            profile: info.clone(),
+            credentials: credentials.clone(),
+            wait: FIRST_RETRY,
+            due: None,
+        });
+        if retry && again.is_none() {
+            self.log(Severity::Info, "A sign-in with a one-time code is not tried again by itself");
+        }
+        self.start(info, profile, credentials)?;
+        self.retry = again;
+        Ok(())
+    }
+
+    /// The next attempt of a connect that is retried.
+    fn try_again(&mut self) {
+        let Some(mut retry) = self.retry.take() else { return };
+        let error = self.last_error.take();
+        let loaded = self.prepare(&retry.profile.id, &retry.credentials);
+        let credentials = retry.credentials.clone();
+        match loaded.and_then(|(info, profile)| self.start(info, profile, credentials)) {
+            Ok(()) => {
+                retry.due = None;
+                // Still the news until this attempt says otherwise.
+                self.last_error = error;
+            }
+            Err(e) => {
+                let message = format!("Cannot connect to \"{}\": {e:#}", retry.profile.name);
+                self.log(Severity::Error, &message);
+                self.last_error = Some(message);
+                if self.store.info(&retry.profile.id).is_none() {
+                    return;
+                }
+                self.wait_for(&mut retry);
+            }
+        }
+        self.retry = Some(retry);
+    }
+
+    fn wait_for(&mut self, retry: &mut Retry) {
+        self.log(Severity::Info, &format!("Trying again in {} s", retry.wait.as_secs()));
+        retry.due = Some(Instant::now() + retry.wait);
+        retry.wait = (retry.wait * 2).min(LONGEST_RETRY);
     }
 
     /// The profile as it would be connected, or why it cannot be.
@@ -631,6 +711,8 @@ impl<B: Backend> Controller<B> {
                 };
             }
         }
+        self.retry = None;
+        let Some(s) = &mut self.session else { return Ok(()) };
         s.detail = format!("Switching to \"{}\"", next.profile.name);
         if let Err(e) = blocked {
             self.log(Severity::Error, &format!("Traffic is blocked, with errors: {e:#}"));
@@ -644,9 +726,10 @@ impl<B: Backend> Controller<B> {
 
     /// The connection that waited for the previous session to end.
     fn connect_next(&mut self, next: Next) {
-        let Next { profile, credentials } = next;
-        let started = self.prepare(&profile.id, &credentials);
-        if let Err(e) = started.and_then(|(info, loaded)| self.start(info, loaded, credentials)) {
+        let Next { profile, credentials, retry } = next;
+        let loaded = self.prepare(&profile.id, &credentials);
+        let started = loaded.and_then(|(info, loaded)| self.start_and_retry(info, loaded, credentials, retry));
+        if let Err(e) = started {
             let message = format!("Cannot connect to \"{}\": {e:#}", profile.name);
             self.log(Severity::Error, &message);
             self.last_error = Some(message);
@@ -729,6 +812,7 @@ impl<B: Backend> Controller<B> {
             auth_failed: false,
             stopping: None,
             wanted: false,
+            asked_user: false,
             held: held.is_some(),
             literals,
             intrusions: Vec::new(),
@@ -762,6 +846,7 @@ impl<B: Backend> Controller<B> {
     fn disconnect(&mut self) -> Result<()> {
         self.question = None;
         self.next = None;
+        let waiting = self.retry.take().is_some_and(|r| r.due.is_some());
         if let Some(s) = &mut self.session {
             s.wanted = true;
             self.stop();
@@ -769,6 +854,8 @@ impl<B: Backend> Controller<B> {
             self.last_error = None;
             self.net.teardown().context("cannot restore all network settings, will retry")?;
             self.log(Severity::Info, "Disconnected");
+        } else if waiting {
+            self.stopped_trying();
         }
         Ok(())
     }
@@ -776,6 +863,13 @@ impl<B: Backend> Controller<B> {
     /// End an attempt that has not come up. Only Pause and Disconnect open
     /// direct access, so one that holds traffic ends Blocked.
     fn cancel(&mut self) -> Result<()> {
+        // Between two attempts there is no session, only the next one to give up.
+        if self.session.is_none() && self.retry.take().is_some() {
+            if self.blocked.is_none() {
+                self.stopped_trying();
+            }
+            return Ok(());
+        }
         let Some(s) = self.session.as_mut().filter(|s| s.connected.is_none() && s.stopping.is_none()) else {
             bail!("not connecting");
         };
@@ -784,8 +878,14 @@ impl<B: Backend> Controller<B> {
         }
         s.error.get_or_insert_with(|| "The sign-in was cancelled".into());
         self.question = None;
+        self.retry = None;
         self.stop();
         Ok(())
+    }
+
+    fn stopped_trying(&mut self) {
+        self.last_error = None;
+        self.log(Severity::Info, "Stopped trying to connect");
     }
 
     fn stop(&mut self) {
@@ -989,6 +1089,8 @@ impl<B: Backend> Controller<B> {
                 s.sign_in = None;
                 self.question = None;
                 s.connected.get_or_insert_with(Instant::now);
+                self.retry = None;
+                self.last_error = None;
                 s.detail.clear();
                 s.details.endpoint = Some(printable(&endpoint));
                 s.details.transport = Some(printable(&transport));
@@ -1019,6 +1121,7 @@ impl<B: Backend> Controller<B> {
                 self.fail(&failure.message);
             }
             BackendEvent::Challenge { question, cookie } => {
+                s.asked_user = true;
                 if cookie.is_none() {
                     s.started = Instant::now() + ANSWER_TIME;
                 }
@@ -1027,6 +1130,7 @@ impl<B: Backend> Controller<B> {
             }
             BackendEvent::OpenUrl { url } => self.browser_sign_in(url.0.clone()),
             BackendEvent::AuthPending { timeout_secs } => {
+                s.asked_user = true;
                 let wait = timeout_secs.map_or(PENDING_TIME, Duration::from_secs).min(MAX_PENDING_TIME);
                 if s.connected.is_none() {
                     s.allow_sign_in(wait);
@@ -1041,6 +1145,7 @@ impl<B: Backend> Controller<B> {
     /// Offer the server's sign-in page to the user. The daemon never opens it.
     fn browser_sign_in(&mut self, url: String) {
         let Some(s) = &mut self.session else { return };
+        s.asked_user = true;
         let Some(host) = web_host(&url) else {
             self.fail("The server asks for a sign-in on a page whose address is not a plain web address");
             return;
@@ -1076,6 +1181,8 @@ impl<B: Backend> Controller<B> {
         let Some(s) = self.session.take() else { return };
         let next = self.next.take();
         self.question.take_if(|q| q.is_live() || s.wanted);
+        let give_up = s.wanted || s.connected.is_some() || s.auth_failed || s.asked_user;
+        self.retry.take_if(|_| give_up);
         self.last_error = s.error.or(if s.stopping.is_some() { None } else { reason });
         self.auth_failed = s.auth_failed;
         // Not for held traffic: then nothing gets through, portal or not.
@@ -1132,6 +1239,9 @@ impl<B: Backend> Controller<B> {
         }
         if let Some(next) = next {
             self.connect_next(next);
+        } else if let Some(mut retry) = self.retry.take() {
+            self.wait_for(&mut retry);
+            self.retry = Some(retry);
         }
     }
 
@@ -1144,6 +1254,7 @@ impl<B: Backend> Controller<B> {
                 .map(|until| until.saturating_sub(boot_clock()).as_millis().div_ceil(1000) as u64),
             last_error: self.last_error.as_deref().map(printable),
             auth_failed: self.auth_failed,
+            held: self.holding(),
             // A question that ends the session is asked once it has ended.
             challenge: self
                 .question
@@ -1158,7 +1269,13 @@ impl<B: Backend> Controller<B> {
             if self.blocked.is_some() {
                 status.state = State::Blocked;
             }
-            if let Some(profile) = self.blocked.as_ref().or(asked) {
+            let mut profile = self.blocked.as_ref().or(asked);
+            if let Some(retry) = self.retry.as_ref().filter(|r| r.due.is_some()) {
+                status.state = State::Connecting;
+                status.detail = "Waiting to try again".into();
+                profile = Some(&retry.profile);
+            }
+            if let Some(profile) = profile {
                 status.profile_id = Some(profile.id.clone());
                 status.profile_name = Some(profile.name.clone());
             }

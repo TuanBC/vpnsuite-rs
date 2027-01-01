@@ -82,7 +82,7 @@ fn states_are_shown_and_announced() {
 
     // The button of the notification connects again, and only while blocked.
     update(ToUi::Answered(Answer::Act(Action::ConnectAgain)));
-    assert!(matches!(sent(&mut rx)[..], [ToLink::Connect(_)]));
+    assert!(matches!(sent(&mut rx)[..], [ToLink::Connect(_, false)]));
     update(ToUi::Answered(Answer::Act(Action::Resume)));
     assert!(sent(&mut rx).is_empty());
 }
@@ -193,7 +193,7 @@ fn the_last_profile_is_connected_on_start_only_once_and_only_when_asked() {
         for _ in 0..2 {
             snapshot(vec![profile("a", "work", false)], Status { state, ..Default::default() });
         }
-        let found = sent(&mut rx).iter().filter(|r| matches!(r, ToLink::Connect(_))).count();
+        let found = sent(&mut rx).iter().filter(|r| matches!(r, ToLink::Connect(_, true))).count();
         assert_eq!(found, connects, "{wanted} {state:?}");
     }
 }
@@ -209,7 +209,7 @@ fn another_profile_can_be_chosen_while_connected() {
     assert!(labelled(&window, "Connect to home"), "the other one is offered");
     assert!(!labelled(&window, "Connect to work"), "not the one in use");
     window.global::<AppState>().invoke_connect(row(&profile("b", "home", false)));
-    assert!(sent(&mut rx).iter().any(|r| matches!(r, ToLink::Connect(p) if p.id == "b")));
+    assert!(sent(&mut rx).iter().any(|r| matches!(r, ToLink::Connect(p, false) if p.id == "b")));
 }
 
 #[test]

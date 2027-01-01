@@ -218,7 +218,8 @@ pause is about to end or has ended, and every half hour while a pause without an
 No notification button opens unprotected traffic.
 
 **Settings** also has the theme, **Start when I sign in** (not in the portable version) and **Connect the last profile on
-start**; both are off by default. The settings are kept in `~/.config/vpnsuite/gui.json` (Linux) or
+start**; both are off by default. A connection made on start is tried again, with longer waits, until it is up or you
+turn it off; a rejected password or a question ends that. The settings are kept in `~/.config/vpnsuite/gui.json` (Linux) or
 `%APPDATA%\VPN Suite\gui.json` (Windows). `vpn-gui --hidden` starts in the tray.
 
 Keyboard: Tab and Enter or Space reach the controls, Ctrl+1 to Ctrl+5 change the view, Ctrl+O imports, Ctrl+Q quits, and
