@@ -42,9 +42,11 @@ settings ask for it), and it then restores the normal network.
 Only Linux has end-to-end tests of all these states, with OpenVPN and WireGuard servers in network namespaces. On Windows,
 `crates/core-net/tests/windows_live.rs` (run by CI, except the full-tunnel test) checks routes, the filters that follow them,
 DNS rules and recovery on a real Windows, and `tests/windows-e2e.ps1` connects and disconnects the installed version with
-OpenVPN and WireGuard test servers: split tunnels over IPv4, once with the local network blocked. Pause, Blocked, full
-tunnels and IPv6 have no end-to-end test there. The filter rule for the server's address is only needed by that run, not
-checked by itself; those for name lookups have unit tests only and have never run on Windows.
+OpenVPN and WireGuard test servers: split tunnels over IPv4, once with the local network blocked. Its lifecycle steps
+(`OpenVpnLifecycle`, `WireGuardLifecycle`) also check pause and resume, with and without a time, a lost server and a
+killed service there, and Blocked for OpenVPN after its engine dies. Full tunnels and IPv6 have no end-to-end test there.
+The filter rule for the server's address is only needed by those runs, not checked by itself; those for name lookups have
+unit tests only and have never run on Windows.
 
 Details that matter:
 

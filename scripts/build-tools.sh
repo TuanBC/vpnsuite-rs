@@ -6,8 +6,8 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-AUDITABLE=0.7.7
-ABOUT=0.9.2
+AUDITABLE=0.7.8
+ABOUT=0.9.3
 tools="$PWD/target/tools"
 github=https://github.com
 
@@ -21,20 +21,20 @@ case "$(uname -s)" in
         exe=
         case "$(uname -m)" in
             x86_64)
-                auditable=(x86_64-unknown-linux-gnu.tar.xz 4c8d3b08c3c34e9f2333367224dbbfb4aab68067698b43de59fe19aded3416dd)
-                about=(x86_64-unknown-linux-musl 9099a59e820c38a68b9d65f300662a567d56562f9a10f6aa4c7e86c17c2566af)
+                auditable=(x86_64-unknown-linux-gnu.tar.xz b45933cd4e6ad7be0b70bf62de81efd7ff33c6d254bfba059137aa0a6a9b6783)
+                about=(x86_64-unknown-linux-musl 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4)
                 ;;
             aarch64)
-                auditable=(aarch64-unknown-linux-gnu.tar.xz bcb2d46002a8dd8e94d0d669cb39d38c9651db2ae5d1f3f1f1bab516ee1e212c)
-                about=(aarch64-unknown-linux-musl af5169282fb6f84e13471493f405437e43ac517744c9ae12fbe2cdf0a6f0e5a8)
+                auditable=(aarch64-unknown-linux-gnu.tar.xz a5c316bafde3585b85c55c568dbb9153f144f7dbbaa6c663c2a9037e3df66fe9)
+                about=(aarch64-unknown-linux-musl eb4d9ff6ebd2518152a8308729431a04b3836e71d2bd5ead7aea69f91a71162e)
                 ;;
             *) fail "unsupported processor: $(uname -m)" ;;
         esac
         ;;
     MINGW* | MSYS*)
         exe=.exe
-        auditable=(x86_64-pc-windows-msvc.zip 717ba2d3ed7997c501e9987ee7c94bebf9d7219b18b185a03009420ec7029c7d)
-        about=(x86_64-pc-windows-msvc 1c03e5890238562497c2d89a3b75b02560af349c1fc3e713d3284f532a5cd748)
+        auditable=(x86_64-pc-windows-msvc.zip c6c104a0f9d9ca84d907eff894a07ac8d21072fd30b243b989849548da46904f)
+        about=(x86_64-pc-windows-msvc 9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02)
         ;;
     *) fail "unsupported system" ;;
 esac

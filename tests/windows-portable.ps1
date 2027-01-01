@@ -1,7 +1,7 @@
 # Runs the portable version of the Windows package and connects as far as possible
 # without a VPN server. Needs administrator rights, and VPN Suite not installed:
 #
-#   tests\windows-portable.ps1 dist\release-windows\vpnsuite-0.1.0-portable.zip
+#   tests\windows-portable.ps1 dist\windows-portable\vpnsuite-0.1.0-portable.zip
 param([Parameter(Mandatory, Position = 0)] [string] $Zip)
 $ErrorActionPreference = 'Stop'
 

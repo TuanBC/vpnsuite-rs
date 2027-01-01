@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use std::fs;
 use std::io::Write as _;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -690,6 +690,19 @@ impl Backend for LinuxBackend {
             return routed(parse_nameservers(&fs::read_to_string(RESOLVED_UPSTREAMS).unwrap_or_default()));
         }
         routed(servers)
+    }
+
+    fn source_address(&self, ip: IpAddr) -> Option<IpAddr> {
+        let any = if ip.is_ipv4() { IpAddr::from(Ipv4Addr::UNSPECIFIED) } else { IpAddr::from(Ipv6Addr::UNSPECIFIED) };
+        // Connecting a UDP socket only chooses the route and the source address.
+        let socket = UdpSocket::bind((any, 0)).ok()?;
+        socket.connect((ip, 9)).ok()?;
+        Some(socket.local_addr().ok()?.ip())
+    }
+
+    fn has_address(&self, address: IpAddr) -> bool {
+        // Only an address that is nobody's here says that it is gone.
+        !matches!(UdpSocket::bind((address, 0)), Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable)
     }
 
     fn egress(&self, ip: IpAddr) -> Result<Egress> {

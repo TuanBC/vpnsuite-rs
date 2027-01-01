@@ -21,21 +21,20 @@ signed in, so resuming takes milliseconds and never asks for your password. Paus
   [SECURITY.md](SECURITY.md) says how to remove them by hand.
 
 **Status:** Linux works. On Windows, the CI connects the installed version to OpenVPN and WireGuard test servers with split
-tunnels over IPv4. A full tunnel, IPv6, a server across the internet, the portable version with a server and anybody's own
+tunnels over IPv4. A full tunnel, IPv6, a server across the internet and anybody's own
 computer have not been tried there, and the packet filter rules for name lookups have never run on Windows. One-time codes
-and PKCS#12 were checked by hand on Linux only, and have no end-to-end test. That containers and other VPNs stay reachable
-was tested with stand-ins, not with the real ones.
+and PKCS#12 have end-to-end tests on Linux only (groups `codes` and `pkcs12` of `tests/integration.sh`). That containers
+and other VPNs stay reachable was tested with stand-ins, not with the real ones.
 
 **Help:** [user guide](docs/USER_GUIDE.md), [troubleshooting](docs/TROUBLESHOOTING.md), [privacy](PRIVACY.md).
 
 ## Windows (experimental)
 
-Download the installer or the portable version from the Releases page. The files are not signed, so Windows warns
-about an unknown publisher; check them against `SHA256SUMS-windows`.
+Download the installer from the Releases page. The file is not signed, so Windows warns about an unknown publisher;
+check it against `SHA256SUMS-windows`. The CI builds it on Windows, see `.github/workflows/package.yml`.
 
-There is an installer and a portable version, which needs no installation but administrator rights at every start. The
-installer is the better choice: only then does the part that talks to VPN servers give up its rights. The CI builds both
-on Windows, see `.github/workflows/package.yml`.
+A portable version is no longer published: in it, the part that talks to VPN servers and the app keep administrator
+rights. If you have one from an earlier build, replace it with the installer.
 
 The installer asks who may use the VPN: only you, or everyone who signs in to the computer. You can use it right away,
 without signing out. Unattended setup takes `/VPNUSERS=me` or `/VPNUSERS=everyone`. `vpnctl` is on the `PATH`.
