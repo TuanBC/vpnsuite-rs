@@ -767,6 +767,7 @@ fn a_profile_from_a_link_is_saved_only_after_it_was_shown() {
         Box::new(vpnsuite_fetch::Downloaded {
             from: "files.example".into(),
             servers: vec!["vpn.example:1194".into()],
+            details: vec![],
             weaknesses: vec![],
             name: "office".into(),
             config: vpnsuite_protocol::Secret("remote vpn.example".into()),

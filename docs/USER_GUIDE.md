@@ -140,8 +140,8 @@ link**, or:
 vpnctl import https://vpn.example.com/office.ovpn --name office
 ```
 
-The file is downloaded, then you are shown the host that sent it and the VPN servers it names, and it is saved only after
-you say so. Check them: whoever writes a profile decides where your traffic goes. In a script, `--yes` saves without
+The file is downloaded, then you are shown the host that sent it, every VPN server it names, and the proxy, name servers,
+routes and random choice of a server that it asks for, and it is saved only after you say so. Check them: whoever writes a profile decides where your traffic goes. In a script, `--yes` saves without
 asking; without it and without a terminal, nothing is saved.
 
 - Only `https` is downloaded, with the server's certificate checked against those your system trusts. Redirects are

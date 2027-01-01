@@ -476,6 +476,9 @@ impl Ui {
                     found.servers.join(", "),
                     found.name
                 );
+                for (label, value) in &found.details {
+                    text += &format!("\n{label}: {value}");
+                }
                 if !found.weaknesses.is_empty() {
                     text += &format!("\nWeak security: this profile {}", found.weaknesses.join("; it "));
                 }

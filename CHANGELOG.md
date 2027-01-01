@@ -150,3 +150,4 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   app). `--security strict` asks for modern settings. A profile that may send a proxy's password unencrypted says so.
 - A server's sign-in page is offered only if it is `https`, unless you allow `http` for the profile, and never if its
   address is this computer or a link-local one.
+- Before a profile from a link is saved, every server it names is shown, with its proxy, name servers and routes.

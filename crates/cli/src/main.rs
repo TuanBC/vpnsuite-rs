@@ -411,6 +411,9 @@ fn describe_download(found: &vpnsuite_fetch::Downloaded, name: &str) -> String {
         found.servers.join(", "),
         printable(name)
     );
+    for (label, value) in &found.details {
+        text += &format!("\n{:<16} {value}", format!("{label}:"));
+    }
     if !found.weaknesses.is_empty() {
         text += &format!("\nWeak security: this profile {}", found.weaknesses.join("; it "));
     }

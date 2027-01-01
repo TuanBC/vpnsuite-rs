@@ -857,6 +857,34 @@ impl Profile {
         (servers, text)
     }
 
+    /// What the profile asks for besides its servers, all of it, as label and
+    /// value, for a person to read before saving the profile. The values are the
+    /// profile's words: pass them through [`crate::printable`].
+    pub fn requests(&self) -> Vec<(&'static str, String)> {
+        let all = |names: &[&str], each: &dyn Fn(&[String]) -> String| {
+            let found: Vec<String> = self.directives().filter(|t| names.contains(&t[0].as_str())).map(each).collect();
+            (!found.is_empty()).then(|| found.join("; "))
+        };
+        let arguments = |t: &[String]| t[1..].join(" ");
+        let whole = |t: &[String]| t.join(" ");
+        let proxy = self.proxy().map(|(host, port)| {
+            let sign_in = if self.proxy_needs_sign_in() { " (asks for a sign-in)" } else { "" };
+            format!("{}{sign_in}", proxy_address(&host, &port.to_string()))
+        });
+        let random = (self.has("remote-random") || self.has("remote-random-hostname"))
+            .then(|| all(&["remote-random", "remote-random-hostname"], &whole).unwrap_or_default());
+        [
+            ("Proxy", proxy),
+            ("DNS", all(&["dhcp-option", "dns"], &arguments)),
+            ("Routes", all(&["redirect-gateway", "redirect-private", "route", "route-ipv6", "route-nopull"], &whole)),
+            ("Server's settings", all(&["pull-filter"], &arguments)),
+            ("Order of servers", random.map(|how| format!("random ({how})"))),
+        ]
+        .into_iter()
+        .filter_map(|(label, value)| Some((label, value?)))
+        .collect()
+    }
+
     /// The HTTP proxy that the connection goes through, if there is one.
     pub fn proxy(&self) -> Option<(String, u16)> {
         let tokens = self.directives().filter(|t| t[0] == "http-proxy").last()?;
@@ -1573,6 +1601,25 @@ mod tests {
             let weak = parse(&format!("http-proxy p.example 80 {how}\n")).0.weaknesses();
             assert_eq!(weak.iter().any(|w| w.contains("Basic")), warned, "{how}: {weak:?}");
         }
+    }
+
+    #[test]
+    fn says_everything_that_it_asks_for() {
+        assert!(parse("").0.requests().is_empty());
+        let text = "http-proxy p.example 3128 auto\ndhcp-option DNS 192.0.2.53\ndhcp-option DOMAIN corp.example\n\
+                    dns search-domains a.example\nredirect-gateway def1\nroute 10.0.0.0 255.0.0.0\n\
+                    route-ipv6 2001:db8::/32\nroute-nopull\nremote-random\npull-filter ignore dns\n";
+        assert_eq!(
+            parse(text).0.requests(),
+            [
+                ("Proxy", "p.example:3128 (asks for a sign-in)"),
+                ("DNS", "DNS 192.0.2.53; DOMAIN corp.example; search-domains a.example"),
+                ("Routes", "redirect-gateway def1; route 10.0.0.0 255.0.0.0; route-ipv6 2001:db8::/32; route-nopull"),
+                ("Server's settings", "ignore dns"),
+                ("Order of servers", "random (remote-random)"),
+            ]
+            .map(|(label, value)| (label, value.to_owned()))
+        );
     }
 
     #[test]

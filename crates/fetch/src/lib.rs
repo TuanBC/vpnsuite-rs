@@ -8,6 +8,7 @@
 //! An address can carry a token, so it is never logged or repeated in errors.
 
 use anyhow::{Result, anyhow, bail};
+use std::collections::HashSet;
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,21 +16,22 @@ use ureq::Agent;
 use ureq::ResponseExt;
 use ureq::tls::{RootCerts, TlsConfig};
 use vpnsuite_protocol::profile::{MAX_PROFILE_BYTES, Profile};
-use vpnsuite_protocol::{ProfileKind, printable, web_host};
+use vpnsuite_protocol::{ProfileKind, Security, printable, web_host};
 
 /// For all of it: looking up, connecting, redirects and the transfer.
 const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_REDIRECTS: u32 = 5;
-/// Servers that are shown before saving.
-const MAX_SHOWN: usize = 8;
 
 /// A profile as downloaded, with what to show before it is saved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Downloaded {
     /// The host that sent the file, after redirects.
     pub from: String,
-    /// The VPN servers that the profile names.
+    /// Every VPN server that the profile names.
     pub servers: Vec<String>,
+    /// What else it asks for, as label and value: a proxy, name servers, routes
+    /// and the like.
+    pub details: Vec<(&'static str, String)>,
     /// Why the profile is less safe than usual.
     pub weaknesses: Vec<String>,
     /// From the file's name in the address.
@@ -97,39 +99,73 @@ fn get(url: &str, agent: Agent) -> Result<Downloaded> {
     }
     let config = String::from_utf8(bytes).map_err(|_| anyhow!("what was downloaded is not a text file"))?;
     // The reason can quote the file.
-    let (servers, weaknesses) = preview(&config).map_err(|e| anyhow!("{}", printable(&e.to_string())))?;
+    let Preview { servers, details, weaknesses } =
+        preview(&config).map_err(|e| anyhow!("{}", printable(&e.to_string())))?;
     let file = last.path().rsplit('/').find(|s| !s.is_empty()).unwrap_or_default();
     let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
     let name: String = printable(stem).chars().take(100).collect();
     let name = if name.trim().is_empty() { from.clone() } else { name };
-    Ok(Downloaded { from, servers, weaknesses, name, config: vpnsuite_protocol::Secret(config) })
+    Ok(Downloaded { from, servers, details, weaknesses, name, config: vpnsuite_protocol::Secret(config) })
 }
 
-/// The servers to show, and the profile's weaknesses. The service checks the
-/// file again, and decides.
-fn preview(config: &str) -> Result<(Vec<String>, Vec<String>)> {
-    let (mut servers, weaknesses) = match ProfileKind::detect(config) {
+/// What to show of a profile before it is saved.
+struct Preview {
+    servers: Vec<String>,
+    details: Vec<(&'static str, String)>,
+    weaknesses: Vec<String>,
+}
+
+/// Nothing is cut off: what is not shown could not be checked. The file is
+/// limited in size, and so is all of this. The service checks the file again,
+/// and decides.
+fn preview(config: &str) -> Result<Preview> {
+    let (mut servers, mut details, weaknesses) = match ProfileKind::detect(config) {
         ProfileKind::OpenVpn => {
             let (profile, _) = Profile::parse(config).map_err(|e| anyhow!("not a usable profile: {e}"))?;
             let shown = |r: vpnsuite_protocol::profile::Remote| {
                 let host = if r.host.contains(':') { format!("[{}]", r.host) } else { r.host };
                 format!("{host}:{}", r.port)
             };
-            (profile.remotes().into_iter().map(shown).collect::<Vec<_>>(), profile.weaknesses())
+            let servers = profile.remotes().into_iter().map(shown).collect::<Vec<_>>();
+            let mut details = profile.requests();
+            if profile.check_security(Security::Standard).is_err() {
+                details.push(("Note", "it does not connect unless you allow it in its settings".to_owned()));
+            }
+            (servers, details, profile.weaknesses())
         }
-        ProfileKind::WireGuard => (endpoints(config), Vec::new()),
+        ProfileKind::WireGuard => (endpoints(config), wireguard_details(config), Vec::new()),
     };
+    let mut seen = HashSet::new();
     servers = servers.iter().map(|s| printable(s).chars().take(260).collect()).collect();
-    servers.dedup();
+    servers.retain(|s: &String| seen.insert(s.clone()));
     if servers.is_empty() {
         bail!("not a usable profile: it names no server");
     }
-    if servers.len() > MAX_SHOWN {
-        let more = servers.len() - MAX_SHOWN;
-        servers.truncate(MAX_SHOWN);
-        servers.push(format!("and {more} more"));
-    }
-    Ok((servers, weaknesses))
+    details.iter_mut().for_each(|(_, value)| *value = printable(value));
+    Ok(Preview { servers, details, weaknesses })
+}
+
+/// The settings of a WireGuard file, as name and value.
+fn settings(config: &str) -> impl Iterator<Item = (&str, &str)> {
+    config.lines().filter_map(|line| {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        let (key, value) = line.split_once('=')?;
+        Some((key.trim(), value.trim()))
+    })
+}
+
+/// Name servers, and the networks that the peers take.
+fn wireguard_details(config: &str) -> Vec<(&'static str, String)> {
+    [("DNS", "dns"), ("Routes", "allowedips")]
+        .into_iter()
+        .filter_map(|(label, name)| {
+            let values: Vec<&str> = settings(config)
+                .filter(|(key, value)| key.eq_ignore_ascii_case(name) && !value.is_empty())
+                .map(|(_, value)| value)
+                .collect();
+            (!values.is_empty()).then(|| (label, values.join(", ")))
+        })
+        .collect()
 }
 
 /// Each peer's `Endpoint`: of several, the service takes the last one.
