@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use vpnsuite_backend::{BackendEvent, EventSink, Progress, TunnelSession};
@@ -21,15 +21,24 @@ use vpnsuite_backend_openvpn::{OpenVpn, Options as OpenVpnOptions};
 use vpnsuite_backend_wireguard::{Options as WireGuardOptions, WireGuard};
 use vpnsuite_core_net::{Backend, Helper, Intrusion, IpNet, NetManager, NetworkChange, TunnelConfig, is_local};
 use vpnsuite_protocol::{
-    Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_PAUSE_SECS, PROTOCOL_VERSION,
-    ProfileInfo, Reply, SessionDetails, Severity, State, Status, printable,
+    Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_LOG_DETAIL_SECS, MAX_PAUSE_SECS,
+    PROTOCOL_VERSION, ProfileInfo, Reply, SessionDetails, Severity, State, Status, VERSION, printable,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const ROLLBACK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// What may wait to be processed, so that an engine gone wild cannot fill the
+/// memory: log lines and other events separately, so that a flood of lines does
+/// not push out the events a connection needs.
 const MAX_WAITING_LOGS: usize = 5000;
+const MAX_WAITING_EVENTS: usize = 1000;
+const MAX_WAITING_BYTES: usize = 4 * 1024 * 1024;
+/// After the system tells of a change, wait this long for the rest of it, such
+/// as the new routes of an address, and never look more often than this.
+const CHANGE_SETTLE: Duration = Duration::from_millis(200);
+const CHANGE_GAP: Duration = Duration::from_millis(500);
 const LOG_FLUSH_DELAY: Duration = Duration::from_millis(100);
 
 /// Public resolvers, used only to ask the kernel which way it would route.
@@ -37,8 +46,16 @@ const PROBE_V4: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8));
 const PROBE_V6: IpAddr = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888));
 
 pub enum Msg {
-    Command { command: Command, reply: oneshot::Sender<Reply> },
-    Backend { session: u64, event: BackendEvent },
+    Command {
+        command: Command,
+        reply: oneshot::Sender<Reply>,
+    },
+    Backend {
+        session: u64,
+        event: BackendEvent,
+    },
+    /// The system says that the network changed.
+    NetworkChanged,
     Shutdown,
 }
 
@@ -114,6 +131,79 @@ impl Tunnels for Programs {
     }
 }
 
+/// Count and size of what waits in the channel.
+#[derive(Default)]
+struct Queue {
+    count: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
+impl Queue {
+    /// Whether there is room. If so, `size` is taken.
+    fn take(&self, size: usize, max_count: usize) -> bool {
+        if self.count.load(Ordering::Relaxed) >= max_count
+            || self.bytes.load(Ordering::Relaxed) + size > MAX_WAITING_BYTES
+        {
+            return false;
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(size, Ordering::Relaxed);
+        true
+    }
+
+    fn release(&self, size: usize) {
+        self.count.fetch_sub(1, Ordering::Relaxed);
+        self.bytes.fetch_sub(size, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct Waiting {
+    logs: Queue,
+    events: Queue,
+}
+
+impl Waiting {
+    fn queue(&self, event: &BackendEvent) -> (&Queue, usize, usize) {
+        match event {
+            BackendEvent::Log(_) | BackendEvent::Note(..) => (&self.logs, size_of_event(event), MAX_WAITING_LOGS),
+            _ => (&self.events, size_of_event(event), MAX_WAITING_EVENTS),
+        }
+    }
+
+    /// The last event of a session is never refused.
+    fn admit(&self, event: &BackendEvent) -> bool {
+        let (queue, size, max) = self.queue(event);
+        let exit = matches!(event, BackendEvent::Exit(_));
+        exit || queue.take(size, max)
+    }
+
+    fn done(&self, event: &BackendEvent) {
+        if !matches!(event, BackendEvent::Exit(_)) {
+            let (queue, size, _) = self.queue(event);
+            queue.release(size);
+        }
+    }
+}
+
+/// Roughly the memory an event holds, from what a server can make long.
+fn size_of_event(event: &BackendEvent) -> usize {
+    let held = match event {
+        BackendEvent::Log(text) | BackendEvent::Note(_, text) => text.len(),
+        BackendEvent::Fatal(failure) => failure.message.len(),
+        BackendEvent::Challenge { question, cookie } => question.text.len() + cookie.as_ref().map_or(0, |c| c.0.len()),
+        BackendEvent::Connected { endpoint, transport, servers } => {
+            endpoint.len() + transport.len() + servers.len() * size_of::<IpAddr>()
+        }
+        BackendEvent::Tunnel { config, .. } | BackendEvent::BringUp { config, .. } => {
+            (config.routes.len() + config.excluded.len()) * size_of::<IpNet>()
+        }
+        BackendEvent::Resolve { host, .. } => host.len(),
+        _ => 0,
+    };
+    held + size_of::<BackendEvent>()
+}
+
 pub struct Controller<B: Backend> {
     net: NetManager<B>,
     store: Store,
@@ -125,13 +215,21 @@ pub struct Controller<B: Backend> {
     /// The profile of a session that ended by itself. Its traffic is refused.
     blocked: Option<ProfileInfo>,
     question: Option<Question>,
-    /// Log lines from the session that are waiting to be processed.
-    waiting_logs: Arc<AtomicUsize>,
+    /// Events from sessions that are waiting to be processed.
+    waiting: Arc<Waiting>,
     sessions_started: u64,
     last_error: Option<String>,
     auth_failed: bool,
     logs: Logs,
+    /// Until when details are logged, in [`boot_clock`] time.
+    detail_until: Option<Duration>,
     log_flush: Option<Instant>,
+    /// Set while a [`Msg::NetworkChanged`] is on its way or not yet acted on, so
+    /// that there is only ever one.
+    change_pending: Arc<AtomicBool>,
+    /// When to look because of it, and when that was last done.
+    change_due: Option<Instant>,
+    change_seen: Option<Instant>,
     telemetry: Telemetry,
     published: Status,
     next_tick: Instant,
@@ -161,22 +259,47 @@ impl<B: Backend> Controller<B> {
             session: None,
             blocked: None,
             question: None,
-            waiting_logs: Arc::default(),
+            waiting: Arc::default(),
             sessions_started: 0,
             last_error: None,
             auth_failed: false,
             logs: Logs::default(),
+            detail_until: None,
             log_flush: None,
+            change_pending: Arc::default(),
+            change_due: None,
+            change_seen: None,
             telemetry: Telemetry::default(),
-            published: Status { protocol: PROTOCOL_VERSION, ..Status::default() },
+            published: Status::default(), // so that the first one is sent
             next_tick: Instant::now(),
             shutting_down: false,
         }
     }
 
+    /// Details are only kept while the user asks for them.
     pub fn log(&mut self, severity: Severity, text: &str) {
+        if severity == Severity::Debug && self.detail_until.is_none() {
+            return;
+        }
         self.logs.push(unix_ms(), severity, text);
         self.log_flush.get_or_insert_with(|| Instant::now() + LOG_FLUSH_DELAY);
+    }
+
+    /// Keep a copy of the log in `path`.
+    pub fn persist_logs(&mut self, path: &std::path::Path) {
+        if let Err(e) = self.logs.persist_to(path) {
+            self.log(Severity::Warning, &format!("Cannot write a log file: {e}"));
+        }
+    }
+
+    /// What to call, from any thread, when the network changes.
+    pub fn network_changed(&self) -> impl Fn() + Send + Sync + 'static {
+        let (tx, pending) = (self.tx.clone(), self.change_pending.clone());
+        move || {
+            if !pending.swap(true, Ordering::Relaxed) {
+                let _ = tx.send(Msg::NetworkChanged);
+            }
+        }
     }
 
     /// Undo what a crashed predecessor left behind. Runs before serving clients.
@@ -194,6 +317,9 @@ impl<B: Backend> Controller<B> {
             if let Some(flush) = self.log_flush {
                 wake = wake.min(flush);
             }
+            if let Some(due) = self.change_due {
+                wake = wake.min(due);
+            }
             tokio::select! {
                 msg = rx.recv() => match msg {
                     Some(Msg::Command { command, reply }) => {
@@ -201,15 +327,8 @@ impl<B: Backend> Controller<B> {
                         self.publish();
                         let _ = reply.send(answer);
                     }
-                    Some(Msg::Backend { session, event }) if self.session.as_ref().is_some_and(|s| s.id == session) => {
-                        self.backend_event(event);
-                    }
-                    // From a session that has already ended.
-                    Some(Msg::Backend { event, .. }) => {
-                        if matches!(event, BackendEvent::Log(_)) {
-                            self.waiting_logs.fetch_sub(1, Ordering::Relaxed);
-                        }
-                    }
+                    Some(Msg::Backend { session, event }) => self.receive(session, event),
+                    Some(Msg::NetworkChanged) => self.note_network_change(),
                     Some(Msg::Shutdown) | None => {
                         self.shutting_down = true;
                         if let Err(e) = self.disconnect() {
@@ -229,6 +348,10 @@ impl<B: Backend> Controller<B> {
 
     fn tick(&mut self) {
         let now = Instant::now();
+        if self.detail_until.is_some_and(|until| boot_clock() >= until) {
+            self.detail_until = None;
+            self.log(Severity::Info, "Detailed logging is over");
+        }
         if self.log_flush.is_some_and(|at| at <= now) {
             self.log_flush = None;
             if self.logs.has_unsent() {
@@ -237,6 +360,9 @@ impl<B: Backend> Controller<B> {
                     self.log_flush = Some(now); // the rest did not fit
                 }
             }
+        }
+        if self.change_due.is_some_and(|due| due <= now) {
+            self.follow_network_change(now);
         }
         if self.next_tick > now {
             return;
@@ -276,6 +402,29 @@ impl<B: Backend> Controller<B> {
         self.check_network(now);
     }
 
+    fn note_network_change(&mut self) {
+        let soon = Instant::now() + CHANGE_SETTLE;
+        self.change_due = Some(self.change_seen.map_or(soon, |seen| soon.max(seen + CHANGE_GAP)));
+    }
+
+    /// Look now instead of at the next regular time, which stays as the fallback
+    /// for what the system does not tell.
+    fn follow_network_change(&mut self, now: Instant) {
+        self.change_due = None;
+        self.change_seen = Some(now);
+        // From here on a further change is news again.
+        self.change_pending.store(false, Ordering::Relaxed);
+        self.log(Severity::Debug, "The system reports a network change");
+        match &mut self.session {
+            Some(s) => {
+                s.next_network_check = now;
+                self.check_network(now);
+            }
+            None if self.blocked.is_some() => self.check_blocked(),
+            None => {}
+        }
+    }
+
     fn check_network(&mut self, now: Instant) {
         if self.session.is_some() && self.holding() {
             self.check_blocked();
@@ -313,6 +462,9 @@ impl<B: Backend> Controller<B> {
     }
 
     fn command(&mut self, command: Command) -> Result<Reply> {
+        if let Some(name) = command_name(&command) {
+            self.log(Severity::Debug, &format!("Command: {name}"));
+        }
         Ok(match command {
             Command::Status | Command::Subscribe => Reply::Status(Box::new(self.status())),
             Command::ListProfiles => Reply::Profiles(self.store.list()),
@@ -366,7 +518,25 @@ impl<B: Backend> Controller<B> {
             Command::Logs { after_seq } => Reply::Logs(self.logs.after(after_seq)),
             Command::TelemetryHistory => Reply::Telemetry(self.telemetry.history()),
             Command::LeakCheck => Reply::LeakCheck(self.leak_check()?),
+            Command::SetLogDetail { duration_secs } => {
+                self.set_log_detail(duration_secs)?;
+                Reply::Ok
+            }
         })
+    }
+
+    fn set_log_detail(&mut self, duration_secs: u64) -> Result<()> {
+        if duration_secs > MAX_LOG_DETAIL_SECS {
+            bail!("detailed logging lasts at most {} hours", MAX_LOG_DETAIL_SECS / 3600);
+        }
+        let was_on = self.detail_until.is_some();
+        self.detail_until = (duration_secs > 0).then(|| boot_clock() + Duration::from_secs(duration_secs));
+        match self.detail_until {
+            Some(_) => self.log(Severity::Info, &format!("Detailed logging is on for {duration_secs} s")),
+            None if was_on => self.log(Severity::Info, "Detailed logging is off"),
+            None => {}
+        }
+        Ok(())
     }
 
     fn profiles_changed(&self) {
@@ -407,13 +577,13 @@ impl<B: Backend> Controller<B> {
         self.log(Severity::Info, &format!("Connecting to \"{}\" ({})", info.name, info.server));
 
         let tx = self.tx.clone();
-        let waiting = self.waiting_logs.clone();
+        let waiting = self.waiting.clone();
         let events: EventSink = Arc::new(move |event| {
-            if matches!(event, BackendEvent::Log(_)) && waiting.fetch_add(1, Ordering::Relaxed) >= MAX_WAITING_LOGS {
-                waiting.fetch_sub(1, Ordering::Relaxed);
-                return; // a flood; the log keeps only so much anyway
+            // Else a flood. The log keeps only so much anyway, and an engine
+            // that waits for an answer to a dropped event gives up by itself.
+            if waiting.admit(&event) {
+                let _ = tx.send(Msg::Backend { session: id, event });
             }
-            let _ = tx.send(Msg::Backend { session: id, event });
         });
         let servers = servers(&profile);
         let mut profile = profile;
@@ -581,13 +751,26 @@ impl<B: Backend> Controller<B> {
         Ok(())
     }
 
+    fn receive(&mut self, session: u64, event: BackendEvent) {
+        self.waiting.done(&event);
+        // Else it is from a session that has already ended.
+        if self.session.as_ref().is_some_and(|s| s.id == session) {
+            self.backend_event(event);
+        }
+    }
+
     fn backend_event(&mut self, event: BackendEvent) {
+        if self.detail_until.is_some()
+            && let Some(detail) = detail(&event)
+        {
+            self.log(Severity::Debug, &detail);
+        }
         let Some(s) = &mut self.session else { return };
         match event {
             BackendEvent::Log(text) => {
-                self.waiting_logs.fetch_sub(1, Ordering::Relaxed);
                 self.log(classify(&text), &text);
             }
+            BackendEvent::Note(severity, text) => self.log(severity, &text),
             BackendEvent::Process(process) => {
                 if let Err(e) = self.net.set_engine(Some(process)) {
                     self.fail(&format!("{e:#}"));
@@ -756,6 +939,10 @@ impl<B: Backend> Controller<B> {
     fn status(&self) -> Status {
         let mut status = Status {
             protocol: PROTOCOL_VERSION,
+            version: VERSION.into(),
+            detailed_log_secs: self
+                .detail_until
+                .map(|until| until.saturating_sub(boot_clock()).as_millis().div_ceil(1000) as u64),
             last_error: self.last_error.as_deref().map(printable),
             auth_failed: self.auth_failed,
             // A question that ends the session is asked once it has ended.
@@ -803,6 +990,8 @@ impl<B: Backend> Controller<B> {
         let status = self.status();
         let mut comparable = status.clone();
         comparable.connected_secs = None;
+        comparable.detailed_log_secs =
+            status.detailed_log_secs.map(|_| self.detail_until.unwrap_or_default().as_millis() as u64);
         comparable.pause_remaining_secs = status.pause_remaining_secs.map(|_| {
             // Changes when a new pause begins, not as it counts down.
             let until = self.session.as_ref().and_then(|s| s.pause.as_ref()?.until);
@@ -913,6 +1102,48 @@ fn servers(profile: &Profile) -> Vec<(String, u16, bool)> {
 const NO_NAME_SERVER: &str = "The VPN sent no name server. Name servers on the local network are refused while \
     connected, so names may not resolve. To choose one, add \"dhcp-option DNS <address>\" (OpenVPN) or \
     \"DNS = <address>\" (WireGuard) to the profile.";
+
+/// What a detailed log calls a command; `None` for those that clients repeat.
+/// Never formatted from the command itself: even a part of that would first copy
+/// all of it, private keys of an imported profile included, into memory that
+/// nothing wipes.
+fn command_name(command: &Command) -> Option<&'static str> {
+    Some(match command {
+        Command::Status
+        | Command::Subscribe
+        | Command::Logs { .. }
+        | Command::ListProfiles
+        | Command::TelemetryHistory => return None,
+        Command::ImportProfile { .. } => "ImportProfile",
+        Command::RemoveProfile { .. } => "RemoveProfile",
+        Command::Connect { .. } => "Connect",
+        Command::Disconnect => "Disconnect",
+        Command::Cancel => "Cancel",
+        Command::Respond { .. } => "Respond",
+        Command::Pause { .. } => "Pause",
+        Command::Resume => "Resume",
+        Command::LeakCheck => "LeakCheck",
+        Command::SetLogDetail { .. } => "SetLogDetail",
+    })
+}
+
+/// What a backend's event adds to a detailed log, if anything. Never the words
+/// of a question or anything of a sign-in.
+fn detail(event: &BackendEvent) -> Option<String> {
+    Some(match event {
+        BackendEvent::Progress(step) => format!("Session step: {step:?}"),
+        BackendEvent::Protect { ip, .. } => format!("Keeping {ip} outside the tunnel"),
+        BackendEvent::Resolve { host, .. } => format!("Asked to look up {host}"),
+        BackendEvent::CreateInterface { .. } => "Asked for a kernel WireGuard interface".into(),
+        BackendEvent::BringUp { config, .. } => format!("Bringing up the interface: {config:?}"),
+        BackendEvent::Tunnel { config, .. } => format!("Tunnel settings: {config:?}"),
+        BackendEvent::Process(process) => format!("Started a helper: {process:?}"),
+        BackendEvent::Connected { servers, .. } => format!("Servers in use: {servers:?}"),
+        BackendEvent::Fatal(failure) => format!("Fatal: credentials can help: {}", failure.credentials),
+        BackendEvent::Exit(reason) => format!("Session process ended: {reason:?}"),
+        _ => return None,
+    })
+}
 
 fn describe(details: &mut SessionDetails, config: &TunnelConfig) {
     let address = |v6: bool| config.addresses.iter().find(|a| a.addr().is_ipv6() == v6).map(ToString::to_string);

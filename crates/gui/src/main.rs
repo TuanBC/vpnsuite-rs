@@ -13,6 +13,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+use vpnsuite_protocol::redact::Redactor;
 use vpnsuite_protocol::{
     Challenge, Command, Credentials, Event, Ipv6Mode, LogLine, ProfileInfo, Sample, Secret, State, Status,
 };
@@ -113,7 +114,12 @@ impl Ui {
                 self.held_back.clear();
                 self.rebuild_logs();
                 self.set_profiles(profiles);
+                self.window.set_service_version(status.version.as_str().into());
+                let mismatch = status.mismatch();
                 self.set_status(*status);
+                if let Some(message) = mismatch {
+                    self.state().set_error(message.into());
+                }
                 self.show_speed();
             }
             ToUi::Unavailable { title, message } => {
@@ -365,12 +371,19 @@ impl Ui {
         self.log_rows.set_vec(self.logs.iter().filter(|l| self.shown(l)).map(log_row).collect::<Vec<_>>());
     }
 
+    /// The log as it leaves the program: without addresses and names.
     fn log_text(&self) -> String {
-        self.logs
+        let mut redactor = Redactor::for_this_computer();
+        for p in &self.profiles {
+            redactor.profile(&p.name, &p.server);
+        }
+        let text: String = self
+            .logs
             .iter()
             .chain(&self.held_back)
             .map(|l| format!("{} {:<7} {}\n", format::time_of_day(l.unix_ms), format!("{:?}", l.severity), l.message))
-            .collect()
+            .collect();
+        redactor.redact(&text)
     }
 }
 
@@ -500,6 +513,7 @@ fn wire(window: &AppWindow) {
         });
     });
     state.on_log_level_changed(|| act(Ui::rebuild_logs));
+    state.on_save_diagnostics(|| act(|ui| ui.request(ToLink::SaveDiagnostics)));
     state.on_export_logs(|| act(|ui| ui.request(ToLink::ExportLogs(ui.log_text()))));
     state.on_window_changed(|| act(|ui| ui.show_speed()));
     state.on_sample_at(|position, _| {
@@ -532,6 +546,10 @@ fn tray() -> Option<AppTray> {
 }
 
 fn main() -> anyhow::Result<()> {
+    let records = vpnsuite_protocol::crash::user_dir();
+    if let Some(dir) = &records {
+        vpnsuite_protocol::crash::install("vpn-gui", dir.clone());
+    }
     let mut hidden = false;
     let mut file = None;
     // Only options and a profile to open, all chosen by the user who runs this.
@@ -580,6 +598,12 @@ fn main() -> anyhow::Result<()> {
         log_rows,
         held_back: vec![],
     }));
+
+    // Not at every start: only after the program was not closed properly.
+    if let Some((_, file)) = records.and_then(|dir| vpnsuite_protocol::crash::take_new(&dir, "vpn-gui")) {
+        let message = format!("VPN Suite closed unexpectedly last time. What happened is in {}", file.display());
+        deliver(ToUi::Error(message));
+    }
 
     let clock = slint::Timer::default();
     clock.start(slint::TimerMode::Repeated, Duration::from_millis(500), || {

@@ -4,7 +4,9 @@
 //! daemon answers with [`ServerMsg`]s. Events are only sent after
 //! [`Command::Subscribe`].
 
+pub mod crash;
 pub mod profile;
+pub mod redact;
 pub mod transport;
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,8 @@ pub const VERSION: &str = match option_env!("VPNSUITE_VERSION") {
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Upper bound on one wire message. Profiles with inline keys are the largest.
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Longest time detailed logging stays on (24 h).
+pub const MAX_LOG_DETAIL_SECS: u64 = 24 * 60 * 60;
 /// Longest timed pause (24 h).
 pub const MAX_PAUSE_SECS: u64 = 24 * 60 * 60;
 
@@ -129,6 +133,10 @@ pub enum Command {
     },
     TelemetryHistory,
     LeakCheck,
+    /// Record details ([`Severity::Debug`]) for this long; 0 ends it.
+    SetLogDetail {
+        duration_secs: u64,
+    },
     /// Reply with the current status, then stream [`Event`]s.
     Subscribe,
 }
@@ -183,6 +191,9 @@ pub enum State {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub protocol: u32,
+    /// The daemon's [`VERSION`]; empty from daemons that do not say.
+    #[serde(default)]
+    pub version: String,
     pub state: State,
     /// Human-readable progress such as "Authenticating".
     pub detail: String,
@@ -192,6 +203,9 @@ pub struct Status {
     pub connected_secs: Option<u64>,
     /// Seconds until auto-resume; `None` when not paused or paused indefinitely.
     pub pause_remaining_secs: Option<u64>,
+    /// Seconds for which details are still logged; `None` when they are not.
+    #[serde(default)]
+    pub detailed_log_secs: Option<u64>,
     /// Why the last session failed, cleared by the next connect.
     pub last_error: Option<String>,
     /// The last failure was a rejected username, password or passphrase.
@@ -201,6 +215,26 @@ pub struct Status {
     #[serde(default)]
     pub challenge: Option<Challenge>,
     pub session: Option<SessionDetails>,
+}
+
+impl Status {
+    /// What to tell the user if the daemon that sent this speaks another
+    /// version of the protocol than this program, which is so after an update
+    /// until both have been restarted.
+    pub fn mismatch(&self) -> Option<String> {
+        if self.protocol == PROTOCOL_VERSION {
+            return None;
+        }
+        let restart = if self.protocol > PROTOCOL_VERSION {
+            "Close this program and start it again"
+        } else {
+            "Restart the VPN service, or the computer"
+        };
+        let service = if self.version.is_empty() { "unknown".to_owned() } else { printable(&self.version) };
+        Some(format!(
+            "The VPN service (version {service}) and this program (version {VERSION}) do not fit together. {restart}."
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

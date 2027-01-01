@@ -16,6 +16,7 @@ export component LogsView inherits VerticalLayout {
             selected => { AppState.log-level = self.current-index + 1; AppState.log-level-changed(); }
         }
         ActionButton { text: "Export"; height: 34px; clicked => { AppState.export-logs(); } }
+        ActionButton { text: "Diagnostics"; height: 34px; clicked => { AppState.save-diagnostics(); } }
     }
 
     Card {

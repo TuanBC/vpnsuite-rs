@@ -1,9 +1,12 @@
 //! Headless control of the VPN daemon.
 
+mod diagnose;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
+use vpnsuite_protocol::crash;
 use vpnsuite_protocol::profile::inline_external_files;
 use vpnsuite_protocol::transport::{self, Client};
 use vpnsuite_protocol::{
@@ -76,6 +79,21 @@ enum Action {
         /// Keep printing new lines
         #[arg(long, short)]
         follow: bool,
+    },
+    /// Log details for a while, to find a problem, e.g. `log-detail 30m`
+    LogDetail {
+        /// How long: 30s, 15m, 2h (at most 24h), or "off"
+        duration: String,
+    },
+    /// Save what somebody who helps with a problem needs into one file on this
+    /// computer: versions, status, routes, DNS and logs. Sends nothing
+    Diagnose {
+        /// Where to, or "-" for the terminal. Default: a new file here
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+        /// Keep addresses, host, user and profile names in it
+        #[arg(long)]
+        no_redact: bool,
     },
     /// Show live transfer rates
     Stats,
@@ -260,6 +278,7 @@ fn print_status(s: &Status) {
             show("Warning", Some(warning.clone()));
         }
     }
+    show("Logging", s.detailed_log_secs.map(|t| format!("details, for {t} s more")));
     show("Error", s.last_error.clone());
 }
 
@@ -267,19 +286,17 @@ fn weak_security(p: &ProfileInfo) -> Option<String> {
     (!p.weaknesses.is_empty()).then(|| format!("Weak security: this profile {}", p.weaknesses.join("; it ")))
 }
 
+/// With the time of day in UTC.
+fn format_log(l: &LogLine) -> String {
+    let time = l.unix_ms / 1000 % 86400;
+    let severity = format!("{:?}", l.severity);
+    format!("{:02}:{:02}:{:02} {severity:<7} {}", time / 3600, time / 60 % 60, time % 60, l.message)
+}
+
 fn print_logs(lines: &[LogLine]) {
     let mut out = std::io::stdout().lock();
     for l in lines {
-        let time = l.unix_ms / 1000 % 86400;
-        let _ = writeln!(
-            out,
-            "{:02}:{:02}:{:02} {:<7} {}",
-            time / 3600,
-            time / 60 % 60,
-            time % 60,
-            format!("{:?}", l.severity),
-            l.message
-        );
+        let _ = writeln!(out, "{}", format_log(l));
     }
 }
 
@@ -369,7 +386,21 @@ async fn connect_and_wait(
     }
 }
 
+/// After an update, this program and the service can be of different versions.
+/// A status that cannot be read is no reason to stop: the command that was asked
+/// for, such as disconnecting, may still be understood.
+async fn version_mismatch(client: &mut Client) -> Option<String> {
+    match client.call(Command::Status).await {
+        Ok(Reply::Status(status)) => status.mismatch(),
+        _ => None,
+    }
+}
+
 async fn run(cli: Cli) -> Result<()> {
+    // Before anything that needs the service: it may be what is wrong.
+    if let Action::Diagnose { output, no_redact } = cli.action {
+        return diagnose::run(output, !no_redact).await;
+    }
     let address = transport::address();
     let mut client = Client::connect(&address).await.map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied => {
@@ -377,6 +408,10 @@ async fn run(cli: Cli) -> Result<()> {
         }
         _ => anyhow::anyhow!("cannot reach the VPN service at {address}: {e}"),
     })?;
+    // Only a warning: disconnecting must work all the same.
+    if let Some(message) = version_mismatch(&mut client).await {
+        eprintln!("vpnctl: warning: {message}");
+    }
     let reply = match cli.action {
         Action::Status => call(&mut client, Command::Status).await?,
         Action::Profiles => call(&mut client, Command::ListProfiles).await?,
@@ -472,6 +507,11 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Action::LogDetail { duration } => {
+            let duration_secs = if duration == "off" { 0 } else { parse_duration(&duration)? };
+            call(&mut client, Command::SetLogDetail { duration_secs }).await?;
+            call(&mut client, Command::Status).await?
+        }
         Action::Stats => {
             call(&mut client, Command::Subscribe).await?;
             loop {
@@ -492,6 +532,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Action::LeakCheck => call(&mut client, Command::LeakCheck).await?,
+        Action::Diagnose { .. } => unreachable!("handled above"),
     };
 
     if cli.json {
@@ -540,6 +581,9 @@ async fn run(cli: Cli) -> Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
+    if let Some(dir) = crash::user_dir() {
+        crash::install("vpnctl", dir);
+    }
     match run(Cli::parse()).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
@@ -600,6 +644,68 @@ mod tests {
         assert!(matches!(next(status(State::Connecting, None)), Ok(None)));
         assert!(matches!(next(status(State::Connected, None)), Ok(Some(Progress::Up(_)))));
         assert!(next(status(State::Disconnected, None)).is_err());
+    }
+
+    /// A daemon from the future, which answers the question about its status.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_of_another_version_is_noticed() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        for (protocol, expected) in [(1, None), (2, Some("start it again")), (0, Some("Restart the VPN service"))] {
+            let dir = std::env::temp_dir().join(format!("vpnctl-test-{}-{protocol}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("socket");
+            let _ = std::fs::remove_file(&path);
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let daemon = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let request = tokio::io::BufReader::new(reader).lines().next_line().await.unwrap().unwrap();
+                let id = serde_json::from_str::<serde_json::Value>(&request).unwrap()["id"].as_u64().unwrap();
+                let status = Status { protocol, version: "9.9".into(), ..Status::default() };
+                let reply = ServerMsg::Reply { id, reply: Reply::Status(Box::new(status)) };
+                writer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await.unwrap();
+                writer // open until the client has read
+            });
+            let mut client = Client::connect(path.to_str().unwrap()).await.unwrap();
+            let found = version_mismatch(&mut client).await;
+            match expected {
+                None => assert_eq!(found, None),
+                Some(words) => assert!(found.as_ref().is_some_and(|m| m.contains(words) && m.contains("9.9"))),
+            }
+            drop(daemon.await.unwrap());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A status in a form that this program does not know must not keep it from
+    /// disconnecting.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_status_does_not_stop_the_next_command() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("vpnctl-test-{}-unreadable", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("socket");
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut requests = tokio::io::BufReader::new(reader).lines();
+            requests.next_line().await.unwrap().unwrap();
+            writer.write_all(b"{\"type\":\"from the future\"}\n").await.unwrap();
+            let request = requests.next_line().await.unwrap().unwrap();
+            let id = serde_json::from_str::<serde_json::Value>(&request).unwrap()["id"].as_u64().unwrap();
+            let reply = ServerMsg::Reply { id, reply: Reply::Ok };
+            writer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await.unwrap();
+            writer
+        });
+        let mut client = Client::connect(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(version_mismatch(&mut client).await, None);
+        assert!(matches!(call(&mut client, Command::Disconnect).await, Ok(Reply::Ok)));
+        drop(daemon.await.unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

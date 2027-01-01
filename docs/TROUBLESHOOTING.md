@@ -52,6 +52,12 @@ Start-Service vpnsuite      # as administrator
 If it does not start, look in **Event Viewer → Windows Logs → Application** for the source **VPN Suite**. The service needs
 the services *Base Filtering Engine* and *DNS Client*.
 
+## "The VPN service and this program do not fit together"
+
+This happens after an update while the old program or the old service still runs. Close the app (also in the tray) and
+start it again; if the message stays, restart the computer, or on Linux `sudo systemctl restart vpnsuite`. Restarting the
+service ends the connection.
+
 ## "No access to the VPN service"
 
 `vpnctl` says `not allowed to control the VPN`.
@@ -183,9 +189,22 @@ past it.
 computer removes VPN Suite's routes, filters and DNS rules; with the portable version, start and close it once more
 afterwards.
 
+## A program or the service crashed
+
+A crash of the service, the app or `vpnctl` is recorded on your computer, and nothing is sent anywhere: the version, the
+place in the source code, the error message and a call trace. The service says so in its log when it starts again, the app
+when you next open it. The service keeps its record next to its state (`/var/lib/vpnsuite`, or `C:\ProgramData\VPN Suite`);
+the app and `vpnctl` keep theirs in `~/.local/state/vpnsuite`, or `%LOCALAPPDATA%\VPN Suite`, as `*-crash*.txt`. Release
+programs carry no debugging symbols, so the trace shows little more than addresses. The OpenVPN engine is not covered.
+
 ## Reporting a problem
 
-Include the version (`vpnctl --version`), your operating system, how you installed it, OpenVPN or WireGuard, and the output
-of `vpnctl status`, `vpnctl leak-check` and `vpnctl logs`. **Remove server names, addresses, user names, hardware addresses
-and domain names first, and never attach a profile or a key.** Security problems are reported privately, see
+Run `vpnctl diagnose`, or press **Diagnostics** in the app's Logs view. It saves one text file on your computer and sends
+nothing: versions, how the program was installed, the service's state, the VPN's status and leak check, the profile list
+(no keys), routes, DNS settings, logs and crash records. It also works when the service does not start. With `sudo`
+(Windows: as administrator) it can include more, such as the packet filter and the service's own files.
+
+Addresses, host, user and profile names and home directories are replaced by placeholders (`--no-redact` keeps them).
+**Read the file before you attach it:** no rule finds everything. Say what you did, what you expected and what happened,
+and whether it is OpenVPN or WireGuard. Never attach a profile or a key. Security problems are reported privately, see
 [SECURITY.md](../SECURITY.md).

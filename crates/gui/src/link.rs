@@ -34,6 +34,7 @@ pub enum ToLink {
     /// Import a file; `None` lets the user choose one.
     Import(Option<PathBuf>),
     ExportLogs(String),
+    SaveDiagnostics,
 }
 
 /// Updates for the UI.
@@ -103,6 +104,7 @@ async fn run(
                 request = rx.recv() => match request {
                     None => return,
                     Some(ToLink::ExportLogs(text)) => export(text, deliver.clone()),
+                    Some(ToLink::SaveDiagnostics) => diagnostics(deliver.clone()),
                     Some(ToLink::Import(Some(path))) => {
                         // Given on the command line: keep it for when the daemon answers.
                         retry.await;
@@ -199,6 +201,7 @@ async fn session(
                     }
                     ToLink::Import(path) => import(path, tx.clone(), deliver.clone()),
                     ToLink::ExportLogs(text) => export(text, deliver.clone()),
+                    ToLink::SaveDiagnostics => diagnostics(deliver.clone()),
                 }
             }
         }
@@ -236,6 +239,33 @@ fn read_profile(path: &std::path::Path) -> Result<Command, Box<dyn std::error::E
     };
     let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     Ok(Command::ImportProfile { name, config })
+}
+
+/// `vpnctl`, which is installed beside this program, collects the report, also
+/// when the service does not answer.
+fn diagnostics(deliver: impl Fn(ToUi) + Send + 'static) {
+    tokio::spawn(async move {
+        let dialog = rfd::AsyncFileDialog::new().set_title("Save diagnostics");
+        let Some(file) = dialog.set_file_name("vpnsuite-diagnostics.txt").save_file().await else { return };
+        let path = file.path().to_owned();
+        let result = tokio::task::spawn_blocking(move || run_diagnose(&path)).await;
+        if let Err(e) = result.map_err(std::io::Error::other).and_then(|r| r) {
+            deliver(ToUi::Error(format!("Cannot save the diagnostics: {e}")));
+        }
+    });
+}
+
+fn run_diagnose(path: &std::path::Path) -> std::io::Result<()> {
+    let program = std::env::current_exe()?.with_file_name(format!("vpnctl{}", std::env::consts::EXE_SUFFIX));
+    let mut command = std::process::Command::new(program);
+    command.args(["diagnose", "--output"]).arg(path);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // CREATE_NO_WINDOW
+    let done = command.output()?;
+    if !done.status.success() {
+        return Err(std::io::Error::other(String::from_utf8_lossy(&done.stderr).trim().to_owned()));
+    }
+    Ok(())
 }
 
 fn export(text: String, deliver: impl Fn(ToUi) + Send + 'static) {

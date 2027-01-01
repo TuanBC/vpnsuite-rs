@@ -7,12 +7,16 @@
 
 use std::net::IpAddr;
 use vpnsuite_core_net::{ProcessRef, TunnelConfig};
+pub use vpnsuite_protocol::Severity;
 use vpnsuite_protocol::{Challenge, Secret};
 
 /// Reported by a running session, in order.
 #[derive(Debug)]
 pub enum BackendEvent {
+    /// A line whose severity nobody states, as from OpenVPN.
     Log(String),
+    /// A line of the backend's own.
+    Note(Severity, String),
     Progress(Progress),
     /// The session ends by itself soon, for this reason.
     Fatal(Failure),

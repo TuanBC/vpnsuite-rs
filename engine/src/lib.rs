@@ -43,7 +43,7 @@
 //! The program itself is built with CMake; see the README. A Tokio runtime is needed.
 
 use ipnet::IpNet;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -208,6 +208,57 @@ struct Helper {
     process: platform::Process,
 }
 
+/// Longest line accepted from the engine. A tunnel configuration with thousands
+/// of routes stays well below it.
+const MAX_LINE: usize = 1024 * 1024;
+/// Longest text of an event. Log lines may be as long as a line, because the core
+/// lists everything a server sends in one of them.
+const MAX_TEXT: usize = 16 * 1024;
+
+/// The next line of `reader`, without holding more than `max` bytes of it. What
+/// is longer is skipped to its end, and reported in its place. Bytes that are
+/// not UTF-8 are replaced.
+async fn next_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R, max: usize) -> io::Result<Option<String>> {
+    let mut line = Vec::new();
+    let mut overlong = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() && line.is_empty() && !overlong {
+            return Ok(None);
+        }
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let part = &chunk[..end.unwrap_or(chunk.len())];
+        overlong |= part.len() > max - line.len();
+        if overlong {
+            line.clear();
+        } else {
+            line.extend_from_slice(part);
+        }
+        let done = end.is_some() || chunk.is_empty();
+        let used = end.map_or(chunk.len(), |i| i + 1);
+        reader.consume(used);
+        if done {
+            break;
+        }
+    }
+    if overlong {
+        return Ok(Some(format!("a line of the engine was longer than {max} bytes and was dropped")));
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+}
+
+fn shorten(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let end = (0..=max).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+        text.truncate(end);
+        text.push_str(" [shortened]");
+    }
+    text
+}
+
 /// Handle to a session. Methods only send a request and return at once; after the
 /// session has ended they do nothing. Dropping it ends the engine.
 pub struct Engine {
@@ -222,12 +273,13 @@ impl Engine {
         let Helper { mut stdin, output, pid, process } = platform::start(options)?;
 
         // Bounded, so that a flood of output waits in the engine, not in our memory.
-        let (lines_tx, mut lines) = mpsc::channel(256);
+        // Few, because each may be `MAX_LINE` long; the engine waits meanwhile.
+        let (lines_tx, mut lines) = mpsc::channel(16);
         for stream in output {
             let tx = lines_tx.clone();
             tokio::spawn(async move {
-                let mut reader = BufReader::new(stream).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
+                let mut reader = BufReader::new(stream);
+                while let Ok(Some(line)) = next_line(&mut reader, MAX_LINE).await {
                     let _ = tx.send(line).await;
                 }
             });
@@ -269,18 +321,21 @@ impl Engine {
             profile.push_str("\nsetenv CLIENT_CERT 0\n");
         }
         let client = config.client.as_deref().unwrap_or(concat!("ovpn-engine ", env!("CARGO_PKG_VERSION")));
-        session.send(&serde_json::json!({
-            "cmd": "start",
-            "client": client,
-            "config": *profile,
-            "username": config.username,
-            "password": *config.password,
-            "response": *config.response,
-            "password_has_code": config.password_has_code,
-            "cookie": *config.challenge_cookie,
-            "key_passphrase": *config.key_passphrase,
-            "allow_legacy_ciphers": config.allow_legacy_ciphers,
-        }));
+        // Written straight from the borrowed texts into a buffer that is wiped,
+        // so that no other copy of them is made here.
+        let start = Start {
+            cmd: "start",
+            client,
+            config: &profile,
+            username: &config.username,
+            password: &config.password,
+            response: &config.response,
+            password_has_code: config.password_has_code,
+            cookie: &config.challenge_cookie,
+            key_passphrase: &config.key_passphrase,
+            allow_legacy_ciphers: config.allow_legacy_ciphers,
+        };
+        let _ = session.requests.send(start.line()?);
         Ok(session)
     }
 
@@ -295,7 +350,10 @@ impl Engine {
 
     /// Answer an [`Event::Challenge`] that came without a cookie.
     pub fn respond(&self, answer: &str) {
-        self.send(&serde_json::json!({"cmd": "respond", "text": answer}));
+        let respond = Respond { cmd: "respond", text: answer };
+        if let Ok(line) = wiped_line(&respond, answer.len()) {
+            let _ = self.requests.send(line);
+        }
     }
 
     /// The network changed: contact the server again.
@@ -317,6 +375,44 @@ impl Engine {
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }
+}
+
+/// The first line for the engine. It holds every secret of the session.
+#[derive(Serialize)]
+struct Start<'a> {
+    cmd: &'a str,
+    client: &'a str,
+    config: &'a str,
+    username: &'a str,
+    password: &'a str,
+    response: &'a str,
+    password_has_code: bool,
+    cookie: &'a str,
+    key_passphrase: &'a str,
+    allow_legacy_ciphers: bool,
+}
+
+impl Start<'_> {
+    fn line(&self) -> io::Result<Zeroizing<Vec<u8>>> {
+        let texts = [self.client, self.config, self.username, self.password, self.response, self.cookie];
+        wiped_line(self, texts.iter().map(|t| t.len()).sum::<usize>() + self.key_passphrase.len())
+    }
+}
+
+#[derive(Serialize)]
+struct Respond<'a> {
+    cmd: &'a str,
+    text: &'a str,
+}
+
+/// `message` as a line, in a buffer that is wiped on drop. `text` is how many
+/// bytes of text it holds: the buffer is made large enough for all of them
+/// escaped, because a buffer that grows leaves its old content behind.
+fn wiped_line(message: &impl Serialize, text: usize) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut line = Zeroizing::new(Vec::with_capacity(6 * text + 512));
+    serde_json::to_writer(&mut *line, message)?;
+    line.push(b'\n');
+    Ok(line)
 }
 
 #[derive(Deserialize)]
@@ -453,8 +549,8 @@ pub fn fuzz_line(line: &str) {
 
 fn parse(line: &str) -> Vec<Event> {
     match serde_json::from_str(line) {
-        Ok(Wire::Log { text }) => log(text),
-        Ok(Wire::Event { name, info, fatal }) => progress(&name, &info, fatal),
+        Ok(Wire::Log { text }) => log(text), // as long as a line may be
+        Ok(Wire::Event { name, info, fatal }) => progress(&shorten(name, 100), &shorten(info, MAX_TEXT), fatal),
         Ok(Wire::Protect { id, ip }) => vec![Event::Protect { id, ip }],
         Ok(Wire::Tun { id, dev, config }) => {
             vec![Event::Tunnel { id, settings: Box::new(tunnel_settings(dev, *config)) }]
@@ -663,6 +759,54 @@ mod tests {
     fn unstructured_output_becomes_a_log_line() {
         assert!(matches!(&parse("terminate called")[..], [Event::Log(l)] if l == "terminate called"));
         assert!(parse("").is_empty());
+    }
+
+    #[tokio::test]
+    async fn endless_lines_are_dropped_and_texts_shortened() {
+        let long = "x".repeat(100);
+        let input = format!("one\r\n{long}\ntwo\n\nbad \u{fffd}\n{long}");
+        let mut bytes = input.into_bytes();
+        bytes.extend_from_slice(b"\n\xff\nlast");
+        // A small buffer, so that lines arrive in pieces.
+        let mut reader = BufReader::with_capacity(7, &bytes[..]);
+        let mut lines = Vec::new();
+        while let Some(line) = next_line(&mut reader, 10).await.unwrap() {
+            lines.push(line);
+        }
+        let dropped = "a line of the engine was longer than 10 bytes and was dropped";
+        assert_eq!(lines, ["one", dropped, "two", "", "bad \u{fffd}", dropped, "\u{fffd}", "last"]);
+
+        let huge = "é".repeat(MAX_TEXT);
+        assert!(shorten(huge.clone(), MAX_TEXT).ends_with("é [shortened]"));
+        let line = serde_json::json!({"t": "event", "name": "INFO", "info": huge, "fatal": true}).to_string();
+        let texts = parse(&line).into_iter().map(|e| match e {
+            Event::Log(t) => t.len(),
+            Event::Fatal(f) => f.message.len(),
+            _ => 0,
+        });
+        assert!(texts.max().unwrap() < MAX_TEXT + 100);
+    }
+
+    #[test]
+    fn the_start_line_is_built_without_growing() {
+        // Control characters are the longest when escaped.
+        let secret = "\u{1}\"\\\n".repeat(200);
+        let start = Start {
+            cmd: "start",
+            client: "c",
+            config: &secret,
+            username: &secret,
+            password: &secret,
+            response: &secret,
+            password_has_code: true,
+            cookie: &secret,
+            key_passphrase: &secret,
+            allow_legacy_ciphers: false,
+        };
+        let line = start.line().unwrap();
+        assert!(line.len() <= 6 * (6 * secret.len() + 1) + 512 && line.ends_with(b"}\n"));
+        let value: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!((value["cmd"].as_str(), value["password"].as_str()), (Some("start"), Some(&secret[..])));
     }
 
     #[test]

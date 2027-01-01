@@ -5,6 +5,8 @@
 //! lists. Undoing something that never happened is harmless, so it does not
 //! matter where the crash fell.
 
+mod watch;
+pub use watch::watch_network;
 mod dns;
 mod journal;
 mod manager;

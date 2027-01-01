@@ -398,16 +398,24 @@ fn a_connect_that_takes_too_long_is_stopped() {
 }
 
 #[test]
-fn a_flood_of_log_lines_is_bounded() {
-    let mut lab = Lab::new();
-    lab.connected();
-    let before = lab.c.waiting_logs.load(Ordering::Relaxed);
-    assert_eq!(before, 0);
-    for i in 0..20_000 {
-        lab.c.waiting_logs.fetch_add(1, Ordering::Relaxed);
-        lab.event(BackendEvent::Log(format!("line {i}")));
-    }
-    assert_eq!(lab.c.waiting_logs.load(Ordering::Relaxed), 0);
+fn a_flood_of_events_is_bounded() {
+    let waiting = Waiting::default();
+    let log = BackendEvent::Log("line".into());
+    let admitted = (0..20_000).filter(|_| waiting.admit(&log)).count();
+    assert_eq!(admitted, MAX_WAITING_LOGS);
+    // Other events still get through, up to a limit of their own.
+    let protect = BackendEvent::Protect { id: 1, ip: Ipv4Addr::LOCALHOST.into() };
+    assert_eq!((0..5000).filter(|_| waiting.admit(&protect)).count(), MAX_WAITING_EVENTS);
+    assert!(waiting.admit(&BackendEvent::Exit(None)), "the end of a session is always heard");
+    (0..admitted).for_each(|_| waiting.done(&log));
+    (0..MAX_WAITING_EVENTS).for_each(|_| waiting.done(&protect));
+    waiting.done(&BackendEvent::Exit(None));
+    assert_eq!(waiting.logs.bytes.load(Ordering::Relaxed) + waiting.events.bytes.load(Ordering::Relaxed), 0);
+
+    // Long lines run out of bytes before they run out of places.
+    let long = BackendEvent::Log("x".repeat(64 * 1024));
+    let admitted = (0..MAX_WAITING_LOGS).filter(|_| waiting.admit(&long)).count();
+    assert!(admitted * 64 * 1024 <= MAX_WAITING_BYTES && admitted > 10, "{admitted}");
 }
 
 // Connecting again from Blocked must never open traffic.
@@ -831,4 +839,50 @@ fn a_route_that_cannot_be_added_does_not_keep_the_filter_away() {
     lab.net.world().firewall = None;
     lab.tick();
     assert!(lab.net.world().firewall.is_some(), "not repaired");
+}
+
+#[test]
+fn details_are_logged_only_for_as_long_as_asked() {
+    let mut lab = Lab::new();
+    let text = |lab: &Lab| lab.c.logs.after(0).iter().map(|l| l.message.clone()).collect::<Vec<_>>().join("\n");
+    lab.connected();
+    assert!(!text(&lab).contains("Tunnel settings"));
+    assert_eq!(lab.c.status().detailed_log_secs, None);
+
+    lab.command(Command::SetLogDetail { duration_secs: 60 }).unwrap();
+    assert!(lab.c.status().detailed_log_secs.is_some_and(|s| (59..=60).contains(&s)));
+    lab.event(BackendEvent::Progress(Progress::Retrying));
+    lab.event(BackendEvent::Note(Severity::Warning, "careful".into()));
+    let lines = lab.c.logs.after(0);
+    assert!(lines.iter().any(|l| l.severity == Severity::Debug && l.message.contains("Retrying")));
+    assert!(lines.iter().any(|l| l.severity == Severity::Warning && l.message == "careful"));
+
+    lab.c.detail_until = Some(Duration::ZERO); // as if the time had passed
+    lab.tick();
+    assert!(text(&lab).contains("Detailed logging is over"));
+    lab.event(BackendEvent::Progress(Progress::Contacting));
+    assert!(!text(&lab).contains("Contacting"));
+
+    assert!(lab.command(Command::SetLogDetail { duration_secs: MAX_LOG_DETAIL_SECS + 1 }).is_err());
+}
+
+#[tokio::test]
+async fn a_reported_network_change_is_acted_on_without_waiting_for_the_next_look() {
+    let mut lab = Lab::new();
+    lab.connected();
+    lab.c.session.as_mut().unwrap().next_network_check = Instant::now() + Duration::from_secs(3600);
+    // Something takes our routes away.
+    lab.net.world().routes.retain(|r| !r.ours);
+    let notify = lab.c.network_changed();
+    notify();
+    notify();
+    lab.c.note_network_change();
+    lab.tick();
+    assert!(lab.net.ours().is_empty(), "looked before the change had settled");
+    lab.c.change_due = Some(Instant::now());
+    lab.tick();
+    assert!(lab.net.ours().contains(&"0.0.0.0/1 tun".to_owned()), "{:?}", lab.net.ours());
+    // The next one is not looked at before the gap is over.
+    lab.c.note_network_change();
+    assert!(lab.c.change_due.unwrap() >= lab.c.change_seen.unwrap() + CHANGE_GAP);
 }
