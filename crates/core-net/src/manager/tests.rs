@@ -11,6 +11,8 @@ struct World {
     changes_left: Option<usize>,
     interface: Option<String>,
     no_ipv6: bool,
+    /// As on Windows: routes into the tunnel name a next hop.
+    needs_gateway: bool,
     /// Some interface has IPv6 although the tunnel cannot.
     ipv6_exposed: bool,
     killed: Vec<u32>,
@@ -76,6 +78,9 @@ impl Backend for Fake {
     }
     fn configure_interface(&mut self, _: &TunnelConfig) -> Result<()> {
         Ok(())
+    }
+    fn tunnel_needs_gateway(&self) -> bool {
+        self.0.lock().unwrap().needs_gateway
     }
     fn ipv6_available(&self) -> bool {
         !self.0.lock().unwrap().no_ipv6
@@ -970,4 +975,69 @@ fn a_corrupt_journal_is_reported_not_ignored() {
     let s = Setup::new();
     std::fs::write(&s.journal, "{").unwrap();
     assert!(NetManager::new(s.fake.clone(), s.journal.clone(), "tun").is_err());
+}
+
+#[test]
+fn only_addresses_a_server_can_have_are_excepted() {
+    let s = Setup::new();
+    let mut m = s.manager();
+    for local in ["127.0.0.1", "::1"] {
+        m.protect(ip(local)).unwrap();
+    }
+    for bad in ["0.0.0.0", "::", "224.0.0.1", "ff02::1", "255.255.255.255"] {
+        let error = m.protect(ip(bad)).unwrap_err().to_string();
+        assert!(error.contains("cannot be a VPN server"), "{bad}: {error}");
+    }
+    assert!(!m.has_pins() && s.ours().is_empty());
+    s.fake.0.lock().unwrap().routes.clear();
+    assert!(m.protect(ip("5.5.5.5")).unwrap_err().to_string().contains("no network route"));
+}
+
+#[test]
+fn what_cannot_be_removed_stays_in_the_journal_for_later() {
+    let s = Setup::new();
+    let mut m = s.manager();
+    m.protect(ip("5.5.5.5")).unwrap();
+    m.create_wireguard().unwrap();
+    s.fake.0.lock().unwrap().changes_left = Some(0);
+    assert!(m.keep_protected(&[]).unwrap_err().to_string().contains("injected failure"));
+    assert!(m.release_previous().is_err());
+    // A later run finds both and removes them.
+    let entries = Journal::load(s.journal.clone()).unwrap().entries;
+    assert_eq!((entries.pins.len(), entries.interface.as_deref()), (1, Some("tun")));
+    s.fake.0.lock().unwrap().changes_left = None;
+    assert!(s.manager().recover().unwrap());
+    assert_eq!(s.world(), world());
+}
+
+#[test]
+fn a_rollback_that_fails_too_is_reported_and_can_be_recovered() {
+    let s = Setup::new();
+    let mut m = s.manager();
+    s.fake.0.lock().unwrap().changes_left = Some(1);
+    let error = format!("{:#}", m.activate(&full()).unwrap_err());
+    assert!(error.contains("rollback also failed"), "{error}");
+    assert!(m.needs_recovery() && !m.is_active());
+    let error = format!("{:#}", m.reactivate(&full()).unwrap_err());
+    assert!(error.contains("blocking also failed"), "{error}");
+    s.fake.0.lock().unwrap().changes_left = None;
+    assert!(m.recover().unwrap());
+    assert_eq!(s.world(), world());
+}
+
+#[test]
+fn tunnel_routes_name_the_gateway_of_their_family_where_the_system_needs_one() {
+    let s = Setup::new();
+    s.fake.0.lock().unwrap().needs_gateway = true;
+    let mut m = s.manager();
+    let gateways = vec![ip("10.8.0.1"), ip("fd00::1")];
+    m.activate(&TunnelConfig { gateways, full_ipv6: true, ..full() }).unwrap();
+    let world = s.world();
+    let into_tunnel: Vec<_> = world.routes.iter().filter(|r| r.ours && r.dev == "tun").collect();
+    assert!(into_tunnel.iter().any(|r| r.dest.addr().is_ipv4()));
+    assert!(into_tunnel.iter().any(|r| r.dest.addr().is_ipv6()));
+    for route in into_tunnel {
+        let wanted = if route.dest.addr().is_ipv4() { "10.8.0.1" } else { "fd00::1" };
+        assert_eq!(route.gateway, Some(ip(wanted)), "{}", route.dest);
+    }
 }
