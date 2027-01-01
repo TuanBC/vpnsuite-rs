@@ -195,7 +195,8 @@ vpnctl options office --reset                           # remove them all
 - **`--security`** (**Security** in the app) has three values. `standard`, the default, refuses the profiles named
   above, under import. `strict` asks for TLS 1.2 or newer, strong certificates, a server
   certificate marked for servers and AEAD data ciphers (AES-GCM, ChaCha20-Poly1305), and never sends a proxy's password
-  unencrypted; old servers then do not connect. `allow-weak` connects with whatever the profile asks for.
+  unencrypted; old servers then do not connect. `allow-weak` connects with whatever the profile asks for, as far as
+  OpenVPN 3 can: it has nothing weaker than `tls-cert-profile legacy`, which is used for `insecure`.
 - **`--local-network block`** is for networks you do not trust: while connected, no other machine on the local network,
   the router included, can be reached. That also ends a remote login to this computer from the local network, such as
   over SSH. The computer still gets its address (DHCP) and IPv6 neighbor discovery works. Where the VPN's own network

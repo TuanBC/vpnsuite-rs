@@ -738,6 +738,22 @@ impl Profile {
         ))
     }
 
+    /// [`Self::check_security`] for a profile that is about to be connected. The
+    /// core has no level for `tls-cert-profile insecure` and would not connect,
+    /// so an allowed one gets the weakest that there is.
+    pub fn admit(&mut self, level: Security) -> Result<(), ProfileError> {
+        self.check_security(level)?;
+        for item in &mut self.items {
+            if let Item::Directive(t) = item
+                && t[0] == "tls-cert-profile"
+                && t.get(1).is_some_and(|name| name == "insecure")
+            {
+                t[1] = "legacy".into();
+            }
+        }
+        Ok(())
+    }
+
     /// Change the profile so that the core accepts nothing below
     /// [`Security::Strict`].
     fn make_strict(&mut self) {
@@ -1573,6 +1589,14 @@ mod tests {
         for fine in ["", "tls-version-min 1.0\n", "cipher AES-128-CBC\n", "http-proxy p.example 80 basic\n"] {
             assert!(parse(fine).0.check_security(Security::Standard).is_ok(), "{fine}");
         }
+    }
+
+    #[test]
+    fn an_allowed_profile_asks_the_core_for_nothing_it_lacks() {
+        let (mut profile, _) = parse("tls-cert-profile insecure\n");
+        assert!(profile.admit(Security::Standard).is_err());
+        profile.admit(Security::AllowWeak).unwrap();
+        assert!(profile.render().contains("tls-cert-profile legacy\n"));
     }
 
     #[test]

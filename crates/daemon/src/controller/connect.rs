@@ -82,7 +82,7 @@ impl<B: Backend> Controller<B> {
         let (info, mut profile) = self.store.load(profile_id)?;
         if let Profile::OpenVpn(openvpn) = &mut profile {
             openvpn.apply(&info.options)?;
-            openvpn.check_security(info.options.security)?;
+            openvpn.admit(info.options.security)?;
         }
         if info.needs_credentials && credentials.username.is_empty() {
             bail!("this profile needs a username and password");
