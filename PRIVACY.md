@@ -81,5 +81,5 @@ program offers no way to read the keys back.
   `journal.json`, which holds the original, and says so. It does not delete keychain entries, exported logs or old lines in
   the system journal.
 - **Windows:** the uninstaller asks whether to delete the profiles. A silent uninstall keeps them unless it is given
-  `/PURGE`. It does not delete entries in Credential Manager. The portable version has no uninstaller: delete
-  `C:\ProgramData\VPN Suite`.
+  `/PURGE`. It does not delete entries in Credential Manager. A portable copy (no longer published) has no uninstaller:
+  delete `C:\ProgramData\VPN Suite`.

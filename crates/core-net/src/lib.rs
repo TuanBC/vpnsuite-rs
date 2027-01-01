@@ -262,6 +262,15 @@ pub trait Backend: Send {
     fn dns_revert(&mut self, backup: &DnsBackup) -> Result<()>;
     /// Servers that applications use right now.
     fn dns_servers(&self) -> Vec<DnsServer>;
+    /// The address of this computer that a packet to `ip` leaves from now, where
+    /// the system can tell. Nothing is sent to find out.
+    fn source_address(&self, _ip: IpAddr) -> Option<IpAddr> {
+        None
+    }
+    /// Whether `address` is still one of this computer's.
+    fn has_address(&self, _address: IpAddr) -> bool {
+        true
+    }
     /// Ask the kernel where it would send a packet.
     fn egress(&self, ip: IpAddr) -> Result<Egress>;
     /// Kill the process if it is still the one recorded.

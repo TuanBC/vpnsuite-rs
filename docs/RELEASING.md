@@ -6,7 +6,7 @@
 | Tag | `nightly-20270131-abc1234`, a new one each time; the newest 7 stay | `v1.2.3`, for good |
 | Package version | `0.1.0~nightly20270131.abc1234` | `0.1.0` |
 | GitHub shows it as | Pre-release | Latest. `v1.2.3-rc.1` is a pre-release |
-| Checks | The same | Tests, all security checks and a scan of what the files contain; the tag must also match `Cargo.toml` and be on `main` |
+| Checks | The same | Tests, all security checks and a scan of what the files contain; the tag must also match `Cargo.toml` and be on `main`, and `CI passed` must have succeeded for that commit |
 | Notes | A fixed text | The version's part of `CHANGELOG.md`, and how to install |
 
 Both contain:
@@ -17,9 +17,11 @@ Both contain:
 | `vpnsuite_<version>_arm64.deb` | Ubuntu 24.04 on 64-bit ARM (experimental) |
 | `vpnsuite-<version>-1.fc43.x86_64.rpm` | Fedora 43 (experimental) |
 | `vpnsuite-<version>-setup.exe` | Windows installer, 64-bit (experimental) |
-| `vpnsuite-<version>-portable.zip` | Windows without installing, 64-bit (experimental) |
 | `vpnsuite_<version>.cdx.json`, `…-arm64.cdx.json`, `…-fedora.cdx.json`, `vpnsuite-<version>-windows.cdx.json` | SBOMs: what is inside, including the C libraries and drivers |
 | `SHA256SUMS`, `SHA256SUMS-arm64`, `SHA256SUMS-fedora`, `SHA256SUMS-windows` | Checksums of the files of each system |
+
+A Windows portable ZIP is built and tried by the CI, but not published: in it, the engine that talks to VPN servers
+and the app keep administrator rights.
 
 For a release candidate `0.2.0-rc.1`, the Linux names say `0.2.0.rc.1` and the Windows names `0.2.0-rc.1`.
 
@@ -46,8 +48,12 @@ Push the branch, open a pull request and merge it. Then, on the updated `main`:
 scripts/release.sh tag
 ```
 
-The rest is automatic. If a check fails, nothing is published: fix it on `main` and release the next number. Do not move a
-tag that people may have used.
+The workflow builds and tests, then waits for approval in the `release` environment, and publishes only if `CI passed`
+succeeded on `main` for the tagged commit. If the CI was still running then, use **Re-run failed jobs** once it has
+passed. A later push to `main` cancels the CI of an earlier commit: run that again first. The built files are kept for
+five days: after that, approving or re-running only the failed jobs finds nothing to publish, so use **Re-run all jobs**.
+If a check fails, nothing is published: fix it on `main` and release the next number. Do not move a tag that people may
+have used.
 
 Choose the number by what changes for users: `0.1.1` for fixes, `0.2.0` for new features or changed behaviour.
 
@@ -76,8 +82,9 @@ gh release create v0.2.0 --verify-tag --draft --notes-file notes.md dist/release
 
 Look at the draft on GitHub, then publish it there. The Windows files are built by `scripts/package-windows.sh`, only on
 Windows, into `dist/release-windows`: programs cross-compiled on Linux crashed there. To publish them too, run
-`tests/windows-package.ps1` and `tests/windows-portable.ps1` there, copy the folder to the Linux computer, scan its SBOM
-with `scripts/security-scan.sh sbom`, and add the files to the draft before you publish it.
+`tests/windows-package.ps1` there, copy the folder to the Linux computer, scan its SBOM with
+`scripts/security-scan.sh sbom`, and add the files to the draft before you publish it. The portable ZIP that the script
+leaves in `dist/windows-portable` is not for publishing.
 
 ## Provenance and SBOM attestations
 
@@ -163,6 +170,18 @@ nightlies.
    `protect-main.json` requires two checks: `CI passed`, which succeeds only if every job of `ci.yml` did, and
    `Open-source scanners`. A ruleset imported earlier does not change with the file: edit or import it again, and do so
    only once `CI passed` is on `main`, or open pull requests wait for a check that never comes.
-3. **Settings → Advanced Security → Dependabot alerts**, to hear of vulnerable crates between the weekly runs.
+   Import two more in the same way:
+   - `protect-tag-creation.json`: only somebody with the admin role can create a `v*` tag, and so start a release. It is
+     a ruleset of its own, so that this role cannot also move or delete one.
+   - `protect-review.json`: changes to `.github/`, `engine/`, `packaging/` and `scripts/` need the review of their owner
+     in `.github/CODEOWNERS`. It is imported **disabled**. Enable it only once a second person with write access is named
+     there: nobody can approve their own pull request, so with one maintainer it would block every merge.
+3. **Settings → Advanced Security:** turn on **Private vulnerability reporting** (the way that
+   [SECURITY.md](../SECURITY.md) names), **Secret scanning** with **Push protection**, and **Dependabot alerts**, to hear of
+   vulnerable crates between the weekly runs. Then check with a second account that it can file a report.
+4. **Settings → Environments → New environment**, named `release`: add yourself as **Required reviewer** (leave
+   "Prevent self-review" off while there is one maintainer), and under **Deployment branches and tags** allow only tags
+   matching `v*`. GitHub creates a missing environment by itself, **without** any protection.
+5. **Your account → Settings → Password and authentication:** two-factor authentication with a hardware security key.
 
 Not done yet: an APT repository, so that installed copies update by themselves, and a signing key for it.

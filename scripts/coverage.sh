@@ -10,8 +10,8 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-VERSION=0.9.1
-SHA256=3fca950394a3c49457657c158b1619cec8dfd2647ae5b48746734c0ab969a522
+VERSION=0.9.4
+SHA256=bbb821cd0a04d712d80a667724b86139373fdf534e51cdbf158ece6d90613267
 tools="$PWD/target/tools"
 out=target/coverage
 
