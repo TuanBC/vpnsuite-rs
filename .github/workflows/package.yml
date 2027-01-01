@@ -245,10 +245,31 @@ jobs:
       # The containers use this kernel, and cannot load its modules themselves.
       - name: Load the kernel modules that the tests use
         run: sudo modprobe -a wireguard tun nf_tables br_netfilter # a container cannot load them
+      # As for the Ubuntu package, with the tools of the Fedora image. Its packages are
+      # whatever Fedora has that day, so the image is built first and asked.
+      - name: Name the tools that build the engine
+        id: tools
+        if: inputs.cache
+        run: |
+          id="$(tests/rpm/run.sh toolchain)" # on its own, so that a failure stops the step
+          echo "id=$id" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: engine
+        if: inputs.cache
+        with:
+          path: dist/rpm-engine/ovpn3-engine
+          key: engine-fedora-${{ steps.tools.outputs.id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/cpp/**', 'scripts/fetch-openvpn3-core.sh', 'scripts/package.sh', 'tests/rpm/Dockerfile', 'tests/rpm/build.sh', 'tests/rpm/run.sh', '.github/workflows/package.yml') }}
       - name: Build and test the package
         run: tests/rpm/run.sh ${CHANNEL:+"$CHANNEL"}
         env:
           CHANNEL: ${{ inputs.nightly && 'nightly' || '' }}
+          ENGINE_REUSE: ${{ steps.engine.outputs.cache-hit == 'true' && '1' || '' }}
+      # Only an engine whose package passed the tests is kept.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: inputs.cache && steps.engine.outputs.cache-hit != 'true'
+        with:
+          path: dist/rpm-engine/ovpn3-engine
+          key: ${{ steps.engine.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-fedora

@@ -114,6 +114,14 @@ check "  and the ruleset requires it by its name" jq -e \
     'any(.rules[].parameters.required_status_checks[]?; .context == "CI passed")' \
     "$root/.github/rulesets/protect-main.json"
 
+# A name made without all the versions would let an engine be reused that other tools built.
+mkdir "$work/tools"
+for tool in g++ cmake ninja rpm; do printf '#!/bin/sh\necho "$0 1.0"\n' >"$work/tools/$tool"; done
+chmod +x "$work/tools"/*
+check "the engine's tools have a name" env PATH="$work/tools:$PATH" scripts/engine-toolchain.sh fedora
+printf '#!/bin/sh\necho "package gcc is not installed"\nexit 1\n' >"$work/tools/rpm"
+check "  but none if one cannot be asked" fails env PATH="$work/tools:$PATH" scripts/engine-toolchain.sh fedora
+
 # The pre-push hook, on the copy, with a stand-in for what it runs. Git sets GIT_DIR for
 # a hook in a worktree; with it, the checks would commit to the repository pushed from.
 printf '#!/bin/sh\ntest -z "${GIT_DIR+set}"\n' >scripts/ci.sh

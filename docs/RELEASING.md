@@ -137,8 +137,10 @@ scheduled nightly opens an issue of its own. GitHub stops scheduled workflows of
   The publishing job can write, but runs none of that code.
 - **No caches in a release**, so that a poisoned cache cannot reach one. The CI and nightlies do keep what did not
   change: the Rust dependencies, the C libraries of the Windows engine, and the built engine itself. A built engine is
-  used again only while its sources, its build script and the tools that built it are the same. A scheduled nightly
-  reads only caches that runs on `main` saved, not those of pull requests, but it is still not built from scratch.
+  used again only while its sources, its build script and the tools that built it are the same. If a tool cannot be
+  asked for its version, the job fails. For the `.rpm`, these are the compiler and libraries inside the Fedora image,
+  which the CI builds first and asks (`tests/rpm/run.sh toolchain`). A scheduled nightly reads only caches that runs on
+  `main` saved, not those of pull requests, but it is still not built from scratch.
 - **The tested files are the released files.** The package is built first and the tests run on those programs.
 - **`~` and `+` in versions** make `apt` sort a nightly below the release it leads up to and above the one it follows.
 
