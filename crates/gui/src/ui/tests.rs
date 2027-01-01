@@ -532,6 +532,25 @@ fn a_proxy_that_asks_gets_its_own_name_and_password() {
 }
 
 #[test]
+fn the_keyboard_reaches_the_end_of_the_settings_in_the_smallest_window() {
+    let (window, _rx) = lab(Settings::default());
+    smallest(&window);
+    snapshot(vec![profile("a", "work", false)], Status::default());
+    settle();
+    window.global::<AppState>().invoke_edit_options("a".into());
+    settle();
+    // The dialog covers the row that changes the view, so all the window counts.
+    let reached = (0..24).any(|_| {
+        press(&window, Key::Tab);
+        settle();
+        ElementHandle::find_by_accessible_label(&window, "Save")
+            .next()
+            .is_some_and(|save| save.absolute_position().y + save.size().height <= 520.)
+    });
+    assert!(reached);
+}
+
+#[test]
 fn a_wrong_passphrase_is_said_in_plain_words() {
     let (window, _rx) = lab(Settings::default());
     update(ToUi::Message(Kind::Error, "PKey::parse_pem: error:1C800064:Provider routines::bad decrypt".into()));
