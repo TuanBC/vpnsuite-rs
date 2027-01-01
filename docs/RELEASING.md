@@ -132,6 +132,9 @@ nightlies.
 1. **Settings → General → Releases → Enable release immutability.** Published files and tags can then never be swapped.
 2. **Settings → Rules → Rulesets → New ruleset → Import** `.github/rulesets/protect-main.json`, and the same with
    `protect-tags.json`, so that release tags cannot be moved or deleted. Private repositories need GitHub Pro for this.
+   `protect-main.json` requires two checks: `CI passed`, which succeeds only if every job of `ci.yml` did, and
+   `Open-source scanners`. A ruleset imported earlier does not change with the file: edit or import it again, and do so
+   only once `CI passed` is on `main`, or open pull requests wait for a check that never comes.
 3. **Settings → Advanced Security → Dependabot alerts**, to hear of vulnerable crates between the weekly runs.
 
 Not done yet: an APT repository, so that installed copies update by themselves, and a signing key for it.
