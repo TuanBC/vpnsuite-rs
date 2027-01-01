@@ -71,7 +71,8 @@ check "resolv.conf points at systemd-resolved" bash -c 'readlink /etc/resolv.con
 check "direct access" sees 10.90.9.2
 check "direct DNS" resolves 203.0.113.53
 check "group owns the socket" bash -c '[[ $(stat -c %G:%a /run/vpnsuite/daemon.sock) == vpnsuite:660 ]]'
-useradd -m alice && useradd -m -G vpnsuite bob
+# Empty homes: CI runners keep gigabytes in /etc/skel, more than this machine can hold.
+useradd -m -k /dev/null alice && useradd -m -k /dev/null -G vpnsuite bob
 check "a user outside the group is refused" bash -c '! runuser -u alice -- vpnctl status 2>/dev/null'
 cp /run/ovpn-lab/profiles/full.ovpn /tmp/ && chmod 644 /tmp/full.ovpn
 check "a group member can import" runuser -u bob -- vpnctl import /tmp/full.ovpn
