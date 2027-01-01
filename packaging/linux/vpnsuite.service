@@ -19,8 +19,7 @@ RestartMaxDelaySec=60
 KillMode=control-group
 # What the daemon writes holds servers' words: "<0>" at the start of a line is text.
 SyslogLevelPrefix=no
-# The second one holds the control socket of user-space WireGuard.
-RuntimeDirectory=vpnsuite wireguard
+RuntimeDirectory=vpnsuite
 RuntimeDirectoryMode=0755
 StateDirectory=vpnsuite
 StateDirectoryMode=0700
@@ -40,6 +39,12 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 # /etc must stay writable: /etc/resolv.conf is replaced by rename.
 ReadWritePaths=/etc
+# The control socket of user-space WireGuard is in /run/wireguard, which other
+# programs use too. So it is not a RuntimeDirectory, which systemd would remove
+# with their sockets when the service stops: only made where it is missing.
+ExecStartPre=+/usr/bin/mkdir -p -m 0755 /run/wireguard
+# "-": it is not there yet when systemd prepares the command that makes it.
+ReadWritePaths=-/run/wireguard
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelTunables=yes

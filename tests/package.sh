@@ -127,6 +127,27 @@ check "  connects again" bash -c \
 check "  traffic uses the tunnel again" sees '10.8.0.*'
 check "  stopping it leaves the connection" bash -c "systemctl stop $unit && vpnctl status | grep -q ^Connected"
 vpnctl disconnect >/dev/null
+# Another program's socket, such as one of wg-quick's interfaces.
+check "a foreign socket in /run/wireguard" touch /run/wireguard/foreign.sock
+check "  stays when the service restarts" bash -c 'systemctl restart vpnsuite && test -e /run/wireguard/foreign.sock'
+check "  and when it stops" bash -c 'systemctl stop vpnsuite && test -e /run/wireguard/foreign.sock'
+rm -rf /run/wireguard
+check "  without the directory, the service makes it" bash -c \
+    'systemctl start vpnsuite && [[ $(stat -c %a /run/wireguard) == 755 ]]'
+# User-space WireGuard keeps its control socket there, inside the sandbox.
+mkdir -p /run/systemd/system/vpnsuite.service.d
+printf '[Service]\nExecStart=\nExecStart=/usr/libexec/vpnsuite/vpn-daemon --wireguard-driver userspace\n' \
+    >/run/systemd/system/vpnsuite.service.d/userspace.conf
+systemctl daemon-reload && systemctl restart vpnsuite
+for _ in {1..50}; do vpnctl status >/dev/null 2>&1 && break; sleep 0.1; done
+check "user-space WireGuard connects" bash -c 'vpnctl import /run/ovpn-lab/profiles/wg.conf 2>/dev/null && vpnctl connect wg'
+check "  its socket is in /run/wireguard" test -S /run/wireguard/vpnsuite0.sock
+check "  traffic uses the tunnel" sees 10.8.4.2
+check "  and it disconnects" vpnctl disconnect
+vpnctl remove wg >/dev/null
+rm -r /run/systemd/system/vpnsuite.service.d
+systemctl daemon-reload && systemctl restart vpnsuite
+for _ in {1..50}; do vpnctl status >/dev/null 2>&1 && break; sleep 0.1; done
 check "WireGuard connects" bash -c 'vpnctl import /run/ovpn-lab/profiles/wg.conf 2>/dev/null && vpnctl connect wg'
 check "  traffic uses the tunnel" sees 10.8.4.2
 check "  DNS uses the tunnel" resolves 10.8.0.1

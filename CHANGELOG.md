@@ -152,3 +152,4 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   address is this computer or a link-local one.
 - Before a profile from a link is saved, every server it names is shown, with its proxy, name servers and routes.
 - Text from a server can no longer set the priority of a line in the system journal.
+- Linux: stopping the service no longer removes `/run/wireguard` with the sockets of other programs in it.
