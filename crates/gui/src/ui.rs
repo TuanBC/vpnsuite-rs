@@ -456,6 +456,7 @@ impl Ui {
             State::Blocked => Phase::Blocked,
         });
         state.set_detail(status.detail.as_str().into());
+        state.set_session_profile(session_profile(&status).unwrap_or_default().into());
         state.set_pause_timed(status.pause_remaining_secs.is_some());
         // Its dialog may have been closed; the session still waits.
         state.set_question_waiting(
@@ -544,7 +545,8 @@ impl Ui {
         tray.set_disconnect_label(menu.disconnect_label.into());
         tray.set_connect_label(menu.connect_label.into());
         tray.set_can_connect(menu.can_connect);
-        let profiles = self.profiles.iter().enumerate();
+        let current = session_profile(&self.status);
+        let profiles = self.profiles.iter().enumerate().filter(|(_, p)| Some(p.id.as_str()) != current);
         let profiles = profiles.map(|(i, p)| TrayProfile { index: i as i32, name: p.name.as_str().into() });
         tray.set_profiles(ModelRc::new(VecModel::from_iter(profiles)));
     }
@@ -895,8 +897,15 @@ fn tray_menu(status: &Status, profiles: &[ProfileInfo], last: Option<&str>) -> T
         can_disconnect: !matches!(state, State::Disconnected | State::Disconnecting),
         disconnect_label: if state == State::Blocked { "Stop blocking (unprotected)" } else { "Disconnect" },
         connect_label,
-        can_connect: matches!(state, State::Disconnected | State::Blocked),
+        // With a session, choosing another profile switches to it.
+        can_connect: state != State::Disconnecting,
     }
+}
+
+/// The profile of the session that runs now. Choosing it again does nothing.
+fn session_profile(status: &Status) -> Option<&str> {
+    let running = !matches!(status.state, State::Disconnected | State::Blocked);
+    status.profile_id.as_deref().filter(|_| running)
 }
 
 /// What someone can do about an error, where there is something to say.

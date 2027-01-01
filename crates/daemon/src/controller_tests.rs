@@ -1111,3 +1111,99 @@ fn a_lie_about_the_tunnel_of_a_running_session_keeps_traffic_blocked() {
         }
     }
 }
+
+// Changing to another profile never opens traffic.
+
+/// A second profile, and the command that connects it.
+fn other(lab: &mut Lab) -> (String, Command) {
+    let text = PROFILE.replace("5.5.5.5", "6.6.6.6");
+    let id = lab.c.store.import("home", &text).unwrap().0.id;
+    (id.clone(), Command::Connect { profile_id: id, credentials: Credentials::default() })
+}
+
+#[test]
+fn switching_profiles_holds_traffic_until_the_new_tunnel_is_up() {
+    for paused in [None, Some(None), Some(Some(600))] {
+        let mut lab = Lab::new();
+        let (id, connect) = other(&mut lab);
+        lab.connected();
+        if let Some(duration) = paused {
+            lab.command(pause(duration)).unwrap();
+            assert!(lab.open());
+        }
+        lab.command(connect).unwrap();
+        assert!(!lab.open(), "open while the old session ends ({paused:?})");
+        assert_eq!(lab.state(), State::Disconnecting);
+        assert_eq!(lab.fakes.get().stopped, 1);
+        assert_eq!(lab.fakes.get().started, 1);
+        lab.tick();
+        assert!(!lab.open());
+        lab.exit(None);
+        assert!(!lab.open(), "open between the sessions ({paused:?})");
+        assert_eq!((lab.state(), lab.fakes.get().started), (State::Connecting, 2));
+        assert_eq!(lab.c.status().profile_id, Some(id.clone()));
+        lab.come_up();
+        assert!(!lab.open() && lab.state() == State::Connected);
+        assert!(lab.c.status().last_error.is_none());
+    }
+}
+
+#[test]
+fn a_switch_that_fails_ends_blocked_at_the_new_profile() {
+    for start_fails in [true, false] {
+        let mut lab = Lab::new();
+        let (id, connect) = other(&mut lab);
+        lab.connected();
+        lab.command(connect).unwrap();
+        lab.fakes.get().fail_start = start_fails;
+        lab.exit(None);
+        if !start_fails {
+            lab.exit(Some("the server did not answer"));
+        }
+        assert!(!lab.open(), "open after a failed switch");
+        assert_eq!(lab.state(), State::Blocked);
+        let status = lab.c.status();
+        assert_eq!(status.profile_id, Some(id));
+        assert!(status.last_error.is_some());
+        lab.tick();
+        assert!(!lab.open());
+    }
+}
+
+#[test]
+fn a_switch_from_blocked_or_from_an_unprotected_attempt() {
+    // Not yet connected, and nothing was protected: nothing is afterwards.
+    let mut lab = Lab::new();
+    let (_, connect) = other(&mut lab);
+    lab.connect().unwrap();
+    lab.command(connect).unwrap();
+    lab.exit(None);
+    assert!(lab.open() && lab.state() == State::Connecting);
+    lab.exit(Some("no answer"));
+    assert!(lab.open() && lab.state() == State::Disconnected);
+    // An attempt that holds traffic goes on holding it.
+    let mut lab = Lab::new();
+    let (_, connect) = other(&mut lab);
+    lab.blocked();
+    lab.connect().unwrap();
+    lab.command(connect).unwrap();
+    lab.exit(None);
+    assert!(!lab.open() && lab.state() == State::Connecting);
+}
+
+#[test]
+fn a_switch_that_cannot_work_changes_nothing_and_disconnect_ends_one() {
+    let mut lab = Lab::new();
+    let (id, connect) = other(&mut lab);
+    lab.connected();
+    assert!(lab.connect().is_err(), "the same profile again");
+    let missing = Command::Connect { profile_id: "gone".into(), credentials: Credentials::default() };
+    assert!(lab.command(missing).is_err());
+    assert_eq!((lab.fakes.get().stopped, lab.state()), (0, State::Connected));
+    lab.command(connect).unwrap();
+    assert!(lab.command(Command::RemoveProfile { profile_id: id }).is_err());
+    lab.command(Command::Disconnect).unwrap();
+    lab.exit(None);
+    assert!(lab.open() && lab.state() == State::Disconnected);
+    assert_eq!(lab.fakes.get().started, 1);
+}

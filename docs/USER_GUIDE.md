@@ -161,6 +161,12 @@ vpnctl resume
 vpnctl disconnect
 ```
 
+To change to another profile, choose it: in the app under **Switch to**, in the tray menu under **Connect to**, or with
+`vpnctl connect OTHER`. The old session ends and the new one starts without traffic going direct in between: from the moment
+you choose, traffic that uses the VPN is held, also if you were paused. If the new connection fails, you are **Blocked**.
+An attempt that had not protected anything yet is simply replaced. A server that wants a sign-in in the browser cannot
+be switched to this way, as its page cannot be reached while traffic is held: disconnect first.
+
 In the app you can tick **Remember in the system keychain** when signing in. It is off by default. The password is stored
 only once the server has accepted it. A one-time code is never remembered. A sign-in is also forgotten when the app sees its
 profile deleted; if a profile is deleted with `vpnctl` while the app is closed, its keychain entry stays.
@@ -204,7 +210,7 @@ Stopping the service or shutting down the computer removes the VPN and its prote
 
 ### Tray, notifications and settings
 
-The tray menu connects (the last profile, another one, or again after a block), pauses, resumes, disconnects and quits.
+The tray menu connects (the last profile, another one, which switches to it, or again after a block), pauses, resumes, disconnects and quits.
 While blocked, its **Stop blocking (unprotected)** is the same as **Use the normal connection**.
 
 Notifications say when the connection is lost (with a button to connect again), when reconnecting takes long, when a timed

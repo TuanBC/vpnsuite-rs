@@ -482,7 +482,14 @@ fn process_start(pid: u32) -> Option<(String, u64)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (head, tail) = stat.rsplit_once(')')?;
     let name = head.split_once('(')?.1.to_owned();
-    Some((name, tail.split_whitespace().nth(19)?.parse().ok()?))
+    let mut fields = tail.split_whitespace();
+    // One that has exited and is only waiting to be collected is gone: it holds
+    // no descriptor, so no interface either. This program, on its one thread,
+    // could not collect it while it waits for it here.
+    if matches!(fields.next()?, "Z" | "X") {
+        return None;
+    }
+    Some((name, fields.nth(18)?.parse().ok()?))
 }
 
 impl ProcessRef {
@@ -973,5 +980,17 @@ mod tests {
         let started = ProcessRef::of(me).unwrap().started;
         LinuxBackend::default().kill(&ProcessRef { pid: me, started }).unwrap(); // not an engine
         LinuxBackend::default().kill(&ProcessRef { pid: me, started: 1 }).unwrap();
+    }
+
+    #[test]
+    fn a_process_that_has_exited_is_gone_before_it_is_collected() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ProcessRef::of(pid).is_some() {
+            assert!(std::time::Instant::now() < end, "a zombie counts as running");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        child.wait().unwrap();
     }
 }

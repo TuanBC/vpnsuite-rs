@@ -88,6 +88,9 @@ export global AppState {
     // Files that can be read but not yet renamed
     in-out property <string> rename-text;
 
+    // The profile of the session, if one runs; empty otherwise
+    in property <string> session-profile;
+
     // A running session waits for an answer to the server's question
     in property <bool> question-waiting;
 

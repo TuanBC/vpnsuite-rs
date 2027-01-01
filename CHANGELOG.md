@@ -55,6 +55,8 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - Opening a profile while the app runs imports it there, several at once. On Windows the installer adds VPN Suite to
   "Open with" for `.ovpn` and `.conf`, and can start the app and put a shortcut on the desktop.
 - A saved password is stored only after the server has accepted it.
+- Choosing another profile while connected or paused switches to it (app, tray and `vpnctl connect`), holding
+  traffic in between; a switch that fails ends Blocked.
 - `vpnctl rename` gives a profile another name.
 - `vpnctl logs` gives the date and the offset from UTC (ISO 8601, local time), `vpnctl status` gives lengths of time in
   words and says that traffic is unprotected while paused, and a service that cannot be reached is answered with what to

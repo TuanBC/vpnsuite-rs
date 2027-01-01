@@ -103,6 +103,12 @@ struct Session {
     next_network_check: Instant,
 }
 
+/// A connection to make once the current session has ended.
+struct Next {
+    profile: ProfileInfo,
+    credentials: Credentials,
+}
+
 /// Helpers the backends start.
 pub struct Programs {
     pub openvpn: OpenVpnOptions,
@@ -223,6 +229,7 @@ pub struct Controller<B: Backend> {
     tx: mpsc::UnboundedSender<Msg>,
     events: broadcast::Sender<Event>,
     session: Option<Session>,
+    next: Option<Next>,
     /// The profile of a session that ended by itself. Its traffic is refused.
     blocked: Option<ProfileInfo>,
     question: Option<Question>,
@@ -268,6 +275,7 @@ impl<B: Backend> Controller<B> {
             tx,
             events,
             session: None,
+            next: None,
             blocked: None,
             question: None,
             waiting: Arc::default(),
@@ -491,6 +499,9 @@ impl<B: Backend> Controller<B> {
                 if self.session.as_ref().is_some_and(|s| s.profile.id == profile_id) {
                     bail!("this profile is in use; disconnect first");
                 }
+                if self.next.as_ref().is_some_and(|n| n.profile.id == profile_id) {
+                    bail!("this profile is about to be connected; disconnect first");
+                }
                 self.store.remove(&profile_id)?;
                 self.question.take_if(|q| q.profile_id() == profile_id);
                 self.profiles_changed();
@@ -574,12 +585,18 @@ impl<B: Backend> Controller<B> {
         let _ = self.events.send(Event::Profiles(self.store.list()));
     }
 
-    fn connect(&mut self, profile_id: &str, mut credentials: Credentials) -> Result<()> {
-        if self.session.is_some() {
-            bail!("a session is already active; disconnect first");
-        }
-        let (info, mut profile) = self.store.load(profile_id)?;
+    fn connect(&mut self, profile_id: &str, credentials: Credentials) -> Result<()> {
         // Before anything else: settings that no longer suit must change nothing.
+        let (info, profile) = self.prepare(profile_id, &credentials)?;
+        if self.session.is_some() {
+            return self.switch(Next { profile: info, credentials });
+        }
+        self.start(info, profile, credentials)
+    }
+
+    /// The profile as it would be connected, or why it cannot be.
+    fn prepare(&self, profile_id: &str, credentials: &Credentials) -> Result<(ProfileInfo, Profile)> {
+        let (info, mut profile) = self.store.load(profile_id)?;
         if let Profile::OpenVpn(openvpn) = &mut profile {
             openvpn.apply(&info.options)?;
         }
@@ -589,6 +606,59 @@ impl<B: Backend> Controller<B> {
         if info.static_challenge.is_some() && credentials.response.is_none() {
             bail!("this profile needs a one-time code");
         }
+        Ok((info, profile))
+    }
+
+    /// End the session and then connect `next`. Whatever was protected stays
+    /// so: traffic is held from here on, and if the new connection does not
+    /// come up, the state is Blocked.
+    fn switch(&mut self, next: Next) -> Result<()> {
+        let Some(s) = &mut self.session else { return Ok(()) };
+        if s.profile.id == next.profile.id && s.stopping.is_none() {
+            bail!("a session of this profile is already active; disconnect first");
+        }
+        // One that the user is ending already ends as they asked.
+        let hold = !s.wanted && (s.connected.is_some() || s.held);
+        let mut blocked = Ok(());
+        if hold {
+            s.held = true;
+            // A pause ends here, and with it direct access, before the old
+            // session does.
+            if s.pause.take().is_some() {
+                blocked = match &s.tunnel {
+                    Some(tunnel) => self.net.block(tunnel).map(drop),
+                    None => self.net.block_all(),
+                };
+            }
+        }
+        s.detail = format!("Switching to \"{}\"", next.profile.name);
+        if let Err(e) = blocked {
+            self.log(Severity::Error, &format!("Traffic is blocked, with errors: {e:#}"));
+        }
+        self.log(Severity::Info, &format!("Switching to \"{}\"", next.profile.name));
+        self.question.take_if(|q| q.is_live());
+        self.next = Some(next);
+        self.stop();
+        Ok(())
+    }
+
+    /// The connection that waited for the previous session to end.
+    fn connect_next(&mut self, next: Next) {
+        let Next { profile, credentials } = next;
+        let started = self.prepare(&profile.id, &credentials);
+        if let Err(e) = started.and_then(|(info, loaded)| self.start(info, loaded, credentials)) {
+            let message = format!("Cannot connect to \"{}\": {e:#}", profile.name);
+            self.log(Severity::Error, &message);
+            self.last_error = Some(message);
+            // "Connect again" then means what was asked for last.
+            if self.blocked.is_some() {
+                self.blocked = Some(profile);
+            }
+        }
+    }
+
+    fn start(&mut self, info: ProfileInfo, mut profile: Profile, mut credentials: Credentials) -> Result<()> {
+        let profile_id = &info.id;
         if let Some(question) = self.question.take() {
             question.answer_with(profile_id, &mut credentials);
         }
@@ -691,6 +761,7 @@ impl<B: Backend> Controller<B> {
 
     fn disconnect(&mut self) -> Result<()> {
         self.question = None;
+        self.next = None;
         if let Some(s) = &mut self.session {
             s.wanted = true;
             self.stop();
@@ -1003,6 +1074,7 @@ impl<B: Backend> Controller<B> {
 
     fn finished(&mut self, reason: Option<String>) {
         let Some(s) = self.session.take() else { return };
+        let next = self.next.take();
         self.question.take_if(|q| q.is_live() || s.wanted);
         self.last_error = s.error.or(if s.stopping.is_some() { None } else { reason });
         self.auth_failed = s.auth_failed;
@@ -1050,11 +1122,16 @@ impl<B: Backend> Controller<B> {
                 }
                 Err(e) => self.log(Severity::Error, &format!("Traffic is blocked, with errors: {e:#}")),
             }
-            return;
+        } else {
+            match self.net.teardown() {
+                Ok(()) => self.log(Severity::Info, "Disconnected"),
+                Err(e) => {
+                    self.log(Severity::Error, &format!("Cannot restore all network settings, will retry: {e:#}"));
+                }
+            }
         }
-        match self.net.teardown() {
-            Ok(()) => self.log(Severity::Info, "Disconnected"),
-            Err(e) => self.log(Severity::Error, &format!("Cannot restore all network settings, will retry: {e:#}")),
+        if let Some(next) = next {
+            self.connect_next(next);
         }
     }
 

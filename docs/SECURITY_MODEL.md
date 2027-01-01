@@ -19,6 +19,7 @@ normal network.
 | Paused | Normal network | Normal | Normal | `pause`, `filter`, `ipv6`, `wireguard` |
 | Disconnecting | As before, until the engine has ended | As before | As before | only the result is checked |
 | Blocked | Refused | See below | Full tunnel: refused. Split tunnel: untouched | `network`, `crash`, `blocked`, `filter`, `attacks` |
+| Switching to another profile, from connected or paused | **Held** from the command on, until the new tunnel is up; Blocked if it does not come up | As while Blocked | As while Blocked | `blocked` |
 | Connecting again from Blocked | **Still refused** until the new tunnel is up | As while Blocked; the service itself looks up the server, see below | As while Blocked | `blocked`, `wireguard` |
 | Service stopped, or the computer shut down | **Normal network** | Restored | Normal | `crash` |
 | Service killed while Blocked | Still refused, until the service is back and restores the normal network | See below | As while Blocked | `crash` |

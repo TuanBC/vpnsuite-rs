@@ -199,6 +199,20 @@ fn the_last_profile_is_connected_on_start_only_once_and_only_when_asked() {
 }
 
 #[test]
+fn another_profile_can_be_chosen_while_connected() {
+    let (window, mut rx) = lab(Settings::default());
+    // Tall enough for all of it: what is scrolled out of sight is not found.
+    window.window().set_size(slint::LogicalSize::new(400., 2000.));
+    let profiles = vec![profile("a", "work", false), profile("b", "home", false)];
+    snapshot(profiles, status(State::Connected, "a"));
+    settle();
+    assert!(labelled(&window, "Connect to home"), "the other one is offered");
+    assert!(!labelled(&window, "Connect to work"), "not the one in use");
+    window.global::<AppState>().invoke_connect(row(&profile("b", "home", false)));
+    assert!(sent(&mut rx).iter().any(|r| matches!(r, ToLink::Connect(p) if p.id == "b")));
+}
+
+#[test]
 fn without_a_tray_closing_ends_the_program() {
     let (_window, _rx) = lab(Settings::default());
     update(ToUi::TrayHost(false));
@@ -254,7 +268,9 @@ fn the_tray_menu_fits_the_state() {
     assert_eq!(blocked.connect_label, "Connect again");
     assert_eq!(blocked.disconnect_label, "Stop blocking (unprotected)");
     let up = menu(State::Connected, None);
-    assert!(up.can_pause && !up.can_connect && !up.can_extend && up.connect_label.is_empty());
+    // Another profile can be chosen, which switches to it.
+    assert!(up.can_pause && up.can_connect && !up.can_extend && up.connect_label.is_empty());
+    assert!(!menu(State::Disconnecting, None).can_connect);
     assert!(menu(State::Paused, Some(9)).can_extend && !menu(State::Paused, None).can_extend);
     assert_eq!(tray_menu(&Status::default(), &profiles, Some("gone")).connect_label, "");
 }

@@ -28,8 +28,9 @@ a version that does not fit. A wrong command line is reported as ordinary text.
 ## When a connection ends
 
 If a connection ends by itself, traffic stays blocked. `vpnctl reconnect` connects the same profile again, and
-`vpnctl connect OTHER` changes to another one; both keep traffic blocked until the new connection is up. While a
-connection is still up there is no such switch: `vpnctl disconnect` first, which allows normal traffic in between.
+`vpnctl connect OTHER` changes to another one; both keep traffic blocked until the new connection is up. `vpnctl connect
+OTHER` does the same while a connection is up or paused: it ends that one, and if the new one fails, traffic stays
+blocked.
 
 ## Connecting when the computer starts
 

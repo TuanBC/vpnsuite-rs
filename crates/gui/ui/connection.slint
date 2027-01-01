@@ -448,9 +448,13 @@ export component ConnectionView inherits VerticalLayout {
                 }
             }
 
-            if !AppState.session && AppState.profiles.length > 0: VerticalLayout {
+            // With a session, the others: choosing one switches to it.
+            if AppState.profiles.length > (AppState.session-profile == "" ? 0 : 1): VerticalLayout {
                 spacing: 10px;
-                for profile in AppState.profiles: ProfileCard { profile: profile; }
+                if AppState.session-profile != "": Text { text: "Switch to"; color: Theme.text-soft; font-size: 13px; }
+                for profile in AppState.profiles: VerticalLayout {
+                    if profile.id != AppState.session-profile: ProfileCard { profile: profile; }
+                }
             }
         }
     }

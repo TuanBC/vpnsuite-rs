@@ -50,7 +50,8 @@ enum Action {
         #[command(flatten)]
         changes: Changes,
     },
-    /// Connect and wait until the tunnel is up
+    /// Connect and wait until the tunnel is up. While another profile is
+    /// connected, switch to it without traffic going direct in between
     Connect {
         /// Profile name or id
         profile: String,
