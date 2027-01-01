@@ -111,7 +111,10 @@ PyPI. A failed scheduled nightly opens an issue of its own. GitHub stops schedul
   again, and a moving tag makes it impossible to say which build somebody has.
 - **Build and publish are separate jobs.** The build runs all our code and dependencies but cannot write to the repository.
   The publishing job can write, but runs none of that code.
-- **No caches in packaging**, so that a poisoned cache cannot reach a release.
+- **No caches in a release**, so that a poisoned cache cannot reach one. The CI and nightlies do keep what did not
+  change: the Rust dependencies, the C libraries of the Windows engine, and the built engine itself. A built engine is
+  used again only while its sources, its build script and the tools that built it are the same. A scheduled nightly
+  reads only caches that runs on `main` saved, not those of pull requests, but it is still not built from scratch.
 - **The tested files are the released files.** The package is built first and the tests run on those programs.
 - **`~` and `+` in versions** make `apt` sort a nightly below the release it leads up to and above the one it follows.
 

@@ -54,8 +54,15 @@ mkdir -p "$out"
 
 scripts/build-tools.sh
 export PATH="$PWD/target/tools:$PATH"
-cmake -S engine -B engine/build/engine -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build engine/build/engine
+# ENGINE_REUSE=1: the engine there was built earlier from these sources, see
+# .github/workflows/package.yml.
+if [[ "${ENGINE_REUSE:-}" == 1 ]]; then
+    [[ -x engine/build/engine/ovpn3-engine ]] || { echo "there is no engine to reuse" >&2; exit 1; }
+    engine/build/engine/ovpn3-engine --version
+else
+    cmake -S engine -B engine/build/engine -G Ninja -DCMAKE_BUILD_TYPE=Release
+    cmake --build engine/build/engine
+fi
 # cargo-auditable wraps the compiler, and cargo does hash where that wrapper is: run
 # it from the same place in every checkout. Only a directory of our own will do.
 fixed=/tmp/vpnsuite-auditable
