@@ -59,6 +59,7 @@ jobs:
     uses: ./.github/workflows/package.yml
     with:
       nightly: true
+      cache: true # releases alone build everything from scratch
       gate: true
 
   # The only job that may write. It runs no code from the repository.

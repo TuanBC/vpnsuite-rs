@@ -3,9 +3,9 @@ name: Package
 # Tests everything and builds the files of a release. Used by the CI, nightly
 # and release workflows, so what is released is what was tested.
 #
-# To be quick, the jobs run side by side, and the CI keeps compiled libraries of
-# others for its next run. Nightlies and releases compile everything themselves: a
-# poisoned cache must not end up in what people download.
+# To be quick, the jobs run side by side, and the CI and nightlies keep what did
+# not change: compiled libraries of others, and the built engine. Releases compile
+# everything themselves, so that a poisoned cache cannot end up in one.
 on:
   workflow_call:
     inputs:
@@ -85,6 +85,20 @@ jobs:
         if: inputs.cache
         with:
           cache-on-failure: true # the libraries are fine even if our code is not
+      # An engine built earlier from the same sources with the same tools. No
+      # restore-keys: anything else is built again.
+      - name: Name the tools that build the engine
+        id: tools
+        if: inputs.cache
+        run: echo "id=$(scripts/engine-toolchain.sh linux)" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: engine
+        if: inputs.cache
+        with:
+          path: |
+            engine/build/engine/ovpn3-engine
+            engine/build/engine/compile_commands.json
+          key: engine-linux-${{ steps.tools.outputs.id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/cpp/**', 'scripts/fetch-openvpn3-core.sh', 'scripts/package.sh') }}
       - name: Build the package
         run: |
           scripts/fetch-openvpn3-core.sh
@@ -92,9 +106,21 @@ jobs:
           scripts/package.sh ${CHANNEL:+"$CHANNEL"}
         env:
           CHANNEL: ${{ inputs.nightly && 'nightly' || '' }}
+          ENGINE_REUSE: ${{ steps.engine.outputs.cache-hit == 'true' && '1' || '' }}
       # On the very files that were just packaged.
-      - name: Check program hardening and analyze the engine
-        run: scripts/security-scan.sh binaries clang auditable
+      - name: Check program hardening
+        run: scripts/security-scan.sh binaries auditable
+      # A reused engine was analyzed before it was kept.
+      - name: Analyze the engine
+        if: steps.engine.outputs.cache-hit != 'true'
+        run: scripts/security-scan.sh clang
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: inputs.cache && steps.engine.outputs.cache-hit != 'true'
+        with:
+          path: |
+            engine/build/engine/ovpn3-engine
+            engine/build/engine/compile_commands.json
+          key: ${{ steps.engine.outputs.cache-primary-key }}
       - name: Check the package
         run: lintian --fail-on error dist/release/*.deb
       - name: End-to-end tests
@@ -159,23 +185,40 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build perl \
             g++-mingw-w64-x86-64-posix gcc-mingw-w64-x86-64-posix wine wine64 openvpn iproute2 dnsutils openssl
+      - name: Name the tools that build the engine
+        id: tools
+        if: inputs.cache
+        run: echo "id=$(scripts/engine-toolchain.sh mingw)" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: engine
+        if: inputs.cache
+        with:
+          path: engine/build/windows/ovpn3-engine.exe
+          key: engine-mingw-${{ steps.tools.outputs.id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/cpp/**', 'engine/cmake/mingw-w64.cmake', 'scripts/fetch-openvpn3-core.sh', 'scripts/build-engine-windows.sh') }}
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: libraries
-        if: inputs.cache
+        if: inputs.cache && steps.engine.outputs.cache-hit != 'true'
         with:
           path: engine/third_party/windows
           key: mingw-${{ hashFiles('scripts/build-engine-windows.sh', 'scripts/fetch-openvpn3-core.sh', 'engine/cmake/mingw-w64.cmake') }}
       - name: Build the engine with MinGW
+        if: steps.engine.outputs.cache-hit != 'true'
         run: |
           scripts/fetch-openvpn3-core.sh
           scripts/build-engine-windows.sh
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: inputs.cache && steps.libraries.outputs.cache-hit != 'true'
+        if: inputs.cache && steps.engine.outputs.cache-hit != 'true' && steps.libraries.outputs.cache-hit != 'true'
         with:
           path: engine/third_party/windows
           key: ${{ steps.libraries.outputs.cache-primary-key }}
       - name: Connect to a server
         run: sudo tests/windows-engine/run.sh
+      # Only an engine that reached the server is kept.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: inputs.cache && steps.engine.outputs.cache-hit != 'true'
+        with:
+          path: engine/build/windows/ovpn3-engine.exe
+          key: ${{ steps.engine.outputs.cache-primary-key }}
 
   windows-code:
     name: Windows code
@@ -232,11 +275,25 @@ jobs:
         if: inputs.cache
         with:
           cache-on-failure: true # the libraries are fine even if our code is not
+      # The engine, and what its libraries say about themselves for the notices and
+      # the bill of materials. package.yml is in the key: the build is spelled out here.
+      - name: Name the tools that build the engine
+        id: tools
+        if: inputs.cache
+        run: echo "id=$(scripts/engine-toolchain.sh msvc)" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: engine
+        if: inputs.cache
+        with:
+          path: |
+            engine/build/windows/Release/ovpn3-engine.exe
+            engine/build/windows/vcpkg_installed/x64-windows-engine/share
+          key: engine-msvc-${{ steps.tools.outputs.id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/cpp/**', 'engine/cmake/triplets/*', 'engine/vcpkg.json', 'scripts/fetch-openvpn3-core.sh', '.github/workflows/package.yml') }}
       # vcpkg itself decides whether a library in there still fits: it compares the
       # sources, the options and the compiler. OpenSSL alone takes six minutes.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: vcpkg
-        if: inputs.cache
+        if: inputs.cache && steps.engine.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/vcpkg-libraries
           key: vcpkg-${{ hashFiles('engine/vcpkg.json', 'engine/cmake/triplets/*', 'scripts/fetch-openvpn3-core.sh') }}
@@ -253,6 +310,7 @@ jobs:
           test -f "$RUNNER_TEMP/inno-setup/ISCC.exe"
       - run: scripts/fetch-openvpn3-core.sh
       - name: Build the OpenVPN engine with MSVC
+        if: steps.engine.outputs.cache-hit != 'true'
         run: |
           export VCPKG_DEFAULT_BINARY_CACHE="$RUNNER_TEMP/vcpkg-libraries"
           mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
@@ -265,10 +323,17 @@ jobs:
           cmake --build engine/build/windows --config Release
           engine/build/windows/Release/ovpn3-engine.exe --version
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: inputs.cache && steps.vcpkg.outputs.cache-hit != 'true'
+        if: inputs.cache && steps.engine.outputs.cache-hit != 'true' && steps.vcpkg.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/vcpkg-libraries
           key: ${{ steps.vcpkg.outputs.cache-primary-key }}
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: inputs.cache && steps.engine.outputs.cache-hit != 'true'
+        with:
+          path: |
+            engine/build/windows/Release/ovpn3-engine.exe
+            engine/build/windows/vcpkg_installed/x64-windows-engine/share
+          key: ${{ steps.engine.outputs.cache-primary-key }}
       - name: Build the installer and the portable version
         id: files
         run: INNO_SETUP_DIR="$RUNNER_TEMP/inno-setup" scripts/package-windows.sh ${CHANNEL:+"$CHANNEL"}
