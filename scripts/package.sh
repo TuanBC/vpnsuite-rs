@@ -17,7 +17,8 @@ out=dist/release
 
 # The same sources give the same files (scripts/reproduce.sh checks it): times come
 # from the last commit, and the programs do not say where they were built.
-export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
+# Without git, as in a source archive, the time of the build has to do.
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || date +%s)}"
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
 # Not RUSTFLAGS: cargo hashes those into the symbol names, and they would differ with

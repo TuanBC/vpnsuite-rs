@@ -5,16 +5,26 @@
 #   tests/rpm/build.sh [nightly]
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
-git config --global --add safe.directory "$PWD" # the files belong to the user outside
+# Build in a copy inside the container: this one runs as root, and in the checkout it
+# would leave files that its user cannot remove, and build directories that only
+# fit this system.
+checkout="$PWD"
+work=/build/vpnsuite
+mkdir -p "$work"
+tar -C "$checkout" --exclude=./target --exclude=./fuzz/target --exclude=./dist --exclude=./engine/build -cf - . |
+    tar -C "$work" --no-same-owner -xf -
+cd "$work"
 command -v cargo >/dev/null || rustup-init -y --profile minimal --default-toolchain none
 # shellcheck disable=SC1091 # written by rustup
 source "${CARGO_HOME:-$HOME/.cargo}/env"
 rustup toolchain install
 scripts/fetch-openvpn3-core.sh
 scripts/security-scan.sh trivy
-# A directory that a build on another system used would not fit this one.
-rm -rf engine/build/engine
 scripts/package.sh "$@"
 # For the tests of tests/rpm/installed.sh, which run against the installed package.
 mkdir -p dist/rpm-test/examples
 cp "${CARGO_TARGET_DIR:-target}/release/examples/connect" dist/rpm-test/examples/
+# Back into the checkout, owned by whom it belongs to.
+mkdir -p "$checkout/dist"
+cp -r dist/release dist/rpm-test "$checkout/dist/"
+chown -R --reference="$checkout" "$checkout/dist"
