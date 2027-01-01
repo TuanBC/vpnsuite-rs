@@ -33,7 +33,7 @@ normal network.
 The group `leaks` captures every packet that leaves the client, on both of its uplinks, through these changes of state, and
 fails on one that the step does not allow. Where traffic is held, the allow list is the VPN server's address and port, what
 the link itself needs (ARP, DHCP, IPv6 neighbor discovery) and, unless the profile blocks it, the local network, though
-no name lookups there. It also
+no name lookups there, by multicast DNS and LLMNR neither. Its part with systemd-resolved needs that program. It also
 plants leaks of its own and fails if it does not catch them. It records these as known to be open today, and fails when one of them no longer
 is: connecting for the first time and between the attempts of it, and after a reboot before the service runs.
 
@@ -53,7 +53,7 @@ Details that matter:
 
 - **What the service keeps on disk** (`journal.json`, root only) besides its changes: that traffic is to be protected,
   the profile, whether the local network was open, what is refused, and the name servers and search domains from before
-  the VPN. Disconnect, a pause without a time and `vpn-daemon --recover` clear it. Removing the package does too.
+  the VPN, and the addresses that servers with a name were last connected at. Disconnect, a pause without a time and `vpn-daemon --recover` clear it. Removing the package does too.
 - **Blocked** happens when a session that had protected traffic ends without the user asking. So does a session that ends
   during a timed pause, a pause that cannot resume, and a new attempt from Blocked that fails. A first connection that fails
   before it is up, and a session that ends during an open-ended pause, end Disconnected. A connection that is to be
@@ -64,6 +64,16 @@ Details that matter:
 - **Connecting again** from Blocked keeps the traffic refused. Only the VPN's own programs may reach the new server.
   Because lookups lead nowhere, the service reads the hosts file and then asks the name servers that were in use before the
   VPN, past the tunnel, without encryption. An answer only decides which address the VPN programs may contact.
+  On Linux it asks the name servers of the network that the computer is on now first (from systemd-resolved, from
+  `resolv.conf`, or from NetworkManager), so that a move to another network does not strand held traffic; whoever runs
+  that network sees the server's name. If the VPN's own settings are still in `resolv.conf` and neither of the others
+  knows better, only the earlier name servers are left. Where nobody answers, the addresses that the name was last
+  connected at are used. Those are only recorded for a profile whose servers all have one name. Tested by moving between
+  two uplinks in `leaks`; NetworkManager's list is only checked by a unit test.
+- **Settings that another program takes away** are set again on Linux: a rewritten `resolv.conf`, and with
+  systemd-resolved the tunnel's name servers and domains, as after `resolvectl revert` or a restart of it. A change
+  of the name servers is seen at once, one of the domains alone at the next look, within about two seconds. Until then
+  the filter of a full tunnel refuses lookups that would go elsewhere.
 - **DNS while Blocked, or after the service was killed.** In a full tunnel the filter refuses lookups that would leave the
   computer, so they fail. In a split tunnel lookups are left alone: whether they work depends on whether the servers still
   configured can be reached. With systemd-resolved the VPN's settings belong to the tunnel interface and go away with it, so

@@ -52,6 +52,7 @@ impl<B: Backend> Controller<B> {
                         Vec::new()
                     }
                 });
+                self.log_notes();
                 if let Some(s) = &mut self.session {
                     s.backend.resolved(id, answer);
                 }
@@ -142,6 +143,12 @@ impl<B: Backend> Controller<B> {
             }
             BackendEvent::Connected { endpoint, transport, servers } => {
                 if let Err(e) = self.net.keep_protected(&servers) {
+                    self.log(Severity::Warning, &format!("{e:#}"));
+                }
+                let name = self.session.as_ref().and_then(|s| s.server_name.clone());
+                if let Some(name) = name
+                    && let Err(e) = self.net.remember_addresses(&name, &servers)
+                {
                     self.log(Severity::Warning, &format!("{e:#}"));
                 }
                 let Some(s) = &mut self.session else { return };

@@ -18,7 +18,7 @@ pub struct ProcessRef {
 /// The format of the journal that this version writes. Raise it with every
 /// change to what is stored, and add a fixture of the old one to `testdata`.
 /// Version 0 is the journal from before it had a version.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 
 /// The user's wish that traffic stays off the normal network, kept so that it
 /// outlasts this process, a restart of the service and a reboot. With it go the
@@ -37,6 +37,8 @@ pub struct Protection {
     /// server's name with.
     pub resolvers: Vec<IpAddr>,
     pub search: Vec<String>,
+    /// The addresses that VPN servers with a name were last connected at.
+    pub addresses: Vec<(String, Vec<IpAddr>)>,
 }
 
 /// Changes that are, or may be, in effect.

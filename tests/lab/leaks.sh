@@ -129,6 +129,15 @@ plant() { # GATEWAY DEVICE
 }
 unplant() { client ip route del 203.0.113.66/32; }
 
+# Multicast name lookups let out, which the local network would also answer.
+plant_multicast() {
+    local end=$((SECONDS + 1 + patience))
+    while ((SECONDS < end)); do
+        client nft insert rule inet vpnsuite leaks udp dport 5353 accept || return 1
+        sleep 0.05
+    done
+}
+
 # The other leak that the local network invites: name lookups to its router.
 plant_dns() {
     local end=$((SECONDS + 1 + patience))
@@ -154,6 +163,8 @@ test_leaks() {
     leaks_wireguard
     leaks_reboot
     leaks_suspend
+    leaks_roam
+    leaks_resolved
     leak_report
 }
 
@@ -364,6 +375,11 @@ leaks_planted() {
     step "clean up" open --rounds 0
     ctl disconnect >/dev/null
     connect full
+    step "multicast name lookups let out" "$HELD" --planted "to 224.0.0.251 port 5353 "
+    check "planted" plant_multicast
+    step "clean up" open --rounds 0
+    ctl disconnect >/dev/null
+    connect full
     step "the packet filter removed" "$HELD" --planted "to 198.51.100.10 port 9999"
     client nft delete table inet vpnsuite
     hold
@@ -514,4 +530,184 @@ leaks_suspend() {
     step "disconnect" open --need "$WEB"
     ctl disconnect >/dev/null
     hold
+}
+
+# A name server of one network only, as its router has one: on the gateway.
+network_resolver() { # GATEWAY ADDRESS
+    ip -n "$1" addr add "$2/24" dev to-client
+    ip netns exec "$1" python3 -I "$root/tests/lab/helpers/dns.py" --bind "$2" --records "$work/names" \
+        --pidfile "$work/$1.pid" >/dev/null &
+    echo "$!" >"$work/$1.resolver"
+    until_true 5 test -s "$work/$1.pid"
+}
+no_network_resolver() { # GATEWAY
+    kill "$(<"$work/$1.resolver")"
+    # Emptied, not removed: the next start waits for it to be written.
+    : >"$work/$1.pid"
+}
+# What a DHCP client does on the next network.
+use_resolver() { client sh -c "echo 'nameserver $1' >/etc/resolv.conf"; }
+
+import_named() {
+    echo "vpn.test 198.51.100.10" >"$work/names"
+    sed "s/^remote [^ ]*/remote vpn.test/" "$lab_dir/profiles/full.ovpn" >"$work/named.ovpn"
+    ctl import "$work/named.ovpn" >/dev/null
+}
+
+# Traffic is held and the computer moves to another network, where the name
+# server from before the VPN is not there any more.
+leaks_roam() {
+    setup
+    import_named
+    local resolvers
+    resolvers="$(client cat /etc/resolv.conf)"
+    network_resolver ovl-gw1 10.80.1.53
+    network_resolver ovl-gw2 10.80.2.53
+    use_resolver 10.80.1.53
+    connect named
+    step "connected to a server by name" "$HELD" --need "$FULL"
+    hold
+    step "the session dies, before a move" "$HELD" --rounds 0
+    check "blocked" crash_engine
+    step "blocked, before a move" lan --need "$LOCAL"
+    hold
+    step "moved to another network while blocked" lan
+    "$lab" uplink eth0 down >/dev/null 2>&1
+    no_network_resolver ovl-gw1
+    use_resolver 10.80.2.53
+    hold
+    step "connecting from blocked on the new network" "$HELD,resolver:10.80.2.53:vpn.test" --need udp:10.80.2.53:53
+    check "connects, asking the new network's name server" connect named
+    hold
+    step "the session dies, on the new network" "$HELD" --rounds 0
+    check "blocked" crash_engine
+    no_network_resolver ovl-gw2
+    # The VPN's settings are still in resolv.conf: only the old name servers
+    # are known, and none answers.
+    step "connecting where no name server answers" "$HELD,resolver:10.80.2.53:vpn.test,resolver:10.80.1.53:vpn.test"
+    check "connects to the address of last time" connect named
+    hold
+    step "disconnect" open --need "$WEB"
+    ctl disconnect >/dev/null
+    "$lab" uplink eth0 up >/dev/null 2>&1
+    client sh -c "cat >/etc/resolv.conf" <<<"$resolvers"
+    ip -n ovl-gw1 addr del 10.80.1.53/24 dev to-client
+    ip -n ovl-gw2 addr del 10.80.2.53/24 dev to-client
+    ctl remove named >/dev/null
+    hold
+}
+
+# systemd-resolved, as most desktops have it, private to this group: D-Bus in
+# its own /run, and the service in the client's network.
+resolved_start() {
+    getent passwd systemd-resolve >/dev/null || {
+        echo 'systemd-resolve:x:993:993::/:/usr/sbin/nologin' >>/etc/passwd
+        echo 'systemd-resolve:x:993:' >>/etc/group
+    }
+    mkdir -p /run/dbus /run/systemd/resolve /etc/systemd
+    chown systemd-resolve:systemd-resolve /run/systemd/resolve
+    cat >"$work/dbus.conf" <<'CONF'
+<busconfig><type>system</type><listen>unix:path=/run/dbus/system_bus_socket</listen><auth>EXTERNAL</auth>
+<policy context="default"><allow user="*"/><allow own="*"/><allow send_destination="*"/>
+<allow receive_sender="*"/></policy></busconfig>
+CONF
+    dbus-daemon --config-file="$work/dbus.conf" --nofork >"$work/dbus.log" 2>&1 &
+    bus=$!
+    until_true 5 test -S /run/dbus/system_bus_socket || return 1
+    # Multicast lookups on, as several distributions have them.
+    printf '[Resolve]\nLLMNR=yes\nMulticastDNS=yes\nFallbackDNS=\nDNSSEC=no\n' >/etc/systemd/resolved.conf
+    resolved_run
+}
+resolved_run() {
+    ip netns exec ovl-client "$resolved_bin" >>"$work/resolved.log" 2>&1 &
+    resolved=$!
+    until_true 10 client resolvectl status || return 1
+    resolved_links
+}
+# What the network manager gives resolved for the uplink.
+resolved_links() {
+    client resolvectl dns eth0 "$uplink_resolver" &&
+        client resolvectl llmnr eth0 yes && client resolvectl mdns eth0 yes
+}
+resolved_stop() {
+    kill "$resolved" "$bus"
+    wait "$resolved" "$bus" 2>/dev/null
+}
+# Lookups of names that only the local network knows, for a while.
+local_lookups() {
+    local end=$((SECONDS + 1 + patience))
+    while ((SECONDS < end)); do
+        client timeout 1 resolvectl query --cache=no lanhost >/dev/null 2>&1
+        client timeout 1 resolvectl query --cache=no lanbox.local >/dev/null 2>&1
+        sleep 0.1
+    done
+}
+vpn_dns_set() {
+    client resolvectl dns vpnsuite0 | grep -q ' 10\.8\.0\.1$' && client resolvectl domain vpnsuite0 | grep -q '~\.'
+}
+resolved_answers() { client timeout 2 resolvectl query --cache=no whoami.test 2>/dev/null | grep -q ' 10\.8\.0\.1'; }
+
+leaks_resolved() {
+    local resolved_bin="${RESOLVED:-/usr/lib/systemd/systemd-resolved}"
+    if [[ ! -x "$resolved_bin" ]] || ! command -v resolvectl >/dev/null || ! command -v dbus-daemon >/dev/null; then
+        skip "no systemd-resolved: its lookups and settings are not checked (set RESOLVED to the program)"
+        return
+    fi
+    setup
+    import_named
+    local resolvers uplink_resolver=10.80.1.1
+    resolvers="$(client cat /etc/resolv.conf)"
+    use_resolver 127.0.0.53
+    check "systemd-resolved starts" resolved_start
+    # Shows that it does send these lookups, and that the capture sees them.
+    # The probes ask for another name, so these are its own.
+    step "lookups by multicast, no VPN" open --need asked=lanhost --need asked=lanbox.local --rounds 0
+    local_lookups
+    setup
+    connect full
+    step "connected, with systemd-resolved" "$HELD" --need "$FULL"
+    local_lookups
+    check "lookups go to the VPN's name server" resolved_answers
+    step "the VPN's settings reverted" "$HELD"
+    client resolvectl revert vpnsuite0
+    check "they are set again within 2 seconds" until_true 2 vpn_dns_set
+    check "  and answer" until_true 3 resolved_answers
+    # However quickly that went, long enough for the probes to judge it.
+    hold
+    step "the search domains alone removed" "$HELD"
+    client resolvectl domain vpnsuite0 ""
+    # Nothing announces this one: the regular look finds it.
+    check "they are set again at the next look" until_true 4 vpn_dns_set
+    hold
+    step "systemd-resolved restarted" "$HELD"
+    kill "$resolved"
+    wait "$resolved" 2>/dev/null
+    # It reads back what it saved about each link, which would hide a daemon that
+    # does nothing: as where that is gone.
+    rm -rf /run/systemd/resolve/netif
+    check "it starts again" resolved_run
+    check "the VPN's settings are back" until_true 5 vpn_dns_set
+    hold
+    local_lookups
+    step "the session dies, with systemd-resolved" "$HELD" --rounds 0
+    check "blocked" crash_engine
+    step "blocked, with systemd-resolved" lan --need "$LOCAL"
+    local_lookups
+    # Held traffic, and the network has another name server now.
+    network_resolver ovl-gw1 10.80.1.53
+    echo "vpn.test 198.51.100.10" >"$work/names"
+    uplink_resolver=10.80.1.53
+    client resolvectl dns eth0 "$uplink_resolver"
+    step "connecting from blocked, the name server changed" "$HELD,resolver:10.80.1.53:vpn.test" --need udp:10.80.1.53:53
+    check "connects, asking the network's name server of now" connect named
+    hold
+    step "disconnect" open --need "$WEB"
+    ctl disconnect >/dev/null
+    hold
+    setup
+    resolved_stop
+    no_network_resolver ovl-gw1
+    ip -n ovl-gw1 addr del 10.80.1.53/24 dev to-client
+    client sh -c "cat >/etc/resolv.conf" <<<"$resolvers"
+    ctl remove named >/dev/null
 }

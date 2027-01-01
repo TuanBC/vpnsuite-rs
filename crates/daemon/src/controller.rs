@@ -123,6 +123,9 @@ struct Session {
     asked_user: bool,
     /// Server addresses that the profile states itself.
     literals: Vec<IpAddr>,
+    /// The name of the profile's servers, if they all have the same one: the
+    /// addresses that it connects to are that name's.
+    server_name: Option<String>,
     /// Routes past the tunnel that have been reported.
     intrusions: Vec<Intrusion>,
     next_network_check: Instant,

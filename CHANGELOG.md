@@ -109,6 +109,12 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 
 ### Security
 
+- On Linux, a full tunnel and held traffic also refuse multicast DNS and LLMNR, which told the local network the names
+  being looked up. Printers and other devices found that way need their address meanwhile.
+- On Linux, the tunnel's name servers and domains are set again when something takes them from systemd-resolved.
+- On Linux, held traffic can be connected again after a move to another network: the server's name is looked up at that
+  network's name servers, and where none answers, the addresses of last time are used.
+
 - The service refuses a tunnel setup from the OpenVPN engine or WireGuard session that names another network interface
   than the VPN's own, and applies its limits on routes, addresses and DNS entries before it touches the interface.
 - Profiles are parsed and rebuilt from an allowlist, and commands in them are never run.
