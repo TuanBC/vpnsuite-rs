@@ -661,7 +661,7 @@ fn every_tab_in_a_dialog_lands_on_a_control() {
 fn the_public_key_is_shown_whole_and_can_be_copied() {
     let (window, _rx) = lab(Settings::default());
     smallest(&window);
-    let key = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=";
+    let key = "NotARealPublicKeyNotARealPublicKeyNotAReal0=";
     let mut a = profile("a", "work", false);
     a.public_key = Some(key.into());
     snapshot(vec![a], Status::default());
