@@ -119,12 +119,12 @@ check "  and the ruleset requires it by its name" jq -e \
 caches_are_optional() {
     awk '/^      - / { if (cached && !gated) bad = 1; cached = gated = 0 }
          /uses: (actions\/cache|Swatinem\/rust-cache)/ { cached = 1; seen = 1 }
-         /^ *(- )?if: .*inputs\.cache/ { gated = 1 }
+         /^ *(- )?if: inputs\.cache( &&.*)?$/ { gated = 1 }
          /^  [^ #]/ { if (cached && !gated) bad = 1; cached = gated = 0 }
          END { exit !seen || bad || (cached && !gated) }' "$root/.github/workflows/package.yml"
 }
 check "every cache of the package is optional" caches_are_optional
-check "  and a release uses none" fails grep -E '^ *cache:' "$root/.github/workflows/release.yml"
+check "  and a release uses none" fails grep -E '(^|[ {,])cache:' "$root/.github/workflows/release.yml"
 
 # Nightlies and releases publish only what passed the Windows end-to-end test: it is
 # a job of the package, it cannot be skipped, and publishing needs the package.
@@ -134,7 +134,12 @@ e2e_is_part_of_the_package() {
     job="$(job_of package.yml windows-e2e)"
     grep -q 'tests/windows-e2e.ps1 OpenVpn' <<<"$job" && grep -q 'tests/windows-e2e.ps1 WireGuard' <<<"$job" &&
         grep -qx '    needs: \[windows, windows-e2e-server\]' <<<"$job" &&
-        ! grep -qE '^    (if|continue-on-error):' <<<"$job"
+        ! grep -qE '^    if:|continue-on-error:' <<<"$job" &&
+        # A skipped step fails nothing, so the steps that connect have no condition.
+        awk '/^      - / { if (runs && cond) bad = 1; runs = cond = 0 }
+             /^ *(- )?if:/ { cond = 1 }
+             /windows-e2e\.ps1 (Install|Server|OpenVpn)/ { runs = 1 }
+             END { exit bad || (runs && cond) }' <<<"$job"
 }
 publishing_needs_the_package() { # WORKFLOW
     local job

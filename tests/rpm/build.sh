@@ -10,12 +10,13 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 # Build in a copy inside the container: this one runs as root, and in the checkout it
 # would leave files that its user cannot remove, and build directories that only
-# fit this system.
+# fit this system. -m gives the copies the time of now: cargo compares times, and a
+# build directory kept from before (RPM_CARGO_CACHE) must be older than every source.
 checkout="$PWD"
 work=/build/vpnsuite
 mkdir -p "$work"
 tar -C "$checkout" --exclude=./target --exclude=./fuzz/target --exclude=./dist --exclude=./engine/build -cf - . |
-    tar -C "$work" --no-same-owner -xf -
+    tar -C "$work" --no-same-owner -m -xf -
 cd "$work"
 command -v cargo >/dev/null || rustup-init -y --profile minimal --default-toolchain none
 # shellcheck disable=SC1091 # written by rustup

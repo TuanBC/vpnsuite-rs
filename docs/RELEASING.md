@@ -27,6 +27,8 @@ A release or nightly is only published if every job succeeded, the Windows ones 
 test of the installer that is being published. Windows is marked experimental because
 the CI only connects it to test servers on the same machine, with split tunnels over IPv4, and nobody has used it on their
 own computer. The files are not signed, so Windows warns about an unknown publisher; that takes a code-signing certificate.
+The end-to-end test downloads OpenVPN and QEMU from their projects' sites: while one of them cannot be reached, nothing
+is published.
 
 ## Make a release
 
@@ -137,11 +139,12 @@ scheduled nightly opens an issue of its own. GitHub stops scheduled workflows of
 - **Build and publish are separate jobs.** The build runs all our code and dependencies but cannot write to the repository.
   The publishing job can write, but runs none of that code.
 - **No caches in a release**, so that a poisoned cache cannot reach one. The CI and nightlies do keep what did not
-  change: the Rust dependencies, the C libraries of the Windows engine, and the built engine itself. A built engine is
-  used again only while its sources, its build script and the tools that built it are the same. If a tool cannot be
-  asked for its version, the job fails. For the `.rpm`, these are the compiler and libraries inside the Fedora image,
-  which the CI builds first and asks (`tests/rpm/run.sh toolchain`). A scheduled nightly reads only caches that runs on
-  `main` saved, not those of pull requests, but it is still not built from scratch.
+  change: the Rust dependencies (for the `.rpm`, cargo's whole build directory), the C libraries of the Windows engine,
+  and the built engine itself. A built engine is used again only while its sources, its build script and the tools that
+  built it are the same. If a tool cannot be asked for its version, the job fails. For the `.rpm`, these are the
+  compiler and libraries inside the Fedora image, which the CI builds first and asks (`tests/rpm/run.sh toolchain`). A
+  scheduled nightly reads only caches that runs on `main` saved, not those of pull requests, but it is still not built
+  from scratch.
 - **The tested files are the released files.** The package is built first and the tests run on those programs.
 - **`~` and `+` in versions** make `apt` sort a nightly below the release it leads up to and above the one it follows.
 
