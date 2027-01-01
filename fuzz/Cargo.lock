@@ -963,7 +963,7 @@ dependencies = [
  "base64 0.22.1",
  "boringtun",
  "ipnet",
- "nix 0.30.1",
+ "nix 0.31.4",
  "rustix",
  "socket2 0.6.7",
  "vpnsuite-backend",

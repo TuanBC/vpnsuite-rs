@@ -102,7 +102,9 @@ It adds a comment when a check fails or the list changes, because GitHub tells n
 the issue when there is nothing left.
 
 Dependabot (`.github/dependabot.yml`) proposes updates of crates, actions, Rust, the vcpkg baseline and the scanners from
-PyPI. A failed scheduled nightly opens an issue of its own. GitHub stops scheduled workflows of a public repository after
+PyPI. One pull request updates a crate in both lock files, the product's and that of `fuzz/`; if the scan says that
+`fuzz/Cargo.lock` does not fit the manifests, run `scripts/update-locks.sh` on the branch and commit the result. A failed
+scheduled nightly opens an issue of its own. GitHub stops scheduled workflows of a public repository after
 60 days without activity; turn them on again under **Actions**.
 
 ## Why it works this way

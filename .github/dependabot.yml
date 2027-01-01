@@ -3,6 +3,10 @@
 # then. Versions held by scripts are watched by .github/workflows/watch.yml.
 version: 2
 updates:
+  # fuzz/ has a lock file of its own and depends on crates of the product by path.
+  # Grouped by dependency, one pull request updates both lock files; one for each
+  # directory would leave the other behind, and the security scan fails on that.
+  # scripts/update-locks.sh repairs a pull request that does so nonetheless.
   - package-ecosystem: cargo
     directories: [/, /fuzz]
     schedule:
@@ -11,7 +15,11 @@ updates:
       default-days: 7
     groups:
       compatible:
+        group-by: dependency-name
         update-types: [minor, patch]
+      breaking:
+        group-by: dependency-name
+        update-types: [major]
   - package-ecosystem: github-actions
     directory: /
     schedule:

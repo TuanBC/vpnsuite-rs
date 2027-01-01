@@ -160,6 +160,9 @@ check_dependencies() {
     download cargo-deny f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c \
         "$github/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz"
     cargo-deny --locked check
+    # Said here, because cargo-deny does not say which lock file to update, or how.
+    cargo metadata --locked --manifest-path fuzz/Cargo.toml --format-version 1 >/dev/null ||
+        fail "fuzz/Cargo.lock does not fit the manifests: run scripts/update-locks.sh"
     cargo-deny --manifest-path fuzz/Cargo.toml --locked --config deny.toml check advisories licenses sources
 }
 
