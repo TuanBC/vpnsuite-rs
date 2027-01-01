@@ -91,3 +91,13 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft --notes-file notes/notes.md \
             --title "VPN Suite ${GITHUB_REF_NAME#v}" "${kind[@]}" release/*
           gh release edit "$GITHUB_REF_NAME" --draft=false
+
+  # After publishing, so that a failure of the signing services holds nothing back.
+  # Off unless the owner turns it on; see attest.yml.
+  attest:
+    needs: publish
+    if: vars.ATTEST_BUILDS == 'true' && !github.event.repository.private
+    permissions:
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/attest.yml

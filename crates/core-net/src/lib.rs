@@ -5,6 +5,9 @@
 //! lists. Undoing something that never happened is harmless, so it does not
 //! matter where the crash fell.
 
+// A panic here takes down what protects the traffic: errors are returned instead.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::panic, clippy::todo, clippy::dbg_macro))]
+
 mod watch;
 pub use watch::watch_network;
 mod dns;

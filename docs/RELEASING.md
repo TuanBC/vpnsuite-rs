@@ -76,6 +76,28 @@ Windows, into `dist/release-windows`: programs cross-compiled on Linux crashed t
 `tests/windows-package.ps1` and `tests/windows-portable.ps1` there, copy the folder to the Linux computer, scan its SBOM
 with `scripts/security-scan.sh sbom`, and add the files to the draft before you publish it.
 
+## Provenance and SBOM attestations
+
+Off by default. To turn them on, set the repository variable `ATTEST_BUILDS` to `true` (**Settings → Secrets and
+variables → Actions → Variables**). Releases and nightlies then get, after publishing, a signed statement of the
+workflow and commit that built each file, and one that ties each package to its SBOM (`.github/workflows/attest.yml`).
+Consider before you do: it costs nothing, and does nothing in a private repository, but the
+signing is done by the public Sigstore services, and what they record is public and cannot be removed. The rule in
+`CLAUDE.md` that CI uses no attestations then no longer holds and needs changing.
+
+To check a downloaded file with the GitHub CLI (it fetches the statements from GitHub):
+
+```bash
+repo=TuanBC/vpnsuite-rs
+signer=$repo/.github/workflows/attest.yml
+gh attestation verify vpnsuite_0.2.0_amd64.deb --repo "$repo" --signer-workflow "$signer" --source-ref refs/tags/v0.2.0
+gh attestation verify vpnsuite_0.2.0_amd64.deb --repo "$repo" --signer-workflow "$signer" \
+    --source-ref refs/tags/v0.2.0 --predicate-type https://cyclonedx.org/bom
+```
+
+For a nightly, use `--source-ref refs/heads/main`. Files published while the variable was not set have no statements;
+verification of them fails, and `SHA256SUMS` is all there is.
+
 ## Reproducible builds
 
 `scripts/reproduce.sh` builds the last commit twice, in two places, and compares the files byte for byte; the weekly run
@@ -102,7 +124,9 @@ It adds a comment when a check fails or the list changes, because GitHub tells n
 the issue when there is nothing left.
 
 Dependabot (`.github/dependabot.yml`) proposes updates of crates, actions, Rust, the vcpkg baseline and the scanners from
-PyPI. A failed scheduled nightly opens an issue of its own. GitHub stops scheduled workflows of a public repository after
+PyPI. A version update of a crate is meant to come as one pull request for both lock files, the product's and that of
+`fuzz/` (security updates are not grouped this way); if the scan says that `fuzz/Cargo.lock` does not fit the manifests, run `scripts/update-locks.sh` on the branch and commit the result. A failed
+scheduled nightly opens an issue of its own. GitHub stops scheduled workflows of a public repository after
 60 days without activity; turn them on again under **Actions**.
 
 ## Why it works this way
@@ -130,6 +154,9 @@ nightlies.
 1. **Settings → General → Releases → Enable release immutability.** Published files and tags can then never be swapped.
 2. **Settings → Rules → Rulesets → New ruleset → Import** `.github/rulesets/protect-main.json`, and the same with
    `protect-tags.json`, so that release tags cannot be moved or deleted. Private repositories need GitHub Pro for this.
+   `protect-main.json` requires two checks: `CI passed`, which succeeds only if every job of `ci.yml` did, and
+   `Open-source scanners`. A ruleset imported earlier does not change with the file: edit or import it again, and do so
+   only once `CI passed` is on `main`, or open pull requests wait for a check that never comes.
 3. **Settings → Advanced Security → Dependabot alerts**, to hear of vulnerable crates between the weekly runs.
 
 Not done yet: an APT repository, so that installed copies update by themselves, and a signing key for it.

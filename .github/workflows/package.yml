@@ -51,6 +51,10 @@ jobs:
         if: ${{ !cancelled() }}
       - run: cargo test --locked --workspace
         if: ${{ !cancelled() }}
+      - run: cargo doc --locked --workspace --no-deps --document-private-items
+        if: ${{ !cancelled() }}
+        env:
+          RUSTDOCFLAGS: -D warnings
       - name: Try the release scripts
         if: ${{ !cancelled() }}
         run: tests/release-scripts.sh
@@ -332,6 +336,11 @@ jobs:
         if: ${{ !cancelled() }}
       - run: cargo test --locked --workspace --target "$TARGET"
         if: ${{ !cancelled() }}
+      # Also what only exists on Windows.
+      - run: cargo doc --locked --workspace --no-deps --document-private-items --target "$TARGET"
+        if: ${{ !cancelled() }}
+        env:
+          RUSTDOCFLAGS: -D warnings
       # Not full_tunnel_on_a_spare_adapter: it needs an adapter that nothing uses, and
       # blocks the connection that this job depends on. Run it by hand.
       - name: Test routes, DNS and the firewall on this machine

@@ -4,6 +4,9 @@
 //! silent. A session counts as connected after the first handshake, and as lost
 //! when data that was sent stays unanswered.
 
+// A panic here takes down what protects the traffic: errors are returned instead.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::panic, clippy::todo, clippy::dbg_macro))]
+
 pub mod conf;
 #[cfg_attr(unix, path = "linux.rs")]
 #[cfg_attr(windows, path = "windows.rs")]

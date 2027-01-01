@@ -5,6 +5,10 @@
 //! Pausing is therefore the same for every protocol. The daemon takes the routes
 //! away and the session does not notice.
 
+// A panic here takes down what protects the traffic: errors are returned instead.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::panic, clippy::todo, clippy::dbg_macro))]
+#![forbid(unsafe_code)]
+
 use std::net::IpAddr;
 use vpnsuite_core_net::{ProcessRef, TunnelConfig};
 pub use vpnsuite_protocol::Severity;

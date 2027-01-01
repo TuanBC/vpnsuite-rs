@@ -3,3 +3,5 @@
 protocol 92
 core-net 85
 daemon 66
+backend-wireguard 54
+engine 74

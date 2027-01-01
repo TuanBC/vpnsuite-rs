@@ -3,7 +3,7 @@
 //! OpenVPN configs can run commands and read or write arbitrary files, and the
 //! daemon is privileged while profiles come from unprivileged users. The daemon
 //! therefore never passes a user's text on: it parses the file, keeps only
-//! directives from [`ALLOWED`], and renders a fresh config with its own quoting.
+//! directives from `ALLOWED`, and renders a fresh config with its own quoting.
 
 use crate::options::{ProfileOptions, Transport};
 use base64::Engine as _;

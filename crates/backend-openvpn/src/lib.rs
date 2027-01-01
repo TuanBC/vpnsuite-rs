@@ -1,5 +1,9 @@
 //! OpenVPN sessions: translates between the daemon and the `ovpn-engine` package.
 
+// A panic here takes down what protects the traffic: errors are returned instead.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::panic, clippy::todo, clippy::dbg_macro))]
+#![forbid(unsafe_code)]
+
 use anyhow::Result;
 use ovpn_engine::{Config, Engine, Event, Step};
 use std::sync::Arc;

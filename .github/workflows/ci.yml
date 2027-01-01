@@ -68,3 +68,21 @@ jobs:
           name: fuzz-findings
           path: fuzz/artifacts
           if-no-files-found: ignore
+
+  # The one check of CI that the ruleset requires (.github/rulesets/protect-main.json),
+  # so that a new job cannot be forgotten there; tests/release-scripts.sh checks that
+  # it needs every other job. It must always run: a skipped required check passes.
+  passed:
+    name: CI passed
+    needs: [package, coverage, fuzz]
+    if: ${{ always() }}
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Did every job succeed?
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<<"$NEEDS" >/dev/null
