@@ -11,9 +11,22 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   in. Graphical program `vpn-gui` and command line `vpnctl`.
 - One-time codes: asked for by the profile (`static-challenge`), or by the server while signing in. `vpnctl respond`
   answers a waiting server. Checked by hand on Linux only.
+- Sign-in with a browser (`WEB_AUTH`, `OPEN_URL`, pending authentication): the app shows the server's page and opens it
+  only when you ask, `vpnctl connect` prints it. Tested against an OpenVPN 2.6 server with a stand-in for the web page,
+  not with a real identity provider; on Windows it is built only.
+- Settings per profile, with `vpnctl options` (not yet in the app): own DNS servers and MTU; for OpenVPN also UDP or
+  TCP, one of the profile's servers, TLS 1.3 or newer, an HTTP proxy, and not giving up a first connection.
+- HTTP proxy for OpenVPN over TCP, from the profile's `http-proxy` or the setting. Proxies that need a sign-in are refused,
+  and SOCKS proxies are not supported.
+- WireGuard tries the next address of a server name that has several, when one does not answer.
+- On Linux without systemd-resolved, a split tunnel with name servers now warns that all name lookups go to them.
+- On Linux, a first connection that fails says when NetworkManager reports a sign-in page (captive portal). Nothing is
+  contacted for this. Not tried with a real portal.
 - PKCS#12 (`.p12`) certificates, in the profile or in a file next to it. Checked by hand only.
 - A warning at import for profiles that weaken security, and `vpnctl leak-check` and `vpnctl status` report routes that
   lead past the tunnel (TunnelVision).
+- The first installation of the Linux package lets the account that installed it with `sudo` or `pkexec` control the VPN,
+  as the Windows installer does, and says so.
 - Linux package (`.deb`), tested as a sandboxed systemd service. It needs `nftables`. An upgrade does not restart a service
   that is protecting traffic. `vpn-daemon --recover` puts the network back if the service is gone.
 - Windows installer and portable version, experimental: tested by the CI on Windows, but not yet with a VPN server.

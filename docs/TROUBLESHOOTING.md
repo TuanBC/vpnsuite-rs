@@ -113,6 +113,9 @@ The journal contains the addresses of VPN servers and your DNS settings. Remove 
 
 ## The connection does not come up
 
+- **Hotel, train or café network:** many want a sign-in on a web page first. Open any page in your browser, sign in, then
+  connect. If you were **Blocked**, choose the normal connection first. On Linux with NetworkManager's connectivity check,
+  the error says when such a page seems to be in the way.
 - **"The server did not respond in time"**: nothing was established within a minute. Check the server name and port, and that
   your network allows them. With WireGuard, check the keys too (next point).
 - **WireGuard shows "Securing the connection", then ends with the message above**: a WireGuard server does not say why it
@@ -121,7 +124,10 @@ The journal contains the addresses of VPN servers and your DNS settings. Remove 
   in with "Remember" ticked.
 - **"This VPN uses outdated encryption"**: the server offers only ciphers such as Blowfish or 3DES. Its administrator must
   update it.
-- **"This server requires signing in with a browser"**: not supported yet.
+- **"... which cannot work while traffic is blocked"**: the server wants a sign-in in the browser, and the browser
+  cannot reach its page while the VPN holds traffic. Disconnect, then connect again.
+- **"... a page whose address is not a plain web address"**: the server sent something other than an `http` or `https`
+  address. Ask its administrator.
 - **"The server asks for more to sign you in"**: answer the question, for example with a one-time code. The app and
   `vpnctl connect` ask; otherwise connect again.
 - **"The sign-in has expired. Sign in again."**: the server no longer accepts its session token. Connect again, with a new
@@ -138,7 +144,8 @@ The journal contains the addresses of VPN servers and your DNS settings. Remove 
 
 | Message | Reason, and what you can do |
 | :--- | :--- |
-| `http-proxy` / `socks-proxy is not supported` | Proxies are not supported |
+| `socks-proxy is not supported` | SOCKS proxies are not supported |
+| `only an HTTP proxy that needs no sign-in is supported` | Proxy passwords are not supported. If the proxy needs none, write only `http-proxy HOST PORT` |
 | `static-key profiles are not supported` | The profile uses `secret`. Ask for a certificate-based one |
 | `bridged (tap) profiles are not supported` | Ask for a routed (`tun`) profile |
 | `this profile uses "fragment"` | OpenVPN 3 has no `fragment`; it has to be removed on the server too |
@@ -196,6 +203,13 @@ place in the source code, the error message and a call trace. The service says s
 when you next open it. The service keeps its record next to its state (`/var/lib/vpnsuite`, or `C:\ProgramData\VPN Suite`);
 the app and `vpnctl` keep theirs in `~/.local/state/vpnsuite`, or `%LOCALAPPDATA%\VPN Suite`, as `*-crash*.txt`. Release
 programs carry no debugging symbols, so the trace shows little more than addresses. The OpenVPN engine is not covered.
+
+## A split tunnel sends every name lookup to the VPN
+
+Without systemd-resolved, Linux has one set of name servers for everything. If a split tunnel brings its own, all lookups go
+to them, and VPN Suite warns about it. Their owner sees which names you look up. To keep your usual name servers, install and
+enable systemd-resolved, or remove the VPN's name servers from the profile (`pull-filter ignore "dhcp-option DNS"` for
+OpenVPN, the `DNS =` line for WireGuard); names that only the VPN knows then do not resolve.
 
 ## Reporting a problem
 

@@ -179,6 +179,22 @@ fn addresses(answer: Option<Vec<IpAddr>>, host: &str, port: u16) -> std::io::Res
     }
 }
 
+/// The addresses to try, in order, for a peer that uses `known`; none to stay.
+/// `rotate`: it did not answer there, so the others come first, one after the
+/// other on each retry.
+fn candidates(mut found: Vec<SocketAddr>, known: Option<&SocketAddr>, rotate: bool) -> Vec<SocketAddr> {
+    let Some(known) = known.filter(|known| found.contains(known)) else { return found };
+    if !rotate {
+        return Vec::new();
+    }
+    // Name servers change the order of their answers.
+    found.sort();
+    found.dedup();
+    let at = found.iter().position(|a| a == known).unwrap_or(0);
+    found.rotate_left(at);
+    found.split_off(1)
+}
+
 /// Whether a process has given up every identity but `uid`.
 #[cfg(unix)]
 fn runs_as(pid: u32, uid: u32) -> bool {
@@ -222,7 +238,7 @@ impl Session {
 
     fn session(&mut self) -> Result<(), End> {
         self.progress(Progress::Resolving);
-        self.resolve()?;
+        self.resolve(false)?;
         if self.addresses.is_empty() {
             return Err(anyhow!("The server cannot be found or reached").into());
         }
@@ -300,7 +316,7 @@ impl Session {
                              and that UDP is not blocked",
                         );
                     }
-                    self.resolve()?;
+                    self.resolve(true)?;
                     self.recreate_peers()?;
                     Link::Waiting(now + RETRY)
                 }
@@ -310,7 +326,7 @@ impl Session {
                 Link::Up(Some(since)) if now - since > UNANSWERED => {
                     self.log(Severity::Warning, "The server stopped answering");
                     self.progress(Progress::Retrying);
-                    self.resolve()?;
+                    self.resolve(true)?;
                     self.recreate_peers()?;
                     Link::Waiting(now + RETRY)
                 }
@@ -340,8 +356,9 @@ impl Session {
     }
 
     /// Look up every endpoint and have its address kept outside the tunnel.
-    /// An address that cannot be looked up now keeps its earlier value.
-    fn resolve(&mut self) -> Result<(), Stopped> {
+    /// An address that cannot be looked up now keeps its earlier value. With
+    /// `rotate`, a server with several addresses gets the next one.
+    fn resolve(&mut self, rotate: bool) -> Result<(), Stopped> {
         let endpoints: Vec<([u8; 32], Endpoint)> =
             self.config.peers.iter().filter_map(|p| Some((p.public_key, p.endpoint.clone()?))).collect();
         for (peer, endpoint) in endpoints {
@@ -352,10 +369,7 @@ impl Session {
                     continue;
                 }
             };
-            if self.addresses.get(&peer).is_some_and(|known| found.contains(known)) {
-                continue;
-            }
-            for address in found {
+            for address in candidates(found, self.addresses.get(&peer), rotate) {
                 let ip = address.ip();
                 if self.ask(|id| BackendEvent::Protect { id, ip })? {
                     self.log(Severity::Info, format!("Contacting {address} via UDP"));
@@ -447,6 +461,18 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_that_does_not_answer_gets_its_next_address() {
+        let at = |last: u8| SocketAddr::from(([192, 0, 2, last], 1));
+        let all = vec![at(3), at(1), at(2)];
+        assert_eq!(candidates(all.clone(), None, false), all);
+        assert!(candidates(all.clone(), Some(&at(1)), false).is_empty());
+        assert_eq!(candidates(all.clone(), Some(&at(9)), true), all, "it has moved");
+        assert_eq!(candidates(all.clone(), Some(&at(1)), true), [at(2), at(3)]);
+        assert_eq!(candidates(all.clone(), Some(&at(3)), true), [at(1), at(2)]);
+        assert!(candidates(vec![at(1)], Some(&at(1)), true).is_empty());
+    }
 
     #[test]
     fn the_system_is_asked_when_the_daemon_finds_nothing() {

@@ -82,6 +82,10 @@ export global AppState {
     callback submit-credentials();
     callback cancel-credentials();
     callback answer-question();
+    // The sign-in page the server sent, and its host. Both empty without one.
+    in property <string> sign-in-url;
+    in property <string> sign-in-host;
+    callback open-sign-in();
     callback disconnect();
     callback reconnect();
     callback pause(int); // seconds, 0 for no limit

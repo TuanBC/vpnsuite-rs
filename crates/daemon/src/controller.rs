@@ -22,10 +22,15 @@ use vpnsuite_backend_wireguard::{Options as WireGuardOptions, WireGuard};
 use vpnsuite_core_net::{Backend, Helper, Intrusion, IpNet, NetManager, NetworkChange, TunnelConfig, is_local};
 use vpnsuite_protocol::{
     Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_LOG_DETAIL_SECS, MAX_PAUSE_SECS,
-    PROTOCOL_VERSION, ProfileInfo, Reply, SessionDetails, Severity, State, Status, VERSION, printable,
+    PROTOCOL_VERSION, ProfileInfo, ProfileOptions, Reply, SessionDetails, Severity, State, Status, VERSION, printable,
+    web_host,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a sign-in on a web page may take, unless the server says otherwise,
+/// and at most.
+const PENDING_TIME: Duration = Duration::from_secs(5 * 60);
+const MAX_PENDING_TIME: Duration = Duration::from_secs(10 * 60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const ROLLBACK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -69,12 +74,17 @@ struct Session {
     id: u64,
     profile: ProfileInfo,
     backend: Box<dyn TunnelSession>,
+    /// When the connect timeout counts from; a sign-in moves it.
     started: Instant,
+    /// When the attempt really began.
+    begun: Instant,
     /// When the session first came up.
     connected: Option<Instant>,
     /// Whether the server connection is up right now.
     up: bool,
     detail: String,
+    /// The sign-in page the server sent, and when to stop offering it.
+    sign_in: Option<(String, Instant)>,
     pause: Option<Pause>,
     tunnel: Option<TunnelConfig>,
     details: SessionDetails,
@@ -199,6 +209,7 @@ fn size_of_event(event: &BackendEvent) -> usize {
             (config.routes.len() + config.excluded.len()) * size_of::<IpNet>()
         }
         BackendEvent::Resolve { host, .. } => host.len(),
+        BackendEvent::OpenUrl { url } => url.0.len(),
         _ => 0,
     };
     held + size_of::<BackendEvent>()
@@ -380,12 +391,14 @@ impl<B: Backend> Controller<B> {
             return;
         };
         self.next_tick = now + telemetry::INTERVAL;
+        s.sign_in.take_if(|(_, until)| *until <= now);
 
         if s.stopping.is_some_and(|since| now - since > STOP_TIMEOUT) {
             s.backend.kill();
             return;
         }
-        if s.connected.is_none() && s.stopping.is_none() && now - s.started > CONNECT_TIMEOUT {
+        let too_long = !s.profile.options.keep_trying && now.saturating_duration_since(s.started) > CONNECT_TIMEOUT;
+        if s.connected.is_none() && s.stopping.is_none() && too_long {
             s.error.get_or_insert_with(|| "The server did not respond in time".into());
             self.stop();
             return;
@@ -453,7 +466,7 @@ impl<B: Backend> Controller<B> {
             return;
         }
         let new: Vec<String> = found.iter().filter(|i| !s.intrusions.contains(i)).map(intrusion).collect();
-        s.details.warnings.retain(|w| w == NO_NAME_SERVER);
+        s.details.warnings.retain(|w| w == NO_NAME_SERVER || w == ALL_LOOKUPS);
         s.details.warnings.extend(found.iter().map(intrusion));
         s.intrusions = found;
         for message in new {
@@ -472,7 +485,7 @@ impl<B: Backend> Controller<B> {
                 let (profile, warnings) = self.store.import(&name, &config)?;
                 self.log(Severity::Info, &format!("Imported profile \"{}\"", profile.name));
                 self.profiles_changed();
-                Reply::Imported { profile, warnings }
+                Reply::Imported { profile: Box::new(profile), warnings }
             }
             Command::RemoveProfile { profile_id } => {
                 if self.session.as_ref().is_some_and(|s| s.profile.id == profile_id) {
@@ -480,6 +493,14 @@ impl<B: Backend> Controller<B> {
                 }
                 self.store.remove(&profile_id)?;
                 self.question.take_if(|q| q.profile_id() == profile_id);
+                self.profiles_changed();
+                Reply::Ok
+            }
+            Command::SetProfileOptions { profile_id, options } => {
+                self.store.set_options(&profile_id, options)?;
+                if let Some(info) = self.store.info(&profile_id) {
+                    self.log(Severity::Info, &format!("Changed the settings of \"{}\"", info.name));
+                }
                 self.profiles_changed();
                 Reply::Ok
             }
@@ -547,7 +568,11 @@ impl<B: Backend> Controller<B> {
         if self.session.is_some() {
             bail!("a session is already active; disconnect first");
         }
-        let (info, profile) = self.store.load(profile_id)?;
+        let (info, mut profile) = self.store.load(profile_id)?;
+        // Before anything else: settings that no longer suit must change nothing.
+        if let Profile::OpenVpn(openvpn) = &mut profile {
+            openvpn.apply(&info.options)?;
+        }
         if info.needs_credentials && credentials.username.is_empty() {
             bail!("this profile needs a username and password");
         }
@@ -586,7 +611,6 @@ impl<B: Backend> Controller<B> {
             }
         });
         let servers = servers(&profile);
-        let mut profile = profile;
         if held.is_some()
             && let Profile::OpenVpn(openvpn) = &mut profile
         {
@@ -613,9 +637,11 @@ impl<B: Backend> Controller<B> {
             profile: info,
             backend,
             started: now,
+            begun: now,
             connected: None,
             up: false,
             detail: "Starting".into(),
+            sign_in: None,
             pause: None,
             tunnel: None,
             details: SessionDetails { interface: self.dev.clone(), ..Default::default() },
@@ -747,6 +773,13 @@ impl<B: Backend> Controller<B> {
         if pause.dormant {
             s.backend.set_dormant(false);
         }
+        // A tunnel that came up during the pause has set no name servers yet.
+        let warn =
+            takes_all_lookups(&self.net, s.tunnel.as_ref()) && !s.details.warnings.iter().any(|w| w == ALL_LOOKUPS);
+        if warn {
+            s.details.warnings.push(ALL_LOOKUPS.into());
+            self.log(Severity::Warning, ALL_LOOKUPS);
+        }
         self.log(Severity::Info, "Resumed: traffic uses the VPN");
         Ok(())
     }
@@ -811,11 +844,16 @@ impl<B: Backend> Controller<B> {
                     self.log(Severity::Info, &format!("No WireGuard in this kernel: {e:#}"));
                 }
             }
-            BackendEvent::BringUp { id, config } => {
-                let result = self.net.configure_interface(&config);
+            BackendEvent::BringUp { id, mut config } => {
+                let result =
+                    adjust(&mut config, &s.profile.options).and_then(|()| self.net.configure_interface(&config));
                 self.answer(id, result);
             }
-            BackendEvent::Tunnel { id, config } => {
+            BackendEvent::Tunnel { id, mut config } => {
+                if let Err(e) = adjust(&mut config, &s.profile.options) {
+                    self.answer(id, Err(e));
+                    return;
+                }
                 let result = match s.pause {
                     Some(_) => self.net.configure_interface(&config),
                     None => self.net.activate(&config),
@@ -824,6 +862,9 @@ impl<B: Backend> Controller<B> {
                 describe(&mut s.details, &config);
                 s.intrusions.clear(); // to be reported for the new configuration
                 s.tunnel = Some(*config);
+                if result.is_ok() && takes_all_lookups(&self.net, s.tunnel.as_ref()) {
+                    s.details.warnings.push(ALL_LOOKUPS.into());
+                }
                 let warnings = if warned { Vec::new() } else { s.details.warnings.clone() };
                 for warning in warnings {
                     self.log(Severity::Warning, &warning);
@@ -836,6 +877,7 @@ impl<B: Backend> Controller<B> {
                 }
                 let Some(s) = &mut self.session else { return };
                 s.up = true;
+                s.sign_in = None;
                 self.question = None;
                 s.connected.get_or_insert_with(Instant::now);
                 s.detail.clear();
@@ -850,6 +892,7 @@ impl<B: Backend> Controller<B> {
             BackendEvent::Progress(step) => {
                 s.up = false;
                 if step == Progress::Retrying {
+                    s.sign_in = None;
                     self.question.take_if(|q| q.is_live());
                 }
                 s.detail = match step {
@@ -873,9 +916,42 @@ impl<B: Backend> Controller<B> {
                 self.question = Some(Question::new(&s.profile.id, question, cookie));
                 self.log(Severity::Info, "The server asks for more to sign you in");
             }
+            BackendEvent::OpenUrl { url } => self.browser_sign_in(url.0.clone()),
+            BackendEvent::AuthPending { timeout_secs } => {
+                let wait = timeout_secs.map_or(PENDING_TIME, Duration::from_secs).min(MAX_PENDING_TIME);
+                if s.connected.is_none() {
+                    s.allow_sign_in(wait);
+                    s.detail = "Waiting for the sign-in to be approved".into();
+                }
+            }
             BackendEvent::Stats(stats) => self.telemetry.update(stats),
             BackendEvent::Exit(reason) => self.finished(reason),
         }
+    }
+
+    /// Offer the server's sign-in page to the user. The daemon never opens it.
+    fn browser_sign_in(&mut self, url: String) {
+        let Some(s) = &mut self.session else { return };
+        let Some(host) = web_host(&url) else {
+            self.fail("The server asks for a sign-in on a page whose address is not a plain web address");
+            return;
+        };
+        // Held traffic cannot reach the page, and opening it up for that is the
+        // user's decision.
+        if !s.up && s.pause.is_none() && self.net.is_protecting() {
+            self.fail(
+                "The server asks for a sign-in with a browser, which cannot work while traffic is blocked. \
+                 Disconnect, then connect again",
+            );
+            return;
+        }
+        let message = format!("The server asks you to sign in with your browser at {host}");
+        let now = Instant::now();
+        if s.connected.is_none() {
+            s.allow_sign_in(PENDING_TIME);
+        }
+        s.sign_in = Some((url, now + PENDING_TIME.max(s.started.saturating_duration_since(now) + CONNECT_TIMEOUT)));
+        self.log(Severity::Info, &message);
     }
 
     fn answer(&mut self, id: u64, result: Result<()>) {
@@ -892,6 +968,14 @@ impl<B: Backend> Controller<B> {
         self.question.take_if(|q| q.is_live() || s.wanted);
         self.last_error = s.error.or(if s.stopping.is_some() { None } else { reason });
         self.auth_failed = s.auth_failed;
+        // Not for held traffic: then nothing gets through, portal or not.
+        let unreached = s.connected.is_none() && !s.wanted && !s.held && !s.auth_failed;
+        if unreached
+            && let Some(error) = &mut self.last_error
+            && self.net.captive_portal()
+        {
+            *error = format!("{error}. {PORTAL}");
+        }
         if let Some(e) = self.last_error.clone() {
             self.log(Severity::Error, &format!("Session ended: {e}"));
         }
@@ -973,6 +1057,7 @@ impl<B: Backend> Controller<B> {
             _ => State::Reconnecting,
         };
         status.detail = s.detail.clone();
+        status.sign_in_url = s.sign_in.as_ref().filter(|_| s.stopping.is_none()).map(|(url, _)| url.clone());
         status.profile_id = Some(s.profile.id.clone());
         status.profile_name = Some(s.profile.name.clone());
         status.connected_secs = s.connected.map(|c| c.elapsed().as_secs());
@@ -1063,6 +1148,44 @@ impl<B: Backend> Controller<B> {
     }
 }
 
+impl Session {
+    /// Give the attempt `wait` from now for a sign-in. The server asks for this
+    /// as often as it likes, so it is counted from when the attempt began.
+    fn allow_sign_in(&mut self, wait: Duration) {
+        let asked = Instant::now() + wait.saturating_sub(CONNECT_TIMEOUT);
+        self.started = self.started.max(asked.min(self.begun + (MAX_PENDING_TIME - CONNECT_TIMEOUT)));
+    }
+}
+
+/// Give the tunnel the name servers and MTU that the user chose for it.
+fn adjust(config: &mut TunnelConfig, options: &ProfileOptions) -> Result<()> {
+    if let Some(mtu) = options.mtu {
+        config.mtu = Some(mtu.into());
+    }
+    if options.dns.is_empty() {
+        return Ok(());
+    }
+    for &server in &options.dns {
+        let carried = |v6: bool| config.addresses.iter().any(|a| a.addr().is_ipv6() == v6);
+        if !carried(server.is_ipv6()) {
+            bail!("the chosen name server {server} cannot be reached: this VPN carries no such addresses");
+        }
+        // Into the tunnel. Also in a full one, where a local or excluded
+        // network with this address would otherwise be more specific.
+        if !config.routes.contains(&IpNet::from(server)) {
+            config.routes.push(IpNet::from(server));
+        }
+        config.excluded.retain(|net| net.prefix_len() < IpNet::from(server).prefix_len() || !net.contains(&server));
+    }
+    config.dns.servers.clone_from(&options.dns);
+    Ok(())
+}
+
+/// Whether a split tunnel's name servers answer for the whole system.
+fn takes_all_lookups<B: Backend>(net: &NetManager<B>, tunnel: Option<&TunnelConfig>) -> bool {
+    tunnel.is_some_and(|t| !t.full_ipv4 && !t.dns.servers.is_empty()) && net.dns_cannot_split()
+}
+
 /// Enough to read, and small enough to send with every status.
 fn shown(nets: &[IpNet]) -> Vec<String> {
     const MOST: usize = 64;
@@ -1086,6 +1209,8 @@ fn intrusion(found: &Intrusion) -> String {
 /// The servers of a profile as (host, port, TCP).
 fn servers(profile: &Profile) -> Vec<(String, u16, bool)> {
     match profile {
+        // Behind a proxy, this computer talks to the proxy only.
+        Profile::OpenVpn(profile) if let Some((host, port)) = profile.proxy() => vec![(host, port, true)],
         Profile::OpenVpn(profile) => profile
             .remotes()
             .into_iter()
@@ -1097,6 +1222,14 @@ fn servers(profile: &Profile) -> Vec<(String, u16, bool)> {
         }
     }
 }
+
+/// Split tunnel on a system whose resolver knows one set of name servers only.
+const ALL_LOOKUPS: &str = "This system has no systemd-resolved, so all name lookups go to the VPN's name servers, \
+    although only some traffic uses the VPN. Their owner can see which names you look up.";
+
+/// The network wants a sign-in first; only a hint, as the system says so.
+const PORTAL: &str = "This network seems to want a sign-in on a web page first: open any page in your browser, sign \
+    in, then connect again";
 
 /// A full tunnel refuses name lookups outside itself, so it needs a server inside.
 const NO_NAME_SERVER: &str = "The VPN sent no name server. Name servers on the local network are refused while \
@@ -1124,6 +1257,7 @@ fn command_name(command: &Command) -> Option<&'static str> {
         Command::Resume => "Resume",
         Command::LeakCheck => "LeakCheck",
         Command::SetLogDetail { .. } => "SetLogDetail",
+        Command::SetProfileOptions { .. } => "SetProfileOptions",
     })
 }
 

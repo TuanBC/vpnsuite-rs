@@ -29,8 +29,18 @@ so it cannot prove who made them.
 
 ```bash
 sudo apt install ./vpnsuite_<version>_amd64.deb
-sudo usermod -aG vpnsuite "$USER"      # then sign out and in again
 ```
+
+Who may control the VPN are root and the members of the group `vpnsuite`. The first installation adds the account that ran
+`sudo apt install` (or `pkexec`) and says so; **sign out and in again** before you use it. Installing from a software center
+may not tell the package who you are. Then, and for other people:
+
+```bash
+sudo usermod -aG vpnsuite NAME     # then they sign out and in again
+sudo gpasswd -d NAME vpnsuite      # to take it back; an upgrade does not add it again
+```
+
+A member can change where all traffic of the computer goes, so add only people you trust with that.
 
 The service `vpnsuite` starts with the computer. It does **not** connect by itself. Open **VPN Suite** from the menu, or run
 `vpn-gui`; `vpn-gui --hidden` starts in the tray, if you want to add it to your desktop's autostart.
@@ -110,6 +120,33 @@ Commands in profiles (`up`, `PostUp`, plugins) are never run.
 The import also says when a profile weakens security, for example by turning encryption off or by not requiring a server
 certificate. The profile is still used.
 
+### Settings of a profile
+
+A profile can have settings of its own, on top of what it says itself. They are set on the command line (the app has no
+page for them yet) and apply from the next connect:
+
+```bash
+vpnctl options office                                   # show them
+vpnctl options office --dns 10.0.0.53 --mtu 1400        # OpenVPN and WireGuard
+vpnctl options office --proto tcp --tls13               # OpenVPN only
+vpnctl options office --server backup.example.com:443   # one of the profile's servers
+vpnctl options office --proxy proxy.example.com:3128    # HTTP proxy, TCP only
+vpnctl options office --keep-trying                     # no one-minute limit for the first connection
+vpnctl options office --reset                           # remove them all
+```
+
+- **`--dns`** (up to four) replaces the servers that the VPN sends. They are reached **through the tunnel**, also in a split
+  tunnel, so they must be reachable over the VPN. With WireGuard their addresses must be within `AllowedIPs`.
+- **`--mtu`** is between 1280 and 9000.
+- **`--proto`** uses this protocol for every server of the profile, on the same ports. The server has to offer it.
+
+### HTTP proxies
+
+A network that only lets you out through a proxy needs an OpenVPN server on TCP. Give the proxy with
+`vpnctl options NAME --proxy HOST:PORT` (add `--proto tcp` if the profile says UDP), or as `http-proxy HOST PORT` in the
+profile. Only proxies that need **no sign-in** work, and SOCKS proxies do not. While connected, only the VPN itself can reach
+the proxy outside the tunnel.
+
 ### Connect, pause, disconnect
 
 ```bash
@@ -131,7 +168,17 @@ the password, the code, the key passphrase, and then codes the server asks for. 
 program is asking for it, `vpnctl status` shows the question and `vpnctl respond` answers it. **Cancel** in the app's
 dialog ends an attempt that has not connected yet; if you were **Blocked**, you stay Blocked. While reconnecting, it only
 closes the dialog, and **Answer the VPN's question** opens it again. Codes were tried by hand on Linux with an OpenVPN 2.6
-server only. Signing in with a browser is not supported.
+server only.
+
+### Signing in with a browser
+
+Some servers have you sign in on a web page (SAML, OpenID Connect and the like). The app then shows the page's host and
+address and a button, **Open the sign-in page**; `vpnctl connect` prints the address, and `vpnctl status` shows it. Nothing
+is opened by itself. The address comes from the VPN server: check the host before you type a password. Only plain `http` and
+`https` addresses are accepted. The attempt waits for up to five minutes, or as long as the server asks, at most ten.
+
+The page is reached over your normal network. So this does not work while traffic is **Blocked**: disconnect first, then
+connect again. This was tested with a stand-in for the web page, not with a real identity provider.
 
 - **Paused:** your traffic is **not** protected. You stay signed in, so resuming needs no password. A timed pause resumes by
   itself; the longest is 24 hours. If the VPN ends during a timed pause, or cannot resume, you are **Blocked**. If it ends
@@ -184,6 +231,6 @@ make OpenVPN 3 itself say more.
 
 ## Not supported
 
-Browser sign-in, proxies, bridged (tap) and static-key profiles, `fragment`, certificates from the Windows certificate
+Proxies that need a sign-in, SOCKS proxies, bridged (tap) and static-key profiles, `fragment`, certificates from the Windows certificate
 store or a smart card, `verify-hash`, `x509-username-field`, and Blowfish or 3DES encryption. There is no automatic
 connection at start-up and no per-application split tunneling.

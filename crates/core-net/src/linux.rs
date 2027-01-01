@@ -582,6 +582,11 @@ impl Backend for LinuxBackend {
         fs::read_to_string("/proc/net/if_inet6").is_ok_and(|table| beyond_loopback(&table))
     }
 
+    fn captive_portal(&self) -> bool {
+        // NetworkManager's last finding. Only "connectivity check" would ask anew.
+        run("nmcli", &["--wait", "1", "networking", "connectivity"]).is_ok_and(|state| state.trim() == "portal")
+    }
+
     fn dns_backup(&self, dev: &str) -> Result<DnsBackup> {
         let stub_link = fs::read_link(&self.resolv_conf).is_ok_and(|t| t.ends_with("stub-resolv.conf"));
         let servers = parse_nameservers(&fs::read_to_string(&self.resolv_conf).unwrap_or_default());

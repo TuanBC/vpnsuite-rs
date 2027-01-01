@@ -1,7 +1,9 @@
 use crate::dns::candidates;
 use crate::journal::{Journal, ProcessRef};
 use crate::path::direct_route;
-use crate::{Backend, DnsConfig, Egress, Firewall, Helper, KernelRoute, Route, Server, Target, TunnelConfig, is_local};
+use crate::{
+    Backend, DnsBackup, DnsConfig, Egress, Firewall, Helper, KernelRoute, Route, Server, Target, TunnelConfig, is_local,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use ipnet::IpNet;
 use std::cell::OnceCell;
@@ -374,6 +376,17 @@ impl<B: Backend> NetManager<B> {
             self.journal.save()?;
         }
         result
+    }
+
+    /// See [`Backend::captive_portal`].
+    pub fn captive_portal(&self) -> bool {
+        self.backend.captive_portal()
+    }
+
+    /// Whether the name servers of the active tunnel answer for the whole
+    /// system, because it cannot send only some names to them.
+    pub fn dns_cannot_split(&self) -> bool {
+        matches!(self.journal.entries.dns, Some(DnsBackup::ResolvConf { .. }))
     }
 
     /// Set addresses only, leaving traffic alone. For sessions that come up

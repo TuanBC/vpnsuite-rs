@@ -4,16 +4,16 @@
 #   cargo build --release && cmake --build engine/build/engine
 #
 #   tests/integration.sh             every group, in parallel, each in its own lab
-#   tests/integration.sh GROUP...    some of: basics package pause network crash blocked filter attacks old ipv6 wireguard
+#   tests/integration.sh GROUP...    some of: basics package pause network crash blocked filter attacks old ipv6 wireguard signin options
 #
 # VPNSUITE_STRICT=1 (the CI): a skipped check, or a group that checked nothing, fails.
 set -uo pipefail
 
-groups=(basics package pause network crash blocked filter attacks old ipv6 wireguard)
+groups=(basics package pause network crash blocked filter attacks old ipv6 wireguard signin options)
 if [[ -z "${VPNSUITE_IN_LAB:-}" ]]; then
     (($#)) && groups=("$@")
     for group in "${groups[@]}"; do
-        [[ "$group" =~ ^(basics|package|pause|network|crash|blocked|filter|attacks|old|ipv6|wireguard)$ ]] ||
+        [[ "$group" =~ ^(basics|package|pause|network|crash|blocked|filter|attacks|old|ipv6|wireguard|signin|options)$ ]] ||
             { echo "unknown group: $group" >&2; exit 2; }
     done
     out="$(mktemp -d)"
@@ -457,7 +457,7 @@ test_blocked() {
     # An unattended upgrade must not open the network by restarting the service.
     mkdir "$work/stubs"
     printf '#!/bin/sh\necho "$*" >>%s\n' "$work/systemctl" >"$work/stubs/systemctl"
-    for name in getent groupadd useradd; do printf '#!/bin/sh\nexit 0\n' >"$work/stubs/$name"; done
+    for name in getent groupadd useradd usermod; do printf '#!/bin/sh\nexit 0\n' >"$work/stubs/$name"; done
     chmod +x "$work/stubs"/*
     ln -s "$bin/vpnctl" "$work/stubs/vpnctl"
     maintainer_script POSTINST | sed "s|/run/systemd/system|$work|" >"$work/postinst"
@@ -465,6 +465,11 @@ test_blocked() {
     mkdir "$work/no-filter"
     printf '#!/bin/sh\nexit 1\n' >"$work/no-filter/nft"
     chmod +x "$work/no-filter/nft"
+    printf '#!/bin/sh\necho "$*" >>"%s"\n' "$work/usermod" >"$work/stubs/usermod"
+    check "the package lets the installing user control the VPN" install_adds "-aG vpnsuite alice" SUDO_USER=alice
+    check "  not root" install_adds "" SUDO_USER=root
+    check "  nobody, if no user is known" install_adds "" SUDO_USER=
+    check "  and nobody on an upgrade" install_adds "" SUDO_USER=alice 0.0.1
     check "an upgrade restarts an idle service" upgrade_restarts
     check "  also one without a packet filter" upgrade_restarts "$work/no-filter:"
     connect full
@@ -489,6 +494,13 @@ upgrade_restarts() {
     : >"$work/systemctl"
     client env PATH="${1:-}$work/stubs:$PATH" sh "$work/postinst" configure || return 2
     grep -qx 'restart vpnsuite.service' "$work/systemctl"
+}
+
+# Whether installing the package makes this change to group memberships.
+install_adds() { # USERMOD_ARGUMENTS SUDO_USER=NAME [OLD_VERSION]
+    : >"$work/usermod"
+    client env -u PKEXEC_UID "$2" PATH="$work/stubs:$PATH" sh "$work/postinst" configure "${3:-}" >/dev/null || return 2
+    equal "$(cat "$work/usermod")" "$1"
 }
 
 # Containers, one on a bridge and one on a bare veth as Calico makes them, the
@@ -1070,6 +1082,24 @@ test_wireguard() {
     rm /etc/netns/ovl-client/hosts
     start_daemon
 
+    # A name with two addresses, of which the first does not answer.
+    (cat /etc/hosts; printf '%s\n' "198.51.100.9 vpn.two" "198.51.100.10 vpn.two") >/etc/netns/ovl-client/hosts
+    kill "$daemon"
+    wait "$daemon" 2>/dev/null
+    start_daemon
+    (sed "s|^Endpoint = .*|Endpoint = vpn.two:51820|" "$lab_dir/profiles/wg.conf"; echo) >"$work/two.conf"
+    ctl import "$work/two.conf" >/dev/null 2>&1
+    check "a server's next address is tried when one is dead" ctl connect two
+    check "  through the tunnel" wg_web
+    check "  at the one that answers" bash -c "
+        [[ \$(ip netns exec ovl-client '$bin/vpnctl' --json status | jq -r .session.endpoint) == 198.51.100.10:51820 ]]"
+    ctl disconnect >/dev/null
+    check "  and disconnect restores everything" clean
+    kill "$daemon"
+    wait "$daemon" 2>/dev/null
+    rm /etc/netns/ovl-client/hosts
+    start_daemon
+
     ctl connect chatty >/dev/null
     kill -KILL "$daemon"
     wait "$daemon" 2>/dev/null
@@ -1080,6 +1110,101 @@ test_wireguard() {
             ! { cat $work/daemon.log; for c in status profiles logs; do ip netns exec ovl-client '$bin/vpnctl' --json \$c; done; } |
                 grep -qF \"\$key\" || exit 1
         done"
+}
+
+# A server that sends the address of a sign-in page and waits until it is told
+# that the user has signed in there.
+test_signin() {
+    local evils=() page="https://sso.test/login?state=SECRETSTATE" took start pid
+    cat >"$work/verify.sh" <<VERIFY
+#!/bin/sh
+printf '%s\n' 300 webauth "WEB_AUTH::$page" >"\$auth_pending_file"
+(while [ ! -e "$work/approve" ]; do sleep 0.2; done; echo 1 >"\$auth_control_file") >/dev/null 2>&1 &
+exit 2
+VERIFY
+    chmod +x "$work/verify.sh"
+    evil sso 1310 'push "redirect-gateway def1"' "auth-user-pass-verify $work/verify.sh via-file" "hand-window 300"
+    rm -f "$work/approve"
+    start=$(now_ms)
+    ip netns exec ovl-client "$bin/vpnctl" connect sso -u x --password-stdin >"$work/sso.out" 2>&1 <<<x &
+    pid=$!
+    check "browser sign-in: the address reaches the client" until_true 10 grep -qF "$page" "$work/sso.out"
+    check "  and the status" equal "$(ctl --json status | jq -r .sign_in_url)" "$page"
+    check "  nothing is protected yet" equal "$(web)" 10.80.1.2
+    # Longer than a connection may otherwise take.
+    sleep 65
+    check "  it waits for the user" equal "$(state)" connecting
+    touch "$work/approve"
+    check "  and connects after the sign-in" until_true 20 is state connected
+    check "  through the tunnel" bash -c "[[ \$(ip netns exec ovl-client curl -s -m 2 http://203.0.113.80/) == 10.66.* ]]"
+    check "  the page is no longer offered" equal "$(ctl --json status | jq -r .sign_in_url)" null
+    check "  the client ends well" wait "$pid"
+    check "  the address is not in any log" bash -c "
+        ! { cat '$work/daemon.log'; ip netns exec ovl-client '$bin/vpnctl' logs; } | grep -q SECRETSTATE"
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+
+    page="file:///etc/passwd"
+    sed -i "s|WEB_AUTH::[^\"]*|WEB_AUTH::$page|" "$work/verify.sh"
+    check "an address that is not a web page is refused" bash -c "
+        ! echo x | ip netns exec ovl-client '$bin/vpnctl' connect sso -u x --password-stdin 2>'$work/err'"
+    check "  with the reason" grep -q "not a plain web address" "$work/err"
+    check "  and nothing changed" clean
+    kill "${evils[@]}" 2>/dev/null
+}
+
+# What the user sets for a profile, and an HTTP proxy.
+test_options() {
+    local proxy
+    ip -n ovl-inet addr add 198.51.100.13/32 dev lo
+    ip netns exec ovl-inet python3 -I "$root/tests/lab/helpers/proxy.py" 198.51.100.13 3128 >"$work/proxy.log" 2>&1 &
+    proxy=$!
+    until_true 3 ip netns exec ovl-inet bash -c "ss -ltn | grep -q :3128"
+
+    check "settings: name server, MTU, protocol and TLS" ctl options split --dns 10.8.2.1 --mtu 1300 --tls13
+    check "  are shown" bash -c "ip netns exec ovl-client '$bin/vpnctl' options split | grep -q 10.8.2.1"
+    check "  connects with them" connect split
+    check "  the MTU is set" bash -c "ip -n ovl-client link show vpnsuite0 | grep -q 'mtu 1300'"
+    check "  the name server is in use" equal "$(ctl --json status | jq -r '.session.dns[]')" 10.8.2.1
+    check "  and the user is told that it gets all lookups" bash -c "ip netns exec ovl-client '$bin/vpnctl' status | grep -q 'all name lookups'"
+    check "  and reached through the tunnel" bash -c "ip netns exec ovl-client ip route get 10.8.2.1 | grep -q vpnsuite0"
+    check "  TLS 1.3 is used" bash -c "ip netns exec ovl-client '$bin/vpnctl' --json status | jq -e '.session.control_cipher | contains(\"TLSv1.3\")'"
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+    check "  and can be removed" bash -c "ip netns exec ovl-client '$bin/vpnctl' options split --reset &&
+        ip netns exec ovl-client '$bin/vpnctl' options split | grep -q 'No settings'"
+    check "a protocol the server does not offer fails" bash -c "
+        ip netns exec ovl-client '$bin/vpnctl' options full --proto tcp &&
+        ! echo test | ip netns exec ovl-client timeout 90 '$bin/vpnctl' connect full -u test --password-stdin"
+    ctl disconnect >/dev/null 2>&1
+    ctl options full --reset >/dev/null
+
+    check "a proxy needs TCP" bash -c "! ip netns exec ovl-client '$bin/vpnctl' options full --proxy 198.51.100.13:3128"
+    check "through an HTTP proxy" ctl options legacy --proxy 198.51.100.13:3128
+    check "  connects" connect legacy vpn vpn
+    check "  by way of the proxy" grep -q "CONNECT 198.51.100.11:443" "$work/proxy.log"
+    check "  traffic uses the tunnel" bash -c "[[ \$(ip netns exec ovl-client curl -s -m 2 http://203.0.113.80/) == 10.8.1.* ]]"
+    check "  no leaks" ctl leak-check
+    check "  others cannot use the way to the proxy" bash -c "
+        ! ip netns exec ovl-client curl -s -m 2 --noproxy '*' --interface eth0 http://198.51.100.13:3128/"
+    check "  pause" ctl pause
+    check "  resume" ctl resume
+    check "  still connected" until_true 10 is state connected
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+
+    # The same from the profile itself, by name.
+    echo "proxy.test 198.51.100.13" >"$lab_dir/records"
+    (cat "$lab_dir/profiles/legacy.ovpn"; echo "http-proxy proxy.test 3128") >"$work/proxied.ovpn"
+    check "a profile's own http-proxy" ctl import "$work/proxied.ovpn"
+    check "  connects through it, by its name" connect proxied vpn vpn
+    check "    with traffic in the tunnel" bash -c "[[ \$(ip netns exec ovl-client curl -s -m 2 http://203.0.113.80/) == 10.8.1.* ]]"
+    ctl disconnect >/dev/null
+    kill "$proxy"
+    wait "$proxy" 2>/dev/null
+    check "  without the proxy, it does not connect" bash -c "
+        ! echo vpn | ip netns exec ovl-client timeout 90 '$bin/vpnctl' connect proxied -u vpn --password-stdin"
+    check "  and nothing is left" clean
 }
 
 echo "== $group"

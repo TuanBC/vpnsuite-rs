@@ -193,8 +193,9 @@ int run(platform::Device &device)
     config.guiVersion = start["client"].asString();
     config.tunPersist = true; // also caches resolved server addresses
     config.info = true;
-    // Let the server ask for a one-time code while it signs us in (CR_TEXT).
-    config.ssoMethods = "crtext";
+    // Let the server ask for a one-time code while it signs us in (CR_TEXT), or
+    // send the address of a sign-in page (OPEN_URL, WEB_AUTH).
+    config.ssoMethods = "openurl,webauth,crtext";
     // Old servers compress, and then nothing would get through. Accept what they
     // send, but never compress our own data: its size would reveal its content.
     config.compressionMode = "asym";

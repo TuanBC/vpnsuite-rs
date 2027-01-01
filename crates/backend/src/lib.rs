@@ -27,6 +27,15 @@ pub enum BackendEvent {
         question: Challenge,
         cookie: Option<Secret>,
     },
+    /// The server wants the user to sign in on this web page. Its own words:
+    /// not yet checked.
+    OpenUrl {
+        url: Secret,
+    },
+    /// The server holds the sign-in until something happens elsewhere.
+    AuthPending {
+        timeout_secs: Option<u64>,
+    },
     /// About to contact this server. Waits for [`TunnelSession::ack`].
     Protect {
         id: u64,
