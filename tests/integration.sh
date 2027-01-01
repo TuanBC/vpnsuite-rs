@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end tests of vpn-daemon and vpnctl against real OpenVPN servers in the
 # network-namespace lab. Needs root. Build first:
-#   cargo build --release && cmake --build engine/build/engine
+#   cargo build --release && cargo build --release -p ovpn-engine --example connect
+#   cmake --build engine/build/engine
 #
 #   tests/integration.sh             every group, in parallel, each in its own lab
 #   tests/integration.sh GROUP...    some of: basics package pause network crash blocked filter attacks old ipv6 wireguard signin codes pkcs12 options routing
