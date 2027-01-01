@@ -920,6 +920,10 @@ async fn run(cli: Cli) -> Result<()> {
         Reply::Profiles(list) if list.is_empty() => println!("No profiles. Import one with `vpnctl import FILE`."),
         Reply::Profiles(list) => {
             for p in list {
+                if let Some(why) = &p.unreadable {
+                    println!("{}  {:<30} cannot be used: {why}", p.id, p.name);
+                    continue;
+                }
                 println!("{}  {:<30} {:<9}  {} {}", p.id, p.name, p.kind.label(), p.server, p.transport);
                 if let Some(text) = weak_security(p) {
                     println!("{:18}{text}", "");

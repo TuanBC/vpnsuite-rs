@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "remember": true,
+  "dormant": false,
+  "view": 1,
+  "graph_secs": 300,
+  "log_level": 2,
+  "theme": 2,
+  "pause_choice": 3,
+  "close_to_tray": false,
+  "notifications": true,
+  "connect_on_launch": false,
+  "last_profile": "0123456789abcdef"
+}

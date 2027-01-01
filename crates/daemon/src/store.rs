@@ -11,8 +11,18 @@ use vpnsuite_protocol::{Challenge, ProfileInfo, ProfileKind, ProfileOptions, Sig
 
 const MAX_PROFILES: usize = 200;
 
+/// The format of the files that this version writes. Raise it with every change
+/// to what is stored, new settings included: an older version must not use a
+/// profile while ignoring a part of it. Add a fixture of the old format to
+/// `testdata`. Version 0 is the format from before it had a version.
+const FORMAT: u32 = 1;
+const NEWER: &str = "made by a newer version of VPN Suite; update the program";
+const DAMAGED: &str = "the file is damaged";
+
 #[derive(Serialize, Deserialize)]
 struct Stored {
+    #[serde(default)]
+    version: u32,
     name: String,
     config: String,
     #[serde(default, skip_serializing_if = "ProfileOptions::is_default")]
@@ -72,6 +82,7 @@ fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
                 public_key: None,
                 sign_in_proxy: sign_in_proxy(profile),
                 sign_in_to: Some(sign_in_to(profile).into()),
+                unreadable: None,
                 options: ProfileOptions::default(),
                 static_challenge: profile
                     .static_challenge()
@@ -92,6 +103,7 @@ fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
             public_key: Some(config.public_key().into()),
             sign_in_proxy: None,
             sign_in_to: None,
+            unreadable: None,
             options: ProfileOptions::default(),
         },
     }
@@ -101,12 +113,19 @@ impl Store {
     pub fn open(dir: PathBuf) -> Result<Self> {
         crate::platform::make_private(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
         let mut store = Self { dir, known: Vec::new() };
-        let files = std::fs::read_dir(&store.dir)?.flatten();
-        let ids: Vec<String> = files.filter_map(|f| f.path().file_stem()?.to_str().map(str::to_owned)).collect();
-        for id in ids {
-            match store.load(&id) {
-                Ok((info, _)) => store.known.push(info),
-                Err(e) => eprintln!("skipping profile {id}: {e:#}"),
+        for file in std::fs::read_dir(&store.dir)?.flatten() {
+            let path = file.path();
+            let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            // Anything else is not a profile, such as what a crash left behind.
+            if store.path(id).is_ok_and(|profile| profile == path) {
+                let info = match store.load(id) {
+                    Ok((info, _)) => info,
+                    Err(e) => {
+                        eprintln!("cannot use profile {id}: {e:#}");
+                        store.unreadable(id, &format!("{e:#}"))
+                    }
+                };
+                store.known.push(info);
             }
         }
         store.sort();
@@ -125,10 +144,51 @@ impl Store {
         Ok(self.dir.join(format!("{id}.json")))
     }
 
-    pub fn load(&self, id: &str) -> Result<(ProfileInfo, Profile)> {
+    /// The file of a profile, if this version understands it.
+    fn read(&self, id: &str) -> Result<Stored> {
         let bytes = std::fs::read(self.path(id)?).context("no such profile")?;
-        let stored: Stored = serde_json::from_slice(&bytes)?;
-        let (profile, _) = Profile::parse(&stored.config)?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).ok().context(DAMAGED)?;
+        let version = value.get("version").map_or(Some(0), serde_json::Value::as_u64).context(DAMAGED)?;
+        if version > u64::from(FORMAT) {
+            bail!(NEWER);
+        }
+        // The parser's words could quote what is in the file.
+        serde_json::from_value(value).ok().context(DAMAGED)
+    }
+
+    /// Write a profile in the format of this version.
+    fn write(&self, id: &str, mut stored: Stored) -> Result<()> {
+        stored.version = FORMAT;
+        write_atomic(&self.path(id)?, &serde_json::to_vec(&stored)?, 0o600)?;
+        Ok(())
+    }
+
+    /// What is listed for a profile that cannot be used.
+    fn unreadable(&self, id: &str, why: &str) -> ProfileInfo {
+        let bytes = self.path(id).ok().and_then(|path| std::fs::read(path).ok()).unwrap_or_default();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let name = value["name"].as_str().and_then(|name| clean_name(name).ok());
+        ProfileInfo {
+            id: id.to_owned(),
+            name: name.unwrap_or_else(|| format!("Unreadable profile {id}")),
+            kind: ProfileKind::default(),
+            server: String::new(),
+            transport: String::new(),
+            needs_credentials: false,
+            needs_key_passphrase: false,
+            static_challenge: None,
+            weaknesses: Vec::new(),
+            options: ProfileOptions::default(),
+            public_key: None,
+            sign_in_proxy: None,
+            sign_in_to: None,
+            unreadable: Some(printable(why).into()),
+        }
+    }
+
+    pub fn load(&self, id: &str) -> Result<(ProfileInfo, Profile)> {
+        let stored = self.read(id)?;
+        let (profile, _) = Profile::parse(&stored.config).context("its configuration cannot be used")?;
         let mut info = info(id, &stored.name, &profile);
         info.options = stored.options;
         info.sign_in_proxy = with_options(&profile, &info.options);
@@ -139,11 +199,10 @@ impl Store {
     /// caller to apply them.
     pub fn set_options(&mut self, id: &str, options: ProfileOptions) -> Result<()> {
         options.check().map_err(anyhow::Error::msg)?;
-        let bytes = std::fs::read(self.path(id)?).context("no such profile")?;
-        let mut stored: Stored = serde_json::from_slice(&bytes)?;
+        let mut stored = self.read(id)?;
         suits(Profile::parse(&stored.config)?.0, &options)?;
         stored.options = options.clone();
-        write_atomic(&self.path(id)?, &serde_json::to_vec(&stored)?, 0o600)?;
+        self.write(id, stored)?;
         let (now, _) = self.load(id)?;
         if let Some(info) = self.known.iter_mut().find(|p| p.id == id) {
             *info = now;
@@ -171,8 +230,8 @@ impl Store {
             bail!("too many profiles");
         }
         let id = random_id()?;
-        let stored = Stored { name: name.to_owned(), config: profile.render(), options: ProfileOptions::default() };
-        write_atomic(&self.path(&id)?, &serde_json::to_vec(&stored)?, 0o600)?;
+        let (config, options) = (profile.render(), ProfileOptions::default());
+        self.write(&id, Stored { version: FORMAT, name: name.to_owned(), config, options })?;
         let info = info(&id, name, &profile);
         self.known.push(info.clone());
         self.sort();
@@ -183,13 +242,11 @@ impl Store {
     /// Put another configuration in a profile's place: the id, the name and the
     /// settings stay. The settings have to suit the new one.
     pub fn replace(&mut self, id: &str, config: &str) -> Result<(ProfileInfo, Vec<String>)> {
-        let path = self.path(id)?;
-        let bytes = std::fs::read(&path).context("no such profile")?;
-        let mut stored: Stored = serde_json::from_slice(&bytes)?;
+        let mut stored = self.read(id)?;
         let (profile, warnings) = Profile::parse(config)?;
         stored.config = profile.render();
         suits(profile, &stored.options).context("the profile's settings do not fit the new file; remove them first")?;
-        write_atomic(&path, &serde_json::to_vec(&stored)?, 0o600)?;
+        self.write(id, stored)?;
         let (info, _) = self.load(id)?;
         if let Some(known) = self.known.iter_mut().find(|p| p.id == id) {
             known.clone_from(&info);
@@ -204,11 +261,9 @@ impl Store {
         if self.known.iter().any(|p| p.name == name && p.id != id) {
             bail!("a profile named \"{name}\" already exists");
         }
-        let path = self.path(id)?;
-        let bytes = std::fs::read(&path).context("no such profile")?;
-        let mut stored: Stored = serde_json::from_slice(&bytes)?;
+        let mut stored = self.read(id)?;
         stored.name = name.clone();
-        write_atomic(&path, &serde_json::to_vec(&stored)?, 0o600)?;
+        self.write(id, stored)?;
         if let Some(info) = self.known.iter_mut().find(|p| p.id == id) {
             info.name = name;
         }
@@ -283,6 +338,96 @@ fn random_id() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What versions before this one wrote.
+    const FORMAT_0: &str = include_str!("../testdata/format-0/profile.json");
+    const FORMAT_1: &str = include_str!("../testdata/format-1/profile.json");
+    const ID: &str = "0123456789abcdef";
+
+    fn store_with(files: &[(&str, &str)]) -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        for (id, content) in files {
+            std::fs::write(dir.path().join(format!("{id}.json")), content).unwrap();
+        }
+        let store = Store::open(dir.path().to_owned()).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn stored_profiles_of_every_format_are_read_and_upgraded() {
+        for (format, text) in [FORMAT_0, FORMAT_1].into_iter().enumerate() {
+            let (dir, mut store) = store_with(&[(ID, text)]);
+            let (info, _) = store.load(ID).unwrap();
+            assert_eq!((info.name.as_str(), info.server.as_str()), ("work", "vpn.example.com:443"), "{format}");
+            assert_eq!((info.options.mtu, info.options.tls13, info.unreadable), (Some(1400), true, None));
+            store.rename(ID, "home").unwrap();
+            let written = std::fs::read_to_string(dir.path().join(format!("{ID}.json"))).unwrap();
+            let written: serde_json::Value = serde_json::from_str(&written).unwrap();
+            let before: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!((&written["version"], &written["name"]), (&FORMAT.into(), &"home".into()));
+            assert_eq!((&written["config"], &written["options"]), (&before["config"], &before["options"]));
+        }
+    }
+
+    #[test]
+    fn a_profile_can_still_be_read_after_a_downgrade() {
+        /// As before the files had a version.
+        #[derive(Deserialize)]
+        struct Before {
+            name: String,
+            config: String,
+            #[serde(default)]
+            options: ProfileOptions,
+        }
+        let (dir, mut store) = store_with(&[]);
+        let (p, _) = store.import("a", "client\nremote h\n").unwrap();
+        let written = std::fs::read(dir.path().join(format!("{}.json", p.id))).unwrap();
+        let before: Before = serde_json::from_slice(&written).unwrap();
+        assert_eq!((before.name.as_str(), before.options), ("a", ProfileOptions::default()));
+        assert!(OpenVpnProfile::parse(&before.config).is_ok());
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_listed_and_left_alone() {
+        let newer = FORMAT_1.replace(r#""version":1"#, r#""version":2,"new":true"#);
+        assert_ne!(newer, FORMAT_1);
+        let unparsable = r#"{"version":1,"name":"broken","config":"nonsense"}"#;
+        let files = [
+            ("1111111111111111", newer.as_str()),
+            ("2222222222222222", "{\"name\":\"half"),
+            ("3333333333333333", unparsable),
+        ];
+        let (dir, mut store) = store_with(&files);
+        let on_disk = |id: &str| std::fs::read_to_string(dir.path().join(format!("{id}.json"))).unwrap();
+        let list = store.list();
+        let seen: Vec<(&str, &str)> =
+            list.iter().map(|p| (p.name.as_str(), p.unreadable.as_deref().unwrap())).collect();
+        assert_eq!(seen[0].0, "broken");
+        assert!(seen[0].1.starts_with("its configuration cannot be used"), "{seen:?}");
+        assert_eq!(seen[1], ("Unreadable profile 2222222222222222", DAMAGED));
+        assert_eq!(seen[2], ("work", NEWER));
+        for (id, content) in &files[..2] {
+            assert!(store.load(id).is_err());
+            assert!(store.rename(id, "x").is_err() && store.set_options(id, ProfileOptions::default()).is_err());
+            assert!(store.replace(id, "client\nremote h\n").is_err());
+            assert_eq!(&on_disk(id), content, "{id}");
+        }
+        assert!(store.import("work", "client\nremote h\n").is_err(), "the name is taken");
+        // A new file repairs a configuration that is no longer accepted.
+        store.replace("3333333333333333", "client\nremote h\n").unwrap();
+        assert_eq!(store.info("3333333333333333").unwrap().unreadable, None);
+        // Only the user removes a profile.
+        for (id, _) in files {
+            store.remove(id).unwrap();
+        }
+        assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn other_files_are_not_profiles() {
+        let (_dir, store) = store_with(&[("notes", "{}"), ("0123456789abcde", "{}")]);
+        assert!(store.list().is_empty());
+    }
 
     #[test]
     fn a_replaced_profile_keeps_its_id_name_and_settings() {

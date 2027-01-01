@@ -97,7 +97,10 @@ fn row(p: &ProfileInfo) -> ProfileRow {
         kind: p.kind.label().into(),
         proxy: p.sign_in_proxy.as_deref().unwrap_or_default().into(),
         public_key: p.public_key.as_deref().unwrap_or_default().into(),
-        server: format!("{} · {}", p.server, p.transport).into(),
+        server: match &p.unreadable {
+            Some(why) => format!("Cannot be used: {why}").into(),
+            None => format!("{} · {}", p.server, p.transport).into(),
+        },
         needs_credentials: p.needs_credentials,
         needs_passphrase: p.needs_key_passphrase,
         weakness: caution(p).into(),

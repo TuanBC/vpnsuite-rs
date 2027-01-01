@@ -30,6 +30,13 @@ own computer. The files are not signed, so Windows warns about an unknown publis
 The end-to-end test downloads OpenVPN and QEMU from their projects' sites: while one of them cannot be reached, nothing
 is published.
 
+## Stored data
+
+Profiles, the crash journal and the app's settings have a format number (`FORMAT` in `store.rs`, `journal.rs` and
+`settings.rs`). Any change to what one of them stores, a new profile setting included, raises it, so that an older
+version does not use data while ignoring a part of it. The `testdata/format-N` directory next to each crate holds an
+example of every format ever released; keep them all, and add one with a new number. The tests read each one.
+
 ## Make a release
 
 While working, write what changes for users under **Unreleased** in `CHANGELOG.md`, security fixes under **Security**.
