@@ -41,7 +41,7 @@ commit changes
 check "notes of a release candidate come from Unreleased" bash -c 'scripts/release-notes.sh 9.9.9-rc.1 | grep -q "A hole is closed"'
 check "  marked as a security fix" bash -c 'scripts/release-notes.sh 9.9.9-rc.1 | grep -qx "### Security"'
 check "  with how to install" bash -c 'scripts/release-notes.sh 9.9.9-rc.1 | grep -q "sha256sum --ignore-missing"'
-check "  and what the portable version gives up" bash -c 'scripts/release-notes.sh 9.9.9-rc.1 | grep -q "keeps administrator rights"'
+check "  and no portable version on offer" bash -c '! scripts/release-notes.sh 9.9.9-rc.1 | grep -qi "portable"'
 check "  and not the older changes" bash -c '! scripts/release-notes.sh 9.9.9-rc.1 | grep -q "Old\."'
 check "a release without its own section has no notes" fails scripts/release-notes.sh 9.9.9
 check "preparing a release candidate" scripts/release.sh prepare 9.9.9-rc.1
@@ -218,6 +218,18 @@ release_is_gated() {
              END { exit !asked || !published || asked > published || skippable }' <<<"$job"
 }
 check "a release waits in its environment and asks for the CI first" release_is_gated
+
+# The Windows portable version is built and tried, but not published: publishing takes
+# what the package uploads, and that is not where the ZIP goes.
+portable_stays_out() {
+    grep -qx 'portable_out=dist/windows-portable .*' "$root/scripts/package-windows.sh" &&
+        grep -qF -- '-cf "$name-portable.zip"' "$root/scripts/package-windows.sh" &&
+        grep -qF '(cd "$portable_out" && ' "$root/scripts/package-windows.sh" &&
+        grep -qF 'tests/windows-portable.ps1 (Get-ChildItem dist/windows-portable/' "$root/.github/workflows/package.yml" &&
+        ! grep -E '^ +path: .*(portable|dist/?$)' "$root/.github/workflows/package.yml" &&
+        ! grep -i portable "$root"/.github/workflows/{release,nightly,attest}.yml
+}
+check "the portable version is tried but not published" portable_stays_out
 
 # A name made without all the versions would let an engine be reused that other tools built.
 mkdir "$work/tools"

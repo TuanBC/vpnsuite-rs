@@ -4,13 +4,13 @@ Problems are covered in [TROUBLESHOOTING.md](TROUBLESHOOTING.md), what is stored
 and exactly what traffic each state lets through in [SECURITY_MODEL.md](SECURITY_MODEL.md).
 
 **Status:** Linux works (tested on Ubuntu 24.04). Windows is experimental: the automatic tests install it on a real Windows
-and connect it to OpenVPN and WireGuard test servers, with split tunnels over IPv4 only. Full tunnels, IPv6, the portable
-version with a server and anybody's own computer have not been tried there.
+and connect it to OpenVPN and WireGuard test servers, with split tunnels over IPv4 only. Full tunnels, IPv6 and anybody's
+own computer have not been tried there.
 
 ## Download and check
 
 Files are on the project's **Releases** page. Releases and nightly builds contain the Linux `.deb` with `SHA256SUMS`, the
-Windows installer and portable ZIP with `SHA256SUMS-windows`, and the SBOMs (the list of what is inside). You can also build
+Windows installer with `SHA256SUMS-windows`, and the SBOMs (the list of what is inside). You can also build
 them yourself, see [README](../README.md#build).
 
 Download the checksum file next to the program and compare:
@@ -85,6 +85,9 @@ To let one more person in, run `net localgroup vpnsuite NAME /add` as administra
 `vpnctl.exe` is in `C:\Program Files\VPN Suite`, which the setup adds to the `PATH`.
 
 ### Portable version
+
+It is no longer published, because of what the list below says. This is for a copy from an earlier build, or one you
+built yourself; use the installer where you can.
 
 Unpack the whole ZIP, then double-click **Start VPN Suite.cmd** and allow administrator rights. Closing the window called
 "VPN Suite" disconnects and ends it. Compared with the installer:

@@ -17,9 +17,11 @@ Both contain:
 | `vpnsuite_<version>_arm64.deb` | Ubuntu 24.04 on 64-bit ARM (experimental) |
 | `vpnsuite-<version>-1.fc43.x86_64.rpm` | Fedora 43 (experimental) |
 | `vpnsuite-<version>-setup.exe` | Windows installer, 64-bit (experimental) |
-| `vpnsuite-<version>-portable.zip` | Windows without installing, 64-bit (experimental) |
 | `vpnsuite_<version>.cdx.json`, `…-arm64.cdx.json`, `…-fedora.cdx.json`, `vpnsuite-<version>-windows.cdx.json` | SBOMs: what is inside, including the C libraries and drivers |
 | `SHA256SUMS`, `SHA256SUMS-arm64`, `SHA256SUMS-fedora`, `SHA256SUMS-windows` | Checksums of the files of each system |
+
+A Windows portable ZIP is built and tried by the CI, but not published: in it, the engine that talks to VPN servers
+and the app keep administrator rights.
 
 For a release candidate `0.2.0-rc.1`, the Linux names say `0.2.0.rc.1` and the Windows names `0.2.0-rc.1`.
 
@@ -78,8 +80,9 @@ gh release create v0.2.0 --verify-tag --draft --notes-file notes.md dist/release
 
 Look at the draft on GitHub, then publish it there. The Windows files are built by `scripts/package-windows.sh`, only on
 Windows, into `dist/release-windows`: programs cross-compiled on Linux crashed there. To publish them too, run
-`tests/windows-package.ps1` and `tests/windows-portable.ps1` there, copy the folder to the Linux computer, scan its SBOM
-with `scripts/security-scan.sh sbom`, and add the files to the draft before you publish it.
+`tests/windows-package.ps1` there, copy the folder to the Linux computer, scan its SBOM with
+`scripts/security-scan.sh sbom`, and add the files to the draft before you publish it. The portable ZIP that the script
+leaves in `dist/windows-portable` is not for publishing.
 
 ## Provenance and SBOM attestations
 

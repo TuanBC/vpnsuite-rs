@@ -52,7 +52,7 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   as the Windows installer does, and says so.
 - Linux package (`.deb`), tested as a sandboxed systemd service. It needs `nftables`. An upgrade does not restart a service
   that is protecting traffic. `vpn-daemon --recover` puts the network back if the service is gone.
-- Windows installer and portable version, experimental: the CI connects the installed version to OpenVPN and WireGuard
+- Windows installer, experimental: the CI connects the installed version to OpenVPN and WireGuard
   test servers with split tunnels over IPv4; full tunnels and IPv6 have not been tried there.
 - `vpnctl` is on the `PATH` on Windows.
 - Network changes are noticed at once, as the system reports them, and not only every two seconds: DNS settings that
@@ -107,8 +107,9 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - Profiles are parsed and rebuilt from an allowlist, and commands in them are never run.
 - The part that talks to OpenVPN servers, and user-space WireGuard, run without privileges on Linux. In the installed
   Windows version it has almost no rights.
-- The Windows **portable** version is the exception: there the OpenVPN engine keeps administrator rights, so a flaw in
-  it that a server can use would give the server those rights. Use the installer if you can.
+- The Windows portable ZIP is no longer published: there the OpenVPN engine and the app keep administrator rights, so
+  a flaw in either could give a server or profile those rights. Replace a copy from an earlier nightly build with the
+  installer.
 - A connection that is lost holds traffic back instead of leaking it, also while connecting again.
 - A saved password is sent only to the servers, certificate authority and HTTP proxy that it was typed for. When
   another user of the VPN service replaces a shared profile or changes its proxy, the app asks again and shows where the

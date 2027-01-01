@@ -48,7 +48,7 @@ If a target will be missed, the reporter is told. Please keep the report private
 
 | Attacker | Defence |
 | :--- | :--- |
-| Malicious VPN server | The OpenVPN engine and user-space WireGuard give up their privileges before they read input (the Windows portable version is the exception, see below). Addresses, routes and domains from the server are parsed strictly by the daemon |
+| Malicious VPN server | The OpenVPN engine and user-space WireGuard give up their privileges before they read input (the Windows portable version, which is not published, is the exception: see below). Addresses, routes and domains from the server are parsed strictly by the daemon |
 | Malicious profile | Profiles are parsed and rebuilt from an allowlist. Commands in them (`up`, `PostUp`, plugins) are never run |
 | Other users of the computer | Only root and members of the `vpnsuite` group can reach the daemon. Its files are readable by root only |
 | Someone on the network | A lost connection holds traffic instead of leaking it. IPv6 is blocked if the VPN cannot carry it. A packet filter holds what routes cannot |
@@ -134,8 +134,9 @@ computer.
 - On Windows, traffic forwarded for virtual machines is held by the routes only, so a more specific route can take it
   past the tunnel.
 
-In the installed Windows version the engine runs with almost no rights. The portable version leaves it administrator rights:
-use the installer where the VPN server is not fully trusted.
+In the installed Windows version the engine runs with almost no rights. The portable version, which earlier nightly builds
+contained and which is no longer published, leaves it and the app administrator rights: replace such a copy with the
+installer.
 
 What each state lets through, per platform: [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md). What the program stores and
 sends: [PRIVACY.md](PRIVACY.md).
