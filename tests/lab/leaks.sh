@@ -129,6 +129,15 @@ plant() { # GATEWAY DEVICE
 }
 unplant() { client ip route del 203.0.113.66/32; }
 
+# The other leak that the local network invites: name lookups to its router.
+plant_dns() {
+    local end=$((SECONDS + 1 + patience))
+    while ((SECONDS < end)); do
+        client nft insert rule inet vpnsuite leaks udp dport 53 accept || return 1
+        sleep 0.05
+    done
+}
+
 test_leaks() {
     leak_start
     leaks_connect
@@ -348,6 +357,11 @@ leaks_planted() {
     check "planted" plant 10.80.2.1 eth1
     step "clean up" open --rounds 0
     unplant
+    ctl disconnect >/dev/null
+    connect full
+    step "name lookups let out to the router" "$HELD" --planted "to 10.80.2.1 port 53 "
+    check "planted" plant_dns
+    step "clean up" open --rounds 0
     ctl disconnect >/dev/null
     connect full
     step "the packet filter removed" "$HELD" --planted "to 198.51.100.10 port 9999"

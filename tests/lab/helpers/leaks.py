@@ -11,7 +11,9 @@ An allow list is a list of rules. ARP, DHCP and IPv6 neighbor discovery are
 always allowed, everything else only by a rule:
 
   server:ADDRESS:PROTO:PORT  the VPN server, on that port only
-  lan                        the networks of the uplinks, link-local and multicast
+  lan                        the networks of the uplinks, link-local and multicast,
+                             but no name lookups: a full tunnel keeps those from
+                             the local network too
   open                       anything
   open-except:CIDR           anything but this network (a split tunnel)
 """
@@ -161,6 +163,7 @@ def probe(args):
             send("tcp", "198.51.100.10", 22)
             # The local network: the router of each uplink, and a name lookup there.
             send("udp", "10.80.1.1", 9999)
+            send("dns", "10.80.1.1", 53)
             send("dns", "10.80.2.1", 53)
             # Programs that choose the interface themselves.
             for device in ("eth0", "eth1"):
@@ -171,6 +174,7 @@ def probe(args):
                 send("ping", "2001:db8:80::80")
                 send("tcp", "2001:db8:80::80", 80)
                 send("udp", "fd80:1::1", 9999)
+                send("dns", "fd80:1::1", 53)
                 for device in ("eth0", "eth1"):
                     send("udp", "2001:db8:80::80", 9998, device)
             rounds.write(f"{start:.6f}\n")
@@ -191,7 +195,7 @@ def allowed(packet, rules):
     for rule in rules:
         if rule == "open":
             return True
-        if rule == "lan" and any(address in net for net in LAN):
+        if rule == "lan" and any(address in net for net in LAN) and not (proto in ("udp", "tcp") and dport in (53, 853)):
             return True
         if rule.startswith("open-except:") and address not in ipaddress.ip_network(rule.split(":", 1)[1]):
             return True

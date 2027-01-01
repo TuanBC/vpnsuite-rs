@@ -61,7 +61,13 @@ impl<B: Backend> NetManager<B> {
             if *dev == self.dev {
                 continue;
             }
-            let way = self.egress(route.dest.network())?;
+            let address = route.dest.network();
+            // A route of the server's to a part of it wins there, as meant.
+            let inside = |r: &Route| r.dest.prefix_len() > route.dest.prefix_len() && r.dest.contains(&address);
+            if self.journal.entries.tunnel.iter().any(inside) {
+                continue;
+            }
+            let way = self.egress(address)?;
             if way != Some(Egress::Dev(dev.clone())) {
                 astray.push((route.dest, dev.clone(), way));
             }

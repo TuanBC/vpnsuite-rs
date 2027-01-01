@@ -122,8 +122,14 @@ impl Backend for Fake {
         }
         Ok(vec!["198.51.100.9".parse()?])
     }
-    fn egress(&self, _: IpAddr) -> Result<Egress> {
-        unimplemented!()
+    fn egress(&self, ip: IpAddr) -> Result<Egress> {
+        // As the system chooses: the longest prefix, then the lowest metric.
+        let w = self.0.lock().unwrap();
+        let routes = w.routes.iter().filter(|r| r.dest.contains(&ip));
+        Ok(match routes.max_by_key(|r| (r.dest.prefix_len(), std::cmp::Reverse(r.metric))) {
+            Some(route) if !route.unreachable => Egress::Dev(route.dev.clone()),
+            _ => Egress::Unreachable,
+        })
     }
     fn kill(&mut self, p: &ProcessRef) -> Result<()> {
         self.0.lock().unwrap().killed.push(p.pid);
@@ -1040,4 +1046,21 @@ fn tunnel_routes_name_the_gateway_of_their_family_where_the_system_needs_one() {
         let wanted = if route.dest.addr().is_ipv4() { "10.8.0.1" } else { "fd00::1" };
         assert_eq!(route.gateway, Some(ip(wanted)), "{}", route.dest);
     }
+}
+
+#[test]
+fn an_excluded_network_is_astray_only_when_it_does_not_go_outside() {
+    let s = Setup::new();
+    let mut m = s.manager();
+    m.activate(&full()).unwrap();
+    assert_eq!(m.excluded_astray().unwrap(), []);
+    let excluded: IpNet = "192.0.2.0/24".parse().unwrap();
+    s.fake.0.lock().unwrap().routes.retain(|r| r.dest != excluded);
+    assert_eq!(m.excluded_astray().unwrap(), [(excluded, "eth0".to_owned(), None)]);
+
+    // The server's own route to a part of it wins there, which is as it should be.
+    let mut config = full();
+    config.routes.push("192.0.2.0/26".parse().unwrap());
+    m.activate(&config).unwrap();
+    assert_eq!(m.excluded_astray().unwrap(), []);
 }

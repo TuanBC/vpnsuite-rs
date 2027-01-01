@@ -30,7 +30,8 @@ normal network.
 
 The group `leaks` captures every packet that leaves the client, on both of its uplinks, through these changes of state, and
 fails on one that the step does not allow. Where traffic is held, the allow list is the VPN server's address and port, what
-the link itself needs (ARP, DHCP, IPv6 neighbor discovery) and, unless the profile blocks it, the local network. It also
+the link itself needs (ARP, DHCP, IPv6 neighbor discovery) and, unless the profile blocks it, the local network, though
+no name lookups there. It also
 plants leaks of its own and fails if it does not catch them. It records these as known to be open today, and fails when one of them no longer
 is: connecting for the first time and between the attempts of it, after a reboot, and after the service was stopped or
 started again.
