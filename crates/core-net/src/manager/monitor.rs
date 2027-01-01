@@ -27,12 +27,14 @@ impl<B: Backend> NetManager<B> {
             // A new address on the same interface and gateway, as after a new DHCP
             // lease: a connection made from the old one is dead once that is gone.
             // An address that stays, as an older temporary IPv6 one does, is none.
-            if let Some(source) = self.backend.source_address(ip)
-                && let Some(old) = self.sources.insert(ip, source)
-                && old != source
-                && !self.backend.has_address(old)
-            {
-                self.moved = true;
+            // The address the connection was made from stays on record until then,
+            // also while another one is preferred.
+            if let Some(source) = self.backend.source_address(ip) {
+                let used = *self.sources.entry(ip).or_insert(source);
+                if used != source && !self.backend.has_address(used) {
+                    self.sources.insert(ip, source);
+                    self.moved = true;
+                }
             }
         }
         // Another network can look just like the one before, with the same

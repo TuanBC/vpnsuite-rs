@@ -17,6 +17,8 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 
 soak_round=0
+soak_pass=0
+soak_slot=0
 guard_web=0
 servers=(198.51.100.10 198.51.100.11)
 
@@ -179,7 +181,7 @@ server_loss() { # PROFILE
     guard
     "$lab" stop-server "$server" >/dev/null 2>&1
     must "server loss is noticed" until_true 45 is state reconnecting
-    if ((soak_round % 2)); then
+    if (((soak_pass + soak_slot) % 2)); then
         # Only Pause opens direct access, also now. Watched again after resuming.
         unguard "server lost"
         must "  pause while reconnecting" ctl pause
@@ -292,7 +294,12 @@ test_soak() {
 
     while ((SECONDS < end && failed < 10)); do
         soak_round=$((soak_round + 1))
-        profile="${profiles[$((soak_round % ${#profiles[@]}))]}"
+        # What happens in a round follows from the pass through the profiles and
+        # the place in it, so that every profile gets every kind of trouble. By
+        # the round number alone, some would only ever get one.
+        soak_pass=$(((soak_round - 1) / ${#profiles[@]}))
+        soak_slot=$(((soak_round - 1) % ${#profiles[@]}))
+        profile="${profiles[$soak_slot]}"
         profile_settings "$profile"
 
         churn "$profile"
@@ -306,13 +313,13 @@ test_soak() {
         pause_resume 10
         other_clients
         server_loss "$profile"
-        network_change $((soak_round % 4))
-        ((soak_round % 3)) || lost_while_paused "$profile"
+        network_change $(((soak_pass + soak_slot) % 4))
+        (((soak_pass + soak_slot) % 3)) || lost_while_paused "$profile"
         pause_resume 3
         like_first "$profile"
         rss=0
         [[ -z "$engine_rss" || ! -e "/proc/$engine_rss" ]] || rss=$(($(rss_of "$engine_rss") - start_rss))
-        [[ "$profile" == wg ]] || ((soak_round % 4)) || crash_and_reconnect "$profile"
+        [[ "$profile" == wg ]] || (((soak_pass + soak_slot) % 4)) || crash_and_reconnect "$profile"
         must "$profile: disconnect" ctl disconnect
         must "  restores everything" until_true 5 restored
         must "  direct again" until_true 3 is_direct

@@ -672,7 +672,11 @@ fn a_new_address_in_place_of_the_old_counts_as_moved() {
     // Preferred from now on, but the old address is still there.
     set("10.0.0.3", &[]);
     assert_eq!(m.check_network().unwrap(), NetworkChange::None);
+    // It is the one the connection was made from that counts, also when it goes
+    // only after another one has been preferred for a while.
     set("10.0.0.4", &["10.0.0.3"]);
+    assert_eq!(m.check_network().unwrap(), NetworkChange::None);
+    set("10.0.0.4", &["10.0.0.3", "10.0.0.9"]);
     assert_eq!(m.check_network().unwrap(), NetworkChange::Moved);
     assert_eq!(m.check_network().unwrap(), NetworkChange::None);
     // A new session starts from nothing.
