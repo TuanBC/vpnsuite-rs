@@ -147,7 +147,7 @@ The journal contains the addresses of VPN servers and your DNS settings. Remove 
 | Message | Reason, and what you can do |
 | :--- | :--- |
 | `socks-proxy is not supported` | SOCKS proxies are not supported |
-| `only an HTTP proxy that needs no sign-in is supported` | Proxy passwords are not supported. If the proxy needs none, write only `http-proxy HOST PORT` |
+| `write an HTTP proxy as "http-proxy HOST PORT" ...` | The line names a password file or something unknown. For a proxy that needs a sign-in write `http-proxy HOST PORT auto`; you are asked for the name and password |
 | `static-key profiles are not supported` | The profile uses `secret`. Ask for a certificate-based one |
 | `bridged (tap) profiles are not supported` | Ask for a routed (`tun`) profile |
 | `this profile uses "fragment"` | OpenVPN 3 has no `fragment`; it has to be removed on the server too |
@@ -180,6 +180,8 @@ in Windows Credential Manager a generic credential named after the profile's ide
 The packet filter refuses what would go around the tunnel. `vpnctl status` and `vpnctl leak-check` name routes that lead
 past it.
 
+- **Nothing on the local network answers:** the profile may block it. `vpnctl options NAME` shows "Local net blocked";
+  `vpnctl options NAME --local-network allow` undoes that, from the next connect.
 - **Names do not resolve in a full tunnel** and the status says the VPN sent no name server: servers on your local network,
   such as your router, are refused. Add `dhcp-option DNS <address>` (OpenVPN) or `DNS = <address>` (WireGuard) to the
   profile and import it again.

@@ -970,6 +970,7 @@ dependencies = [
  "vpnsuite-core-net",
  "windows-sys 0.61.2",
  "wireguard-control",
+ "x25519-dalek",
  "zeroize",
 ]
 

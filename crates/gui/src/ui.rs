@@ -14,8 +14,8 @@ use std::time::Instant;
 use vpnsuite_protocol::redact::Redactor;
 use vpnsuite_protocol::time::{iso8601, time_of_day};
 use vpnsuite_protocol::{
-    Challenge, Command, Credentials, Egress, Event, Ipv6Mode, LeakReport, LogLine, MAX_PAUSE_SECS, ProfileInfo, Sample,
-    Secret, State, Status, web_host,
+    Challenge, Command, Credentials, Egress, Event, Ipv6Mode, LeakReport, LogLine, MAX_PAUSE_SECS, ProfileInfo,
+    ProfileOptions, Sample, Secret, State, Status, Transport, web_host,
 };
 
 const MAX_LOGS: usize = 5000;
@@ -86,6 +86,8 @@ fn row(p: &ProfileInfo) -> ProfileRow {
         id: p.id.as_str().into(),
         name: p.name.as_str().into(),
         kind: p.kind.label().into(),
+        proxy: p.sign_in_proxy.as_deref().unwrap_or_default().into(),
+        public_key: p.public_key.as_deref().unwrap_or_default().into(),
         server: format!("{} · {}", p.server, p.transport).into(),
         needs_credentials: p.needs_credentials,
         needs_passphrase: p.needs_key_passphrase,
@@ -316,6 +318,7 @@ impl Ui {
                 }
             }
             ToUi::Unavailable { title, message } => {
+                self.state().set_editing(false);
                 self.state().set_service_available(false);
                 self.state().set_service_title(title.into());
                 self.state().set_service_message(message.into());
@@ -370,6 +373,14 @@ impl Ui {
                 state.set_leak_report(report.into());
                 state.set_leak_bad(bad);
             }
+            ToUi::OptionsSaved(result) => {
+                let state = self.state();
+                state.set_option_saving(false);
+                match result {
+                    Ok(()) => state.set_editing(false),
+                    Err(e) => state.set_option_error(e.into()),
+                }
+            }
             ToUi::TrayHost(found) => {
                 self.tray_host = found;
                 if found && self.tray.is_none() {
@@ -405,11 +416,16 @@ impl Ui {
         if !known.username.is_empty() || asking == Asking::SignIn {
             state.set_username(known.username.as_str().into());
         }
-        if asking == Asking::SignIn && (!known.password.0.is_empty() || !known.key_passphrase.0.is_empty()) {
+        if !known.proxy_username.is_empty() || asking == Asking::SignIn {
+            state.set_proxy_username(known.proxy_username.as_str().into());
+        }
+        let secrets = [&known.password, &known.key_passphrase, &known.proxy_password];
+        if asking == Asking::SignIn && secrets.iter().any(|s| !s.0.is_empty()) {
             state.set_remember(true); // it came from the keychain
         }
         state.set_password(known.password.0.as_str().into());
         state.set_passphrase(known.key_passphrase.0.as_str().into());
+        state.set_proxy_password(known.proxy_password.0.as_str().into());
         state.set_asking_error(error.into());
         state.set_asking_code(question.is_some());
         state.set_code(SharedString::new());
@@ -441,6 +457,71 @@ impl Ui {
                 self.state().set_asking(false);
             }
             _ => {}
+        }
+    }
+
+    /// Open the page for a profile's settings; with no id, for the profile in use.
+    fn edit_options(&mut self, id: &str) {
+        let id = if id.is_empty() { self.status.profile_id.clone() } else { Some(id.to_owned()) };
+        let Some(profile) = self.profiles.iter().find(|p| Some(&p.id) == id.as_ref()) else { return };
+        let o = &profile.options;
+        let state = self.state();
+        state.set_editing_for(row(profile));
+        let dns: Vec<_> = o.dns.iter().map(ToString::to_string).collect();
+        state.set_option_dns(dns.join(", ").into());
+        state.set_option_mtu(o.mtu.map(|m| m.to_string()).unwrap_or_default().into());
+        state.set_option_protocol(match o.transport {
+            None => 0,
+            Some(Transport::Udp) => 1,
+            Some(Transport::Tcp) => 2,
+        });
+        state.set_option_server(o.server.as_deref().unwrap_or_default().into());
+        state.set_option_tls13(o.tls13);
+        state.set_option_proxy(o.proxy.as_deref().unwrap_or_default().into());
+        state.set_option_proxy_sign_in(o.proxy_sign_in);
+        state.set_option_keep_trying(o.keep_trying);
+        state.set_option_block_local(o.block_local_network);
+        state.set_option_error(SharedString::new());
+        state.set_option_saving(false);
+        state.set_editing(true);
+    }
+
+    /// What the page says, or what is wrong with it.
+    fn entered_options(&self) -> Result<ProfileOptions, String> {
+        let state = self.state();
+        let text = |t: SharedString| Some(t.trim().to_owned()).filter(|t| !t.is_empty());
+        let dns = state.get_option_dns();
+        let dns = dns.split([',', ' ', ';']).filter(|s| !s.is_empty());
+        let dns = dns.map(|s| s.parse().map_err(|_| format!("\"{s}\" is not an IP address")));
+        let mtu = text(state.get_option_mtu()).map(|m| m.parse().map_err(|_| "The MTU must be a number".to_owned()));
+        let options = ProfileOptions {
+            dns: dns.collect::<Result<_, _>>()?,
+            mtu: mtu.transpose()?,
+            transport: match state.get_option_protocol() {
+                1 => Some(Transport::Udp),
+                2 => Some(Transport::Tcp),
+                _ => None,
+            },
+            server: text(state.get_option_server()),
+            tls13: state.get_option_tls13(),
+            proxy: text(state.get_option_proxy()),
+            proxy_sign_in: state.get_option_proxy_sign_in(),
+            keep_trying: state.get_option_keep_trying(),
+            block_local_network: state.get_option_block_local(),
+        };
+        options.check().map_err(link::capitalize)?;
+        Ok(options)
+    }
+
+    fn save_options(&mut self, options: Result<ProfileOptions, String>) {
+        let profile_id = self.state().get_editing_for().id.to_string();
+        match options {
+            Ok(options) => {
+                self.state().set_option_error(SharedString::new());
+                self.state().set_option_saving(true);
+                self.request(ToLink::SetOptions { profile_id, options });
+            }
+            Err(e) => self.state().set_option_error(e.into()),
         }
     }
 
@@ -569,7 +650,11 @@ impl Ui {
 
     fn show_details(&self) {
         let handshake = self.samples.back().and_then(|s| s.last_handshake_secs);
-        let rows = details(&self.status, handshake);
+        let mut rows = details(&self.status, handshake);
+        let key = self.profiles.iter().find(|p| Some(&p.id) == self.status.profile_id.as_ref());
+        if let Some(key) = key.and_then(|p| p.public_key.as_deref()).filter(|_| !rows.is_empty()) {
+            rows.push(DetailRow { label: "Public key".into(), value: key.into() });
+        }
         let state = self.state();
         // Replacing the model would scroll the view back to the top.
         let shown = state.get_details();
@@ -708,6 +793,15 @@ pub fn wire(window: &AppWindow) {
             }
         });
     });
+    state.on_edit_options(|id| act(|ui| ui.edit_options(&id)));
+    state.on_save_options(|| {
+        act(|ui| {
+            let options = ui.entered_options();
+            ui.save_options(options);
+        });
+    });
+    state.on_reset_options(|| act(|ui| ui.save_options(Ok(ProfileOptions::default()))));
+    state.on_close_options(|| act(|ui| ui.state().set_editing(false)));
     state.on_submit_credentials(|| {
         with_ui(|ui| {
             let window = ui.window.clone_strong(); // so `ui` stays free to change
@@ -721,6 +815,8 @@ pub fn wire(window: &AppWindow) {
                     username: state.get_username().into(),
                     password: Secret(state.get_password().into()),
                     key_passphrase: Secret(state.get_passphrase().into()),
+                    proxy_username: state.get_proxy_username().into(),
+                    proxy_password: Secret(state.get_proxy_password().into()),
                     response: code,
                     ..Default::default()
                 };
@@ -735,6 +831,7 @@ pub fn wire(window: &AppWindow) {
             ui.asking = Asking::SignIn;
             state.set_password(SharedString::new());
             state.set_passphrase(SharedString::new());
+            state.set_proxy_password(SharedString::new());
             state.set_code(SharedString::new());
             state.set_asking(false);
             if ui.settings.remember != state.get_remember() {
@@ -755,6 +852,7 @@ pub fn wire(window: &AppWindow) {
             let state = ui.state();
             state.set_password(SharedString::new());
             state.set_passphrase(SharedString::new());
+            state.set_proxy_password(SharedString::new());
             state.set_code(SharedString::new());
             state.set_asking(false);
         });
@@ -784,6 +882,7 @@ pub fn wire(window: &AppWindow) {
     state.on_pause_custom(|text| act(|ui| ui.pause_custom(&text)));
     state.on_resume(|| act(|ui| ui.send(Command::Resume)));
     state.on_import(|| act(|ui| ui.request(ToLink::Import(vec![]))));
+    state.on_replace(|p| act(|ui| ui.request(ToLink::Replace(p.id.to_string()))));
     // The saved sign-in goes once the service reports the profile gone.
     state.on_remove(|p| act(|ui| ui.send(Command::RemoveProfile { profile_id: p.id.to_string() })));
     state.on_rename(|p, name| {

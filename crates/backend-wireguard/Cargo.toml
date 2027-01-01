@@ -18,6 +18,8 @@ anyhow.workspace = true
 base64.workspace = true
 ipnet.workspace = true
 zeroize.workspace = true
+# Already what boringtun uses.
+x25519-dalek = "2.0"
 
 [target.'cfg(unix)'.dependencies]
 boringtun = { version = "0.7.1", features = ["device"] }

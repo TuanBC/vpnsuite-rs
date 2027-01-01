@@ -96,7 +96,21 @@ class EngineClient : public platform::Client
 
     void log(const api::LogInfo &info) override
     {
-        emit_log(info.text);
+        emit_log(without_proxy_sign_in(info.text));
+    }
+
+    // The core logs its request to an HTTP proxy, with the header that holds the
+    // name and password.
+    static std::string without_proxy_sign_in(std::string text)
+    {
+        const std::string header = "Proxy-Authorization:";
+        for (std::size_t at = text.find(header); at != std::string::npos; at = text.find(header, at))
+        {
+            at += header.size();
+            const std::size_t end = std::min(text.find_first_of("\r\n", at), text.size());
+            text.replace(at, end - at, " (left out)");
+        }
+        return text;
     }
 
     void acc_event(const api::AppCustomControlMessageEvent &) override
@@ -237,7 +251,8 @@ int run(platform::Device &device)
         emit_exit(true, eval.message);
         return 1;
     }
-    if (!eval.autologin)
+    const std::string proxy_user = start["proxy_username"].asString();
+    if (!eval.autologin || !proxy_user.empty())
     {
         api::ProvideCreds creds;
         creds.username = start["username"].asString();
@@ -245,11 +260,14 @@ int run(platform::Device &device)
         // Answers of static and dynamic challenges; both may be empty.
         creds.response = start["response"].asString();
         creds.dynamicChallengeCookie = start["cookie"].asString();
+        creds.http_proxy_user = proxy_user;
+        creds.http_proxy_pass = start["proxy_password"].asString();
         const api::Status status = client.provide_creds(creds);
         // The core has taken its own copies.
         wipe(creds.password);
         wipe(creds.response);
         wipe(creds.dynamicChallengeCookie);
+        wipe(creds.http_proxy_pass);
         if (status.error)
         {
             emit_exit(true, status.message);

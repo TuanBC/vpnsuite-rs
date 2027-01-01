@@ -199,6 +199,12 @@ impl Config {
         Ok((config, dropped.into_iter().collect()))
     }
 
+    /// The public key that belongs to the private one: what the server's owner
+    /// needs to let this computer in.
+    pub fn public_key(&self) -> String {
+        BASE64.encode(x25519_dalek::x25519(self.private_key.0, x25519_dalek::X25519_BASEPOINT_BYTES))
+    }
+
     /// The configuration as text, private key included. For storage only.
     pub fn render(&self) -> String {
         fn join<T: ToString>(items: &[T]) -> String {
@@ -343,6 +349,27 @@ mod tests {
 
     fn b64(byte: u8) -> String {
         BASE64.encode([byte; 32])
+    }
+
+    #[test]
+    fn the_public_key_belongs_to_the_private_one() {
+        // The key pair of Alice in RFC 7748, section 6.1.
+        let private = [
+            0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d, 0x3c, 0x16, 0xc1, 0x72, 0x51, 0xb2, 0x66, 0x45, 0xdf, 0x4c,
+            0x2f, 0x87, 0xeb, 0xc0, 0x99, 0x2a, 0xb1, 0x77, 0xfb, 0xa5, 0x1d, 0xb9, 0x2c, 0x2a,
+        ];
+        let public = [
+            0x85, 0x20, 0xf0, 0x09, 0x89, 0x30, 0xa7, 0x54, 0x74, 0x8b, 0x7d, 0xdc, 0xb4, 0x3e, 0xf7, 0x5a, 0x0d, 0xbf,
+            0x3a, 0x0d, 0x26, 0x38, 0x1a, 0xf4, 0xeb, 0xa4, 0xa9, 0x8e, 0xaa, 0x9b, 0x4e, 0x6a,
+        ];
+        let text = format!(
+            "[Interface]\nPrivateKey = {}\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = {}\n\
+             AllowedIPs = 10.0.0.0/24\nEndpoint = vpn.example.com:51820\n",
+            BASE64.encode(private),
+            b64(2)
+        );
+        let (config, _) = Config::parse(&text).unwrap();
+        assert_eq!(config.public_key(), BASE64.encode(public));
     }
 
     fn sample() -> String {

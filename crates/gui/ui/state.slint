@@ -9,6 +9,8 @@ export struct ProfileRow {
     needs-passphrase: bool,
     // Why the profile is less safe than usual; empty if it is not
     weakness: string,
+    proxy: string, // the HTTP proxy that asks for a sign-in; empty if none does
+    public-key: string, // WireGuard only; empty otherwise
 }
 
 export struct DetailRow { label: string, value: string }
@@ -100,6 +102,8 @@ export global AppState {
     in-out property <string> username;
     in-out property <string> password;
     in-out property <string> passphrase;
+    in-out property <string> proxy-username;
+    in-out property <string> proxy-password;
     in-out property <bool> remember;
     in property <string> asking-error;
     // A further question, such as for a one-time code, in the server's or
@@ -112,6 +116,26 @@ export global AppState {
     in property <bool> code-only;
     // Not needed to answer a question that ended the session
     in property <bool> ask-password: true;
+
+    // The page for a profile's own settings
+    in-out property <bool> editing;
+    in property <ProfileRow> editing-for;
+    in-out property <string> option-dns;
+    in-out property <string> option-mtu;
+    in-out property <int> option-protocol; // 0 as the profile says, 1 UDP, 2 TCP
+    in-out property <string> option-server;
+    in-out property <bool> option-tls13;
+    in-out property <string> option-proxy;
+    in-out property <bool> option-proxy-sign-in;
+    in-out property <bool> option-keep-trying;
+    in-out property <bool> option-block-local;
+    in property <string> option-error;
+    in property <bool> option-saving;
+    callback replace(ProfileRow);
+    callback edit-options(string); // the profile's id
+    callback save-options();
+    callback reset-options();
+    callback close-options();
 
     callback connect(ProfileRow);
     callback submit-credentials();

@@ -16,10 +16,19 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - Sign-in with a browser (`WEB_AUTH`, `OPEN_URL`, pending authentication): the app shows the server's page and opens it
   only when you ask, `vpnctl connect` prints it. Tested against an OpenVPN 2.6 server with a stand-in for the web page,
   not with a real identity provider; on Windows it is built only.
-- Settings per profile, with `vpnctl options` (not yet in the app): own DNS servers and MTU; for OpenVPN also UDP or
+- Settings per profile, in the app (**…** → **Settings**) and with `vpnctl options`: own DNS servers and MTU; for OpenVPN also UDP or
   TCP, one of the profile's servers, TLS 1.3 or newer, an HTTP proxy, and not giving up a first connection.
-- HTTP proxy for OpenVPN over TCP, from the profile's `http-proxy` or the setting. Proxies that need a sign-in are refused,
-  and SOCKS proxies are not supported.
+- A setting per profile to block the local network while connected (`vpnctl options NAME --local-network block`).
+  DHCP and IPv6 neighbor discovery keep working; by default the local network stays reachable, as before. Tested on
+  Linux (IPv4); on Windows it is built only.
+- **Replace from file** in the app, and `vpnctl replace NAME FILE`: another configuration for a profile, which keeps its
+  name, settings and saved sign-in.
+- The public key of a WireGuard profile is shown, in `vpnctl profiles` and in the app (the profile's Settings, and
+  Details while connected).
+- HTTP proxy for OpenVPN over TCP, from the profile's `http-proxy` or the setting, also one that asks for a user name and
+  password (`vpnctl options NAME --proxy-sign-in`, or `auto` and the like in the profile). They are asked for when
+  connecting and never read from a file; the log leaves out the header that carries them. Only Basic authentication was
+  tested. SOCKS proxies are not supported.
 - WireGuard tries the next address of a server name that has several, when one does not answer.
 - On Linux without systemd-resolved, a split tunnel with name servers now warns that all name lookups go to them.
 - On Linux, a first connection that fails says when NetworkManager reports a sign-in page (captive portal). Nothing is

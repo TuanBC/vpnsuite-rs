@@ -542,7 +542,7 @@ impl<B: Backend> Controller<B> {
             return;
         }
         let new: Vec<String> = found.iter().filter(|i| !s.intrusions.contains(i)).map(intrusion).collect();
-        s.details.warnings.retain(|w| w == NO_NAME_SERVER || w == ALL_LOOKUPS);
+        s.details.warnings.retain(|w| w == NO_NAME_SERVER || w == ALL_LOOKUPS || w == LOCAL_LOOKUPS);
         s.details.warnings.extend(found.iter().map(intrusion));
         s.intrusions = found;
         for message in new {
@@ -560,6 +560,20 @@ impl<B: Backend> Controller<B> {
             Command::ImportProfile { name, config } => {
                 let (profile, warnings) = self.store.import(&name, &config)?;
                 self.log(Severity::Info, &format!("Imported profile \"{}\"", profile.name));
+                self.profiles_changed();
+                Reply::Imported { profile: Box::new(profile), warnings }
+            }
+            Command::ReplaceProfile { profile_id, config } => {
+                if self.session.as_ref().is_some_and(|s| s.profile.id == profile_id)
+                    || self.next.as_ref().is_some_and(|n| n.profile.id == profile_id)
+                {
+                    bail!("this profile is in use; disconnect first");
+                }
+                let (profile, warnings) = self.store.replace(&profile_id, &config)?;
+                self.log(Severity::Info, &format!("Replaced the file of profile \"{}\"", profile.name));
+                // Both were about the configuration that is gone.
+                self.retry.take_if(|r| r.profile.id == profile_id);
+                self.question.take_if(|q| q.profile_id() == profile_id);
                 self.profiles_changed();
                 Reply::Imported { profile: Box::new(profile), warnings }
             }
@@ -731,6 +745,9 @@ impl<B: Backend> Controller<B> {
         if info.needs_credentials && credentials.username.is_empty() {
             bail!("this profile needs a username and password");
         }
+        if info.sign_in_proxy.is_some() && credentials.proxy_username.is_empty() {
+            bail!("this profile needs a username and password for its HTTP proxy");
+        }
         if info.static_challenge.is_some() && credentials.response.is_none() {
             bail!("this profile needs a one-time code");
         }
@@ -831,6 +848,7 @@ impl<B: Backend> Controller<B> {
         }
         let ports = servers.iter().map(|(_, port, tcp)| (*port, *tcp)).collect();
         self.net.set_server_access(self.tunnels.helper(&profile), ports);
+        self.net.set_local_access(!info.options.block_local_network);
         let literals = servers.iter().filter_map(|(host, ..)| host.parse().ok()).collect();
         let backend = match self.tunnels.start(profile, &credentials, events) {
             Ok(backend) => backend,
@@ -1123,6 +1141,11 @@ impl<B: Backend> Controller<B> {
                     s.backend.ack(id, false);
                     self.log(Severity::Error, &message);
                     return;
+                }
+                let split = s.tunnel.as_ref().is_some_and(|t| !t.full_ipv4);
+                let refused = s.profile.options.block_local_network && split;
+                if refused && !s.details.warnings.iter().any(|w| w == LOCAL_LOOKUPS) {
+                    s.details.warnings.push(LOCAL_LOOKUPS.into());
                 }
                 if result.is_ok() && takes_all_lookups(&self.net, s.tunnel.as_ref()) {
                     s.details.warnings.push(ALL_LOOKUPS.into());
@@ -1519,6 +1542,10 @@ const ALL_LOOKUPS: &str = "This system has no systemd-resolved, so all name look
 const PORTAL: &str = "This network seems to want a sign-in on a web page first: open any page in your browser, sign \
     in, then connect again";
 
+/// A split tunnel that refuses the local network, where name servers often are.
+const LOCAL_LOOKUPS: &str = "The local network is blocked, as this profile's settings ask. A name server on it \
+    cannot be reached, so names that the VPN does not answer may not resolve.";
+
 /// A full tunnel refuses name lookups outside itself, so it needs a server inside.
 const NO_NAME_SERVER: &str = "The VPN sent no name server. Name servers on the local network are refused while \
     connected, so names may not resolve. To choose one, add \"dhcp-option DNS <address>\" (OpenVPN) or \
@@ -1537,6 +1564,7 @@ fn command_name(command: &Command) -> Option<&'static str> {
         | Command::TelemetryHistory => return None,
         Command::ImportProfile { .. } => "ImportProfile",
         Command::RemoveProfile { .. } => "RemoveProfile",
+        Command::ReplaceProfile { .. } => "ReplaceProfile",
         Command::RenameProfile { .. } => "RenameProfile",
         Command::Connect { .. } => "Connect",
         Command::Disconnect => "Disconnect",

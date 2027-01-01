@@ -27,6 +27,8 @@ fn profile(id: &str, name: &str, needs_credentials: bool, needs_key_passphrase: 
         needs_key_passphrase,
         static_challenge: None,
         weaknesses: Vec::new(),
+        public_key: None,
+        sign_in_proxy: None,
         options: Default::default(),
     }
 }

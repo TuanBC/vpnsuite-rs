@@ -68,6 +68,8 @@ fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
                 needs_credentials: profile.needs_credentials(),
                 needs_key_passphrase: profile.needs_key_passphrase(),
                 weaknesses: profile.weaknesses(),
+                public_key: None,
+                sign_in_proxy: sign_in_proxy(profile),
                 options: ProfileOptions::default(),
                 static_challenge: profile
                     .static_challenge()
@@ -85,6 +87,8 @@ fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
             needs_key_passphrase: false,
             weaknesses: Vec::new(),
             static_challenge: None,
+            public_key: Some(config.public_key().into()),
+            sign_in_proxy: None,
             options: ProfileOptions::default(),
         },
     }
@@ -124,6 +128,7 @@ impl Store {
         let (profile, _) = Profile::parse(&stored.config)?;
         let mut info = info(id, &stored.name, &profile);
         info.options = stored.options;
+        info.sign_in_proxy = with_options(&profile, &info.options);
         Ok((info, profile))
     }
 
@@ -133,17 +138,12 @@ impl Store {
         options.check().map_err(anyhow::Error::msg)?;
         let bytes = std::fs::read(self.path(id)?).context("no such profile")?;
         let mut stored: Stored = serde_json::from_slice(&bytes)?;
-        match Profile::parse(&stored.config)?.0 {
-            Profile::OpenVpn(mut profile) => profile.apply(&options)?,
-            Profile::WireGuard(_) if options.needs_openvpn() => {
-                bail!("a WireGuard profile has no protocol, server choice, TLS or proxy to set")
-            }
-            Profile::WireGuard(_) => {}
-        }
+        suits(Profile::parse(&stored.config)?.0, &options)?;
         stored.options = options.clone();
         write_atomic(&self.path(id)?, &serde_json::to_vec(&stored)?, 0o600)?;
+        let (now, _) = self.load(id)?;
         if let Some(info) = self.known.iter_mut().find(|p| p.id == id) {
-            info.options = options;
+            *info = now;
         }
         Ok(())
     }
@@ -177,6 +177,24 @@ impl Store {
         Ok((info, warnings))
     }
 
+    /// Put another configuration in a profile's place: the id, the name and the
+    /// settings stay. The settings have to suit the new one.
+    pub fn replace(&mut self, id: &str, config: &str) -> Result<(ProfileInfo, Vec<String>)> {
+        let path = self.path(id)?;
+        let bytes = std::fs::read(&path).context("no such profile")?;
+        let mut stored: Stored = serde_json::from_slice(&bytes)?;
+        let (profile, warnings) = Profile::parse(config)?;
+        stored.config = profile.render();
+        suits(profile, &stored.options).context("the profile's settings do not fit the new file; remove them first")?;
+        write_atomic(&path, &serde_json::to_vec(&stored)?, 0o600)?;
+        let (info, _) = self.load(id)?;
+        if let Some(known) = self.known.iter_mut().find(|p| p.id == id) {
+            known.clone_from(&info);
+        }
+        let warnings = warnings.iter().map(|w| printable(w)).collect();
+        Ok((info, warnings))
+    }
+
     /// Change the name, and nothing else.
     pub fn rename(&mut self, id: &str, name: &str) -> Result<()> {
         let name = clean_name(name)?;
@@ -202,6 +220,33 @@ impl Store {
     }
 }
 
+fn sign_in_proxy(profile: &OpenVpnProfile) -> Option<Box<str>> {
+    let (host, port) = profile.proxy().filter(|_| profile.proxy_needs_sign_in())?;
+    let host = if host.contains(':') { format!("[{host}]") } else { host };
+    Some(format!("{host}:{port}").into())
+}
+
+/// The same with the user's settings, which may name another proxy.
+fn with_options(profile: &Profile, options: &ProfileOptions) -> Option<Box<str>> {
+    let Profile::OpenVpn(profile) = profile else { return None };
+    let mut profile = profile.clone();
+    // Settings that no longer fit are reported when connecting.
+    let _ = profile.apply(options);
+    sign_in_proxy(&profile)
+}
+
+/// Whether the settings can be applied to the profile.
+fn suits(profile: Profile, options: &ProfileOptions) -> Result<()> {
+    match profile {
+        Profile::OpenVpn(mut profile) => profile.apply(options)?,
+        Profile::WireGuard(_) if options.needs_openvpn() => {
+            bail!("a WireGuard profile has no protocol, server choice, TLS or proxy to set")
+        }
+        Profile::WireGuard(_) => {}
+    }
+    Ok(())
+}
+
 /// The name as it is stored and shown.
 fn clean_name(name: &str) -> Result<String> {
     let name: String = printable(name).chars().take(100).collect();
@@ -223,6 +268,55 @@ fn random_id() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replaced_profile_keeps_its_id_name_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("profiles")).unwrap();
+        let old = "client\ndev tun\nproto tcp\nremote old.example.com 443\nauth-user-pass\n<ca>\n\
+                   -----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n</ca>\n";
+        let (first, _) = store.import("work", old).unwrap();
+        let options = ProfileOptions { mtu: Some(1400), tls13: true, ..Default::default() };
+        store.set_options(&first.id, options.clone()).unwrap();
+
+        let new = old.replace("old.example.com", "new.example.com");
+        let (replaced, _) = store.replace(&first.id, &new).unwrap();
+        assert_eq!((replaced.id.as_str(), replaced.name.as_str()), (first.id.as_str(), "work"));
+        assert_eq!((replaced.server.as_str(), &replaced.options), ("new.example.com:443", &options));
+        assert_eq!(store.list(), std::slice::from_ref(&replaced));
+        assert_eq!(Store::open(dir.path().join("profiles")).unwrap().list(), [replaced]);
+
+        // A file that is no profile, or that the settings do not fit, changes nothing.
+        assert!(store.replace(&first.id, "nonsense").is_err());
+        // Keys of all ones and all twos: 32 bytes each.
+        let (one, two) = (format!("{}E=", "AQEB".repeat(10) + "AQ"), format!("{}I=", "AgIC".repeat(10) + "Ag"));
+        let wireguard = &format!(
+            "[Interface]\nPrivateKey = {one}\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = {two}\n\
+             AllowedIPs = 10.0.0.0/24\nEndpoint = vpn.example.com:51820\n"
+        );
+        assert!(store.replace(&first.id, wireguard).is_err(), "TLS 1.3 means nothing there");
+        assert_eq!(store.load(&first.id).unwrap().0.server, "new.example.com:443");
+        store.set_options(&first.id, ProfileOptions::default()).unwrap();
+        let (now, _) = store.replace(&first.id, wireguard).unwrap();
+        let expected = WireGuardConfig::parse(wireguard).unwrap().0.public_key();
+        assert_eq!(now.public_key.as_deref(), Some(expected.as_str()));
+        assert!(store.replace("0123456789abcdef", new.as_str()).is_err());
+    }
+
+    #[test]
+    fn says_which_proxy_needs_a_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("profiles")).unwrap();
+        let (info, _) = store.import("work", "client\ndev tun\nproto tcp\nremote a.example 443\n").unwrap();
+        let mut asks = |options: ProfileOptions| {
+            store.set_options(&info.id, options).unwrap();
+            store.info(&info.id).unwrap().sign_in_proxy.clone()
+        };
+        let proxy = Some("proxy.example:3128".to_owned());
+        assert_eq!(asks(ProfileOptions { proxy: proxy.clone(), ..Default::default() }), None);
+        let options = ProfileOptions { proxy, proxy_sign_in: true, ..Default::default() };
+        assert_eq!(asks(options).as_deref(), Some("proxy.example:3128"));
+    }
 
     #[test]
     fn settings_are_kept_with_the_profile() {

@@ -342,13 +342,13 @@ test_crash() {
     start_daemon
     check "SIGKILL while paused: restart restores everything" clean
     connect full
-    pkill -KILL -x ovpn3-engine
+    pkill -KILL -P "$daemon" -x ovpn3-engine
     check "engine crash is noticed" until_true 5 is state blocked
     check "  traffic is blocked, not leaked" equal "$(web)" ""
     check "  leak check agrees" ctl leak-check
     check "  connecting again works" connect full
     check "    through the tunnel" in_tunnel
-    pkill -KILL -x ovpn3-engine
+    pkill -KILL -P "$daemon" -x ovpn3-engine
     until_true 5 is state blocked
     kill -KILL "$daemon"
     wait "$daemon" 2>/dev/null
@@ -399,7 +399,7 @@ test_crash() {
 
 # Ends the session the way a failure would, and waits until traffic is blocked.
 crash_engine() {
-    pkill -KILL -x ovpn3-engine
+    pkill -KILL -P "$daemon" -x ovpn3-engine
     until_true 5 is state blocked
 }
 
@@ -426,7 +426,7 @@ waiting_to_retry() { [[ "$(ctl --json status | jq -r '"\(.state) \(.detail)"')" 
 retrying() {
     "$lab" stop-server full >/dev/null 2>&1
     ctl connect full --retry -u test --password-stdin --no-wait <<<test >/dev/null
-    pkill -KILL -x ovpn3-engine # the attempt fails
+    pkill -KILL -P "$daemon" -x ovpn3-engine # the attempt fails
     check "a failed attempt is to be tried again" until_true 5 waiting_to_retry
     check "  with traffic direct meanwhile, as before it" equal "$(web)" 10.80.1.2
     "$lab" start-server full >/dev/null 2>&1
@@ -435,7 +435,7 @@ retrying() {
     ctl disconnect >/dev/null
     "$lab" stop-server full >/dev/null 2>&1
     ctl connect full --retry -u test --password-stdin --no-wait <<<test >/dev/null
-    pkill -KILL -x ovpn3-engine
+    pkill -KILL -P "$daemon" -x ovpn3-engine
     until_true 5 waiting_to_retry
     check "disconnect ends the retrying" ctl disconnect
     sleep 5
@@ -540,7 +540,7 @@ test_blocked() {
 
     connect full
     ctl pause >/dev/null
-    pkill -KILL -x ovpn3-engine
+    pkill -KILL -P "$daemon" -x ovpn3-engine
     check "a session that ends during an open-ended pause" until_true 5 is state disconnected
     check "  leaves traffic direct, as asked" equal "$(web)" 10.80.1.2
     check "  and restores everything" clean
@@ -790,9 +790,11 @@ test_filter() {
 
     # What the documentation says to do if it never starts again.
     connect full
+    local orphan
+    orphan="$(pgrep -P "$daemon" -x ovpn3-engine)"
     kill -KILL "$daemon"
     wait "$daemon" 2>/dev/null
-    pkill -KILL -x ovpn3-engine
+    [[ -n "$orphan" ]] && kill -KILL "$orphan" 2>/dev/null
     check "the rules can be removed by hand" client nft delete table inet vpnsuite
     check "  and the routes" client sh -c "ip route flush proto 157 && ip -6 route flush proto 157"
     check "  which opens the network" equal "$(web)" 10.80.1.2
@@ -1010,7 +1012,7 @@ wg_followed() { # ADDRESS
 
 # Ends a WireGuard session the way a failure would.
 wg_crash() {
-    pkill -KILL -x wg-userspace || client ip link del vpnsuite0
+    pkill -KILL -P "$daemon" -x wg-userspace || client ip link del vpnsuite0
     until_true 5 is state blocked
 }
 
@@ -1261,6 +1263,16 @@ VERIFY
     kill "${evils[@]}" 2>/dev/null
 }
 
+lan_ping() { client ping -c1 -W1 "$@" >/dev/null 2>&1; } # ADDRESS [ping options]
+# A DHCP client's request, unicast to the router as for a renewal.
+dhcp_passes() {
+    client python3 -I -c 'import socket
+s = socket.socket(type=socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"eth0")
+s.bind(("", 68))
+s.sendto(b"x", ("10.80.1.1", 67))'
+}
+
 # What the user sets for a profile, and an HTTP proxy.
 test_options() {
     local proxy
@@ -1300,6 +1312,102 @@ test_options() {
     check "  still connected" until_true 10 is state connected
     ctl disconnect >/dev/null
     check "  disconnect restores everything" clean
+
+    # A proxy that asks for a name and password, given by the client.
+    local guarded
+    ip netns exec ovl-inet python3 -I "$root/tests/lab/helpers/proxy.py" 198.51.100.13 3129 puser:s3cret-pr0xy >"$work/guarded.log" 2>&1 &
+    guarded=$!
+    ctl options legacy --proxy 198.51.100.13:3129 >/dev/null
+    check "a proxy that asks for a sign-in refuses one without" \
+        bash -c "! echo vpn | ip netns exec ovl-client '$bin/vpnctl' connect legacy -u vpn --password-stdin 2>$work/err"
+    ctl disconnect >/dev/null 2>&1
+    check "  the user says that it asks" ctl options legacy --proxy 198.51.100.13:3129 --proxy-sign-in
+    check "    so a name for it is needed" \
+        bash -c "! echo vpn | ip netns exec ovl-client '$bin/vpnctl' connect legacy -u vpn --password-stdin 2>$work/err"
+    check "    and a wrong password is said to be the proxy's" bash -c "
+        ! printf 'vpn\nwrong\n' | ip netns exec ovl-client '$bin/vpnctl' connect legacy -u vpn --proxy-username puser --password-stdin 2>$work/err &&
+        grep -q 'proxy rejected' $work/err"
+    ctl disconnect >/dev/null 2>&1
+    check "  with the right one it connects" bash -c "
+        printf 'vpn\ns3cret-pr0xy\n' | ip netns exec ovl-client '$bin/vpnctl' connect legacy -u vpn --proxy-username puser --password-stdin"
+    check "    traffic uses the tunnel" bash -c "[[ \$(ip netns exec ovl-client curl -s -m 2 http://203.0.113.80/) == 10.8.1.* ]]"
+    check "    by way of that proxy" grep -q "CONNECT 198.51.100.11:443" "$work/guarded.log"
+    ctl logs >"$work/proxy-client.log" 2>&1
+    check "    the log shows the request to the proxy" grep -q "Proxy-Authorization: (left out)" "$work/proxy-client.log"
+    check "    but no password, plain or encoded" bash -c "
+        ! grep -qr -e s3cret-pr0xy -e \"\$(printf puser:s3cret-pr0xy | base64)\" '$work/daemon.log' '$work/proxy-client.log' '$work/state'"
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+    ctl options legacy --reset >/dev/null
+    # The same, where the profile itself says so.
+    (cat "$lab_dir/profiles/legacy.ovpn"; echo "http-proxy 198.51.100.13 3129 auto") >"$work/guarded.ovpn"
+    ctl import "$work/guarded.ovpn" >/dev/null
+    check "a profile that says its proxy asks" bash -c "
+        printf 'vpn\ns3cret-pr0xy\n' | ip netns exec ovl-client '$bin/vpnctl' connect guarded -u vpn --proxy-username puser --password-stdin"
+    ctl disconnect >/dev/null
+    ctl remove guarded >/dev/null
+    # With a certificate only (autologin), the proxy's is the one sign-in. No
+    # lab server takes such a client, so the proxy's log is what tells.
+    (grep -v '^auth-user-pass' "$work/guarded.ovpn") >"$work/certonly.ovpn"
+    ctl import "$work/certonly.ovpn" >/dev/null
+    : >"$work/guarded.log"
+    printf 's3cret-pr0xy\n' | ip netns exec ovl-client timeout 30 "$bin/vpnctl" connect certonly \
+        --proxy-username puser --password-stdin >/dev/null 2>&1
+    check "  also where the proxy's is the only sign-in" grep -q "CONNECT 198.51.100.11:443" "$work/guarded.log"
+    ctl disconnect >/dev/null 2>&1
+    ctl remove certonly >/dev/null
+    kill "$guarded"
+    wait "$guarded" 2>/dev/null
+
+    # The local network: 10.80.1.50 is another machine on it, like a printer.
+    ip -n ovl-gw1 addr add 10.80.1.50/24 dev "$(ip -n ovl-gw1 -o -4 addr show | awk '$4=="10.80.1.1/24"{print $2}')"
+    original="$(snapshot)"
+    check "by default the local network stays reachable" connect full
+    check "  another machine on it answers" lan_ping 10.80.1.50
+    ctl disconnect >/dev/null
+    check "the local network can be blocked" ctl options full --local-network block
+    check "  is shown" bash -c "ip netns exec ovl-client '$bin/vpnctl' options full | grep -q 'Local net *blocked'"
+    check "  connects" connect full
+    check "  traffic uses the tunnel" in_tunnel
+    check "  another machine on it does not answer" not lan_ping 10.80.1.50
+    check "  nor to a program that picks the adapter" not lan_ping 10.80.1.50 -I eth0
+    check "  nor does the router itself" not lan_ping 10.80.1.1
+    check "  and there is no route to it" bash -c "! ip netns exec ovl-client ip route get 10.80.1.50"
+    check "  a DHCP request still gets out" dhcp_passes
+    check "  no leaks" ctl leak-check
+    check "  pause opens it" ctl pause
+    check "    so the machine answers" lan_ping 10.80.1.50
+    check "  resume closes it" ctl resume
+    check "    again" not lan_ping 10.80.1.50
+    pkill -KILL -P "$daemon" -x ovpn3-engine
+    check "  a crashed engine keeps it closed" until_true 5 is state blocked
+    check "    for the adapter too" not lan_ping 10.80.1.50 -I eth0
+    check "    and still lets DHCP out" dhcp_passes
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+    # An exception wider than the local network must not open it in the filter,
+    # which is what holds a program that picks the adapter.
+    (cat "$lab_dir/profiles/full.ovpn"; echo "route 10.80.0.0 255.255.0.0 net_gateway") >"$work/wider.ovpn"
+    ctl import "$work/wider.ovpn" >/dev/null
+    ctl options wider --local-network block >/dev/null
+    check "  a wider exception of the VPN connects" connect wider
+    check "    and does not open it" not lan_ping 10.80.1.50
+    check "    not for the adapter either" not lan_ping 10.80.1.50 -I eth0
+    ctl disconnect >/dev/null
+    ctl remove wider >/dev/null
+    check "  which can be undone" bash -c "ip netns exec ovl-client '$bin/vpnctl' options full --local-network allow &&
+        ip netns exec ovl-client '$bin/vpnctl' options full | grep -q 'No settings'"
+
+    # Another file in a profile's place: the same id and settings.
+    local id
+    id="$(ctl --json profiles | jq -r '.[] | select(.name == "full").id')"
+    check "a profile's file can be replaced" ctl replace full "$lab_dir/profiles/split.ovpn"
+    check "  it is still the same profile" equal "$(ctl --json profiles | jq -r '.[] | select(.name == "full").id')" "$id"
+    check "  that connects with the new file" connect full
+    check "    as a split tunnel" bash -c "[[ '$(web)' == 10.8.2.* ]]"
+    check "  not while it is in use" not ctl replace full "$lab_dir/profiles/full.ovpn"
+    ctl disconnect >/dev/null
+    check "  and back" ctl replace full "$lab_dir/profiles/full.ovpn"
 
     # The same from the profile itself, by name.
     echo "proxy.test 198.51.100.13" >"$lab_dir/records"

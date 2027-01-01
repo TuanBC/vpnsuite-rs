@@ -11,8 +11,8 @@ use tokio::sync::mpsc;
 use vpnsuite_protocol::profile::inline_external_files;
 use vpnsuite_protocol::transport::{self, Client};
 use vpnsuite_protocol::{
-    Challenge, Command, Credentials, Event, LeakReport, LogLine, ProfileInfo, ProfileKind, Reply, Sample, ServerMsg,
-    State, Status,
+    Challenge, Command, Credentials, Event, LeakReport, LogLine, ProfileInfo, ProfileKind, ProfileOptions, Reply,
+    Sample, ServerMsg, State, Status,
 };
 
 const RETRY: Duration = Duration::from_secs(2);
@@ -49,9 +49,20 @@ pub enum ToLink {
     },
     /// Import files; with none, let the user choose.
     Import(Vec<PathBuf>),
+    /// Ask for a file to take this profile's configuration from.
+    Replace(String),
+    Replacement {
+        profile_id: String,
+        config: String,
+    },
     ExportLogs(String),
     SaveDiagnostics,
     LeakCheck,
+    /// Store a profile's settings, and say whether that worked.
+    SetOptions {
+        profile_id: String,
+        options: ProfileOptions,
+    },
     /// Try to reach the service again now.
     Retry,
     Notify(Note),
@@ -80,13 +91,15 @@ pub enum ToUi {
     Message(Kind, String),
     Notice(String),
     AskCredentials {
-        profile: ProfileInfo,
+        profile: Box<ProfileInfo>,
         known: Box<Credentials>,
         question: Option<Challenge>,
         /// A sign-in is remembered, though it is not filled in.
         saved: bool,
     },
     Leak(Result<LeakReport, String>),
+    /// The answer to [`ToLink::SetOptions`].
+    OptionsSaved(Result<(), String>),
     /// Whether the desktop shows tray icons.
     TrayHost(bool),
     Answered(Answer),
@@ -243,6 +256,8 @@ struct Session {
     pending: Option<Pending>,
     imports: HashMap<u64, Importing>,
     leak: Option<u64>,
+    options: Option<u64>,
+    replacing: Option<u64>,
     profiles: HashSet<String>,
 }
 
@@ -367,7 +382,11 @@ async fn session(
                             state.imports.insert(id, importing);
                         }
                     }
-                    ToLink::Connect(profile, retry) if !profile.needs_credentials && !profile.needs_key_passphrase => {
+                    ToLink::Connect(profile, retry)
+                        if !profile.needs_credentials
+                            && !profile.needs_key_passphrase
+                            && profile.sign_in_proxy.is_none() =>
+                    {
                         state.pending = None; // of an attempt that was given up
                         let credentials = Credentials::default();
                         client.send(Command::Connect { profile_id: profile.id, credentials, retry }).await.map_err(lost)?;
@@ -377,28 +396,28 @@ async fn session(
                         let (tx, deliver) = (tx.clone(), deliver.clone());
                         tokio::spawn(async move {
                             match keychain::load(&profile.id).await {
-                                // A one-time code has to be asked for every time.
-                                Ok(Some(credentials)) if profile.static_challenge.is_none() => {
+                                Ok(Some(credentials)) if enough(&profile, &credentials) => {
                                     let command = Command::Connect { profile_id: profile.id, credentials, retry };
                                     let _ = tx.send(ToLink::Command(command));
                                 }
                                 known => {
                                     let known = known.ok().flatten().unwrap_or_default();
                                     let known = Box::new(known);
-                                    deliver(ToUi::AskCredentials { profile, known, question: None, saved: false });
+                                    deliver(ToUi::AskCredentials { profile: Box::new(profile), known, question: None, saved: false });
                                 }
                             }
                         });
                     }
                     ToLink::SignInAs(profile) => {
                         let saved = keychain::load(&profile.id).await.ok().flatten().is_some();
-                        let username = state.known(&profile.id).await.username.clone();
-                        let known = Box::new(Credentials { username, ..Default::default() });
-                        deliver(ToUi::AskCredentials { profile, known, question: None, saved });
+                        let before = state.known(&profile.id).await;
+                        let (username, proxy_username) = (before.username.clone(), before.proxy_username.clone());
+                        let known = Box::new(Credentials { username, proxy_username, ..Default::default() });
+                        deliver(ToUi::AskCredentials { profile: Box::new(profile), known, question: None, saved });
                     }
                     ToLink::Ask { profile, question } => {
                         let known = Box::new(state.known(&profile.id).await);
-                        deliver(ToUi::AskCredentials { profile, known, question: Some(question), saved: false });
+                        deliver(ToUi::AskCredentials { profile: Box::new(profile), known, question: Some(question), saved: false });
                     }
                     ToLink::SignIn { profile, credentials, remember } => {
                         let command = Command::Connect {
@@ -438,9 +457,18 @@ async fn session(
                         });
                     }
                     ToLink::Import(files) => import(files, tx.clone(), deliver.clone()),
+                    ToLink::Replace(profile_id) => replace(profile_id, tx.clone(), deliver.clone()),
+                    ToLink::Replacement { profile_id, config } => {
+                        let command = Command::ReplaceProfile { profile_id, config };
+                        state.replacing = Some(client.send(command).await.map_err(lost)?);
+                    }
                     ToLink::ExportLogs(text) => export(text, deliver.clone()),
                     ToLink::SaveDiagnostics => diagnostics(deliver.clone()),
                     ToLink::LeakCheck => state.leak = Some(client.send(Command::LeakCheck).await.map_err(lost)?),
+                    ToLink::SetOptions { profile_id, options } => {
+                        let command = Command::SetProfileOptions { profile_id, options };
+                        state.options = Some(client.send(command).await.map_err(lost)?);
+                    }
                     ToLink::Retry => {}
                     ToLink::Notify(note) => notify(note),
                 }
@@ -462,7 +490,13 @@ async fn answered(
             if state.pending.as_ref().is_some_and(|p| p.request == id) {
                 state.pending = None;
             }
-            if state.leak == Some(id) {
+            if state.replacing == Some(id) {
+                state.replacing = None;
+                deliver(ToUi::Message(Kind::Error, capitalize(&e)));
+            } else if state.options == Some(id) {
+                state.options = None;
+                deliver(ToUi::OptionsSaved(Err(capitalize(&e))));
+            } else if state.leak == Some(id) {
                 state.leak = None;
                 deliver(ToUi::Leak(Err(capitalize(&e))));
             } else if let Some(mut importing) = importing {
@@ -481,6 +515,11 @@ async fn answered(
                 deliver(ToUi::Message(Kind::Error, capitalize(&e)));
             }
         }
+        Reply::Imported { profile, warnings } if state.replacing == Some(id) => {
+            state.replacing = None;
+            let (kind, text) = import_notes(&profile, &warnings, None);
+            deliver(ToUi::Message(kind, text.replacen("was imported", "was replaced", 1)));
+        }
         Reply::Imported { profile, warnings } => {
             let renamed = importing.filter(|i| i.attempt > 1).map(|i| i.name);
             let (kind, text) = import_notes(&profile, &warnings, renamed.as_deref());
@@ -490,6 +529,10 @@ async fn answered(
         Reply::LeakCheck(report) => {
             state.leak = None;
             deliver(ToUi::Leak(Ok(report)));
+        }
+        Reply::Ok if state.options == Some(id) => {
+            state.options = None;
+            deliver(ToUi::OptionsSaved(Ok(())));
         }
         // Commands the UI sends without waiting.
         Reply::Ok | Reply::Status(_) => {}
@@ -514,6 +557,33 @@ fn import(files: Vec<PathBuf>, tx: Sender, deliver: Deliver) {
                 Err(e) => {
                     deliver(ToUi::Message(Kind::Error, format!("Cannot import {}: {e}", path.display())));
                 }
+            }
+        }
+    });
+}
+
+/// Whether a remembered sign-in can be sent without asking. The profile may ask
+/// for more than when it was saved, after a change of its settings or file.
+fn enough(profile: &ProfileInfo, saved: &Credentials) -> bool {
+    // A one-time code has to be asked for every time.
+    profile.static_challenge.is_none()
+        && (!profile.needs_credentials || !saved.username.is_empty())
+        && (profile.sign_in_proxy.is_none() || !saved.proxy_username.is_empty())
+}
+
+fn replace(profile_id: String, tx: Sender, deliver: Deliver) {
+    tokio::spawn(async move {
+        let dialog = rfd::AsyncFileDialog::new().set_title("Replace the profile's file");
+        let dialog = dialog.add_filter("VPN profiles", &["ovpn", "conf"]).add_filter("All files", &["*"]);
+        let Some(chosen) = dialog.pick_file().await else { return };
+        match read_profile(chosen.path()) {
+            Ok(Command::ImportProfile { config, .. }) => {
+                drop(tx.send(ToLink::Replacement { profile_id, config }));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let path = chosen.path().display();
+                deliver(ToUi::Message(Kind::Error, format!("Cannot read {path}: {e}")));
             }
         }
     });

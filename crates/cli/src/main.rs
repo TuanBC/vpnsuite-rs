@@ -39,6 +39,13 @@ enum Action {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Take a profile's configuration from another file. Its name, settings and
+    /// the sign-in that the app saved stay
+    Replace {
+        /// Profile name or id
+        profile: String,
+        file: PathBuf,
+    },
     /// Give a profile another name
     Rename { profile: String, name: String },
     /// Delete a profile
@@ -119,8 +126,12 @@ struct SignIn {
     /// Asked for on a terminal if the profile needs one and none is given
     #[arg(long, short)]
     username: Option<String>,
+    /// The same for an HTTP proxy that asks for a sign-in
+    #[arg(long)]
+    proxy_username: Option<String>,
     /// Read from standard input, one per line and as needed: the password,
-    /// the one-time code, the key passphrase, and codes the server asks for.
+    /// the one-time code, the key passphrase, the proxy's password, and codes
+    /// the server asks for.
     /// Ending the input gives no answer
     #[arg(long)]
     password_stdin: bool,
@@ -157,9 +168,31 @@ struct Changes {
     /// OpenVPN over TCP: HTTP proxy without sign-in, as host:port
     #[arg(long, value_name = "HOST:PORT")]
     proxy: Option<String>,
+    /// The proxy asks for a user name and password; they are asked for when
+    /// connecting
+    #[arg(long)]
+    proxy_sign_in: bool,
     /// Do not give up a first connection after a minute
     #[arg(long)]
     keep_trying: bool,
+    /// Whether the local network stays reachable while connected (the default).
+    /// DHCP and IPv6 neighbor discovery work either way
+    #[arg(long, value_name = "allow|block", value_parser = parse_local)]
+    local_network: Option<Local>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Local {
+    Allow,
+    Block,
+}
+
+fn parse_local(text: &str) -> Result<Local, String> {
+    match text {
+        "allow" => Ok(Local::Allow),
+        "block" => Ok(Local::Block),
+        _ => Err("use allow or block".into()),
+    }
 }
 
 fn parse_transport(text: &str) -> Result<Transport, String> {
@@ -182,7 +215,11 @@ impl Changes {
         new.server = self.server.or(new.server);
         new.proxy = self.proxy.or(new.proxy);
         new.tls13 |= self.tls13;
+        new.proxy_sign_in |= self.proxy_sign_in;
         new.keep_trying |= self.keep_trying;
+        if let Some(local) = self.local_network {
+            new.block_local_network = local == Local::Block;
+        }
         (self.reset || new != *old).then_some(new)
     }
 }
@@ -204,7 +241,9 @@ fn print_options(o: &ProfileOptions) {
     show("Server", o.server.clone());
     show("TLS", o.tls13.then(|| "1.3 or newer".into()));
     show("Proxy", o.proxy.clone());
+    show("Proxy sign-in", o.proxy_sign_in.then(|| "yes".into()));
     show("Retry", o.keep_trying.then(|| "keep trying".into()));
+    show("Local net", o.block_local_network.then(|| "blocked".into()));
 }
 
 fn parse_duration(text: &str) -> Result<u64> {
@@ -260,6 +299,17 @@ async fn profiles(client: &mut Client) -> Result<Vec<ProfileInfo>> {
         Reply::Profiles(p) => Ok(p),
         _ => bail!("unexpected reply"),
     }
+}
+
+/// A profile file as the service takes it: with the files it refers to inside.
+fn read_config(file: &std::path::Path) -> Result<String> {
+    let bytes = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+    let text = String::from_utf8(bytes).context("the file is not text")?;
+    let base = file.parent().unwrap_or(std::path::Path::new("."));
+    Ok(match ProfileKind::detect(&text) {
+        ProfileKind::OpenVpn => inline_external_files(&text, base)?,
+        ProfileKind::WireGuard => text,
+    })
 }
 
 /// One line without its end, or `None` at the end of the input.
@@ -545,7 +595,7 @@ async fn version_mismatch(client: &mut Client) -> Option<String> {
 
 /// Ask for what the profile needs, and connect.
 async fn connect(client: &mut Client, profile: &ProfileInfo, how: SignIn) -> Result<Reply> {
-    let SignIn { username, password_stdin, no_wait, retry } = how;
+    let SignIn { username, proxy_username, password_stdin, no_wait, retry } = how;
     let mut credentials = Credentials::default();
     if profile.needs_credentials {
         credentials.username = match username {
@@ -569,6 +619,18 @@ async fn connect(client: &mut Client, profile: &ProfileInfo, how: SignIn) -> Res
             read_line(&mut std::io::stdin().lock())?.unwrap_or_default()
         } else {
             prompt_secret("Private key passphrase")?
+        };
+    }
+    if let Some(proxy) = &profile.sign_in_proxy {
+        credentials.proxy_username = match proxy_username {
+            Some(name) => name,
+            None if password_stdin || !std::io::stdin().is_terminal() => bail!("this profile needs --proxy-username"),
+            None => prompt(&format!("Username for the proxy {proxy}"), true)?.0.clone(),
+        };
+        credentials.proxy_password = if password_stdin {
+            read_secret(&mut std::io::stdin().lock(), "a proxy password")?
+        } else {
+            prompt_secret(&format!("Password for the proxy {proxy}"))?
         };
     }
     if no_wait {
@@ -601,19 +663,19 @@ async fn run(cli: Cli) -> Result<()> {
             eprintln!("vpnctl: warning: {message}");
         }
     }
+    let replaced = matches!(cli.action, Action::Replace { .. });
     let reply = match cli.action {
         Action::Status => call(&mut client, Command::Status).await?,
         Action::Profiles => call(&mut client, Command::ListProfiles).await?,
         Action::Import { file, name } => {
-            let bytes = std::fs::read(&file).with_context(|| format!("cannot read {}", file.display()))?;
-            let text = String::from_utf8(bytes).context("the file is not text")?;
-            let base = file.parent().unwrap_or(std::path::Path::new("."));
-            let config = match ProfileKind::detect(&text) {
-                ProfileKind::OpenVpn => inline_external_files(&text, base)?,
-                ProfileKind::WireGuard => text,
-            };
+            let config = read_config(&file)?;
             let name = name.or_else(|| Some(file.file_stem()?.to_string_lossy().into_owned())).unwrap_or_default();
             call(&mut client, Command::ImportProfile { name, config }).await?
+        }
+        Action::Replace { profile, file } => {
+            let profile_id = find(&profiles(&mut client).await?, &profile)?.id.clone();
+            let config = read_config(&file)?;
+            call(&mut client, Command::ReplaceProfile { profile_id, config }).await?
         }
         Action::Rename { profile, name } => {
             let profile_id = find(&profiles(&mut client).await?, &profile)?.id.clone();
@@ -769,13 +831,19 @@ async fn run(cli: Cli) -> Result<()> {
                 if let Some(text) = weak_security(p) {
                     println!("{:18}{text}", "");
                 }
+                if let Some(key) = &p.public_key {
+                    println!("{:18}Public key: {key}", "");
+                }
             }
         }
         Reply::Imported { profile, warnings } => {
-            println!("Imported \"{}\" ({})", profile.name, profile.server);
+            println!("{} \"{}\" ({})", if replaced { "Replaced" } else { "Imported" }, profile.name, profile.server);
             warnings.iter().for_each(|w| eprintln!("  {w}"));
             if let Some(text) = weak_security(profile) {
                 eprintln!("  {text}");
+            }
+            if let Some(key) = &profile.public_key {
+                println!("Public key: {key}");
             }
         }
         Reply::Logs(lines) => print_logs(lines),

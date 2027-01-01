@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""A small HTTP proxy for the lab: CONNECT only, no sign-in.
+"""A small HTTP proxy for the lab: CONNECT only.
 
-Usage: proxy.py ADDRESS PORT. Prints one line per tunnel it opens.
+Usage: proxy.py ADDRESS PORT [USER:PASSWORD]. With the last, it asks for them
+(Basic). Prints one line per tunnel it opens.
 """
+import base64
 import socket
 import sys
 import threading
@@ -35,6 +37,13 @@ def serve(client):
         if len(words) < 3 or words[0] != "CONNECT":
             client.sendall(b"HTTP/1.0 405 Method Not Allowed\r\n\r\n")
             return
+        if len(sys.argv) > 3:
+            wanted = b"Basic " + base64.b64encode(sys.argv[3].encode())
+            headers = (line.partition(b":") for line in head.split(b"\r\n")[1:])
+            if not any(k.lower() == b"proxy-authorization" and v.strip() == wanted for k, _, v in headers):
+                client.sendall(b'HTTP/1.0 407 Proxy Authentication Required\r\n'
+                               b'Proxy-Authenticate: Basic realm="lab"\r\n\r\n')
+                return
         host, _, port = words[1].rpartition(":")
         with socket.create_connection((host.strip("[]"), int(port)), timeout=10) as server:
             server.settimeout(None)

@@ -61,7 +61,11 @@ fn config(profile: &Profile, credentials: &Credentials) -> Config {
     if password_has_code {
         password += &std::mem::take(&mut response);
     }
+    // Only a proxy that the profile or the user says asks for them gets them.
+    let proxy = profile.proxy_needs_sign_in();
     Config {
+        proxy_username: if proxy { credentials.proxy_username.clone() } else { String::new() },
+        proxy_password: if proxy { credentials.proxy_password.0.clone() } else { String::new() }.into(),
         profile: profile.render().into(),
         username: credentials.username.clone(),
         password: password.into(),
@@ -123,6 +127,22 @@ fn translate(event: Event) -> Option<BackendEvent> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_proxy_password_goes_only_to_a_proxy_that_asks() {
+        let credentials = vpnsuite_protocol::Credentials {
+            proxy_username: "p".into(),
+            proxy_password: vpnsuite_protocol::Secret("secret".into()),
+            ..Default::default()
+        };
+        let parse = |text: &str| super::Profile::parse(text).unwrap().0;
+        let open = parse("client\nremote a\nproto tcp\nhttp-proxy p 80\n");
+        let config = super::config(&open, &credentials);
+        assert!(config.proxy_username.is_empty() && config.proxy_password.is_empty());
+        let asks = parse("client\nremote a\nproto tcp\nhttp-proxy p 80 auto\n");
+        let config = super::config(&asks, &credentials);
+        assert_eq!((config.proxy_username.as_str(), config.proxy_password.as_str()), ("p", "secret"));
+    }
+
     use super::*;
 
     #[test]
