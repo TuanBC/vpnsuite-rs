@@ -66,6 +66,11 @@ fn a_journal_that_vanished_or_cannot_be_read_is_not_taken_for_a_clean_start() {
     let (_dir, j) = journal(None, Some(FORMAT_1));
     assert!(j.problem.unwrap().ends_with("is missing"));
     assert_eq!(j.entries, Entries { sweep: true, ..known() });
+    // A copy that cannot be understood may have listed changes.
+    for copy in ["garbage", r#"{"version":99}"#] {
+        let (_dir, j) = journal(None, Some(copy));
+        assert!(j.entries.sweep && j.problem.is_some(), "{copy}");
+    }
     let (_dir, j) = journal(None, Some("{}"));
     assert_eq!((j.problem, j.entries), (None, Entries::default()));
     let dir = tempfile::tempdir().unwrap();

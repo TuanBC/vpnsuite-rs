@@ -99,7 +99,8 @@ impl Journal {
     /// not be used is told by [`Self::problem`], and [`Entries::sweep`] is set.
     pub fn load(path: PathBuf) -> Self {
         let backup = fs::read(beside(&path, ".bak")).ok();
-        let usable = backup.as_deref().and_then(|b| parse(b).ok());
+        // Only a copy that says there was nothing to undo makes a missing file harmless.
+        let lost = backup.as_deref().is_some_and(|b| !parse(b).is_ok_and(|entries| entries.is_empty()));
         let (why, content) = match fs::read(&path) {
             Ok(bytes) => match parse(&bytes) {
                 Ok(entries) => return Self { path, entries, problem: None },
@@ -107,7 +108,7 @@ impl Journal {
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Nothing of ours removes it: with changes on record, it is lost.
-                if usable.is_none_or(|entries| entries.is_empty()) {
+                if !lost {
                     return Self { path, entries: Entries::default(), problem: None };
                 }
                 ("is missing".to_owned(), None)
@@ -132,8 +133,12 @@ impl Journal {
     pub fn save(&self) -> Result<()> {
         let content = serde_json::to_vec_pretty(&OnDisk { version: FORMAT, entries: &self.entries })?;
         write_atomic(&self.path, &content, 0o600).with_context(|| format!("cannot write {}", self.path.display()))?;
-        // Without the copy, nothing is lost yet.
-        let _ = write_atomic(&beside(&self.path, ".bak"), &content, 0o600);
+        // Without the copy, nothing is lost yet. One that is out of date could
+        // bring back settings of long ago: better none.
+        let backup = beside(&self.path, ".bak");
+        if write_atomic(&backup, &content, 0o600).is_err() {
+            let _ = fs::remove_file(backup);
+        }
         Ok(())
     }
 }

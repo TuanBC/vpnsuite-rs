@@ -123,7 +123,8 @@ impl Settings {
                 && all.get(&key).is_some_and(|theirs| {
                     let mut trial = usual.clone();
                     trial.insert(key.clone(), theirs.clone());
-                    from_fields(trial).is_none()
+                    // Not of a kind, or not in a range, that is known here.
+                    from_fields(trial).is_none_or(|s| s.checked().fields().get(&key) != Some(theirs))
                 });
             if !foreign {
                 all.insert(key, value);
@@ -194,7 +195,7 @@ mod tests {
     fn a_newer_file_keeps_what_this_version_does_not_understand() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gui.json");
-        std::fs::write(&path, r#"{"version":9,"theme":"solarized","view":2,"added":[1]}"#).unwrap();
+        std::fs::write(&path, r#"{"version":9,"theme":"solarized","view":2,"log_level":7,"added":[1]}"#).unwrap();
         let mut settings = Settings::load(&path);
         assert_eq!((settings.theme, settings.view), (0, 2));
         settings.dormant = true;
@@ -202,6 +203,7 @@ mod tests {
         let written = read(&path).unwrap();
         assert_eq!((&written["version"], &written["theme"]), (&9.into(), &"solarized".into()));
         assert_eq!((&written["added"], &written["dormant"]), (&serde_json::json!([1]), &true.into()));
+        assert_eq!(written["log_level"], 7, "a choice that only the newer version has");
         settings.theme = 1;
         settings.save(&path).unwrap();
         assert_eq!(read(&path).unwrap()["theme"], 1, "what the user chooses counts");

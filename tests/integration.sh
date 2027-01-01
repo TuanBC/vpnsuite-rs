@@ -378,6 +378,7 @@ test_crash() {
     start_daemon
     dead_while_blocked
     sed -i 's/"version": 1,/"version": 99,/' "$journal" "$journal.bak"
+    check "  the journal now claims a newer version" grep -q '"version": 99,' "$journal"
     check "  --recover with a newer journal" recover_alone
     check "    restores everything, DNS included" clean
     start_daemon
