@@ -135,11 +135,17 @@ e2e_is_part_of_the_package() {
     grep -q 'tests/windows-e2e.ps1 OpenVpn' <<<"$job" && grep -q 'tests/windows-e2e.ps1 WireGuard' <<<"$job" &&
         grep -qx '    needs: \[windows, windows-e2e-server\]' <<<"$job" &&
         ! grep -qE '^    if:|continue-on-error:' <<<"$job" &&
-        # A skipped step fails nothing, so the steps that connect have no condition.
-        awk '/^      - / { if (runs && cond) bad = 1; runs = cond = 0 }
-             /^ *(- )?if:/ { cond = 1 }
-             /windows-e2e\.ps1 (Install|Server|OpenVpn)/ { runs = 1 }
-             END { exit bad || (runs && cond) }' <<<"$job"
+        grep -q 'windows-e2e.ps1 OpenVpnLifecycle ' <<<"$job" && grep -q 'windows-e2e.ps1 WireGuardLifecycle ' <<<"$job" &&
+        # A skipped step fails nothing. The first steps that connect have no condition.
+        # The others may only be skipped when the servers did not start, which fails
+        # the job by itself, so that each still runs after another one failed.
+        awk 'function done_step() { if ((first && cond) || (later && other)) bad = 1; first = later = cond = other = 0 }
+             /^      - / { done_step() }
+             /^ *(- )?if:/ { cond = 1
+                 if ($0 !~ /^ *if: [$][{][{] !cancelled[(][)] && steps[.]server[.]outcome == .success. [}][}]$/) other = 1 }
+             /windows-e2e[.]ps1 (Install|Server|OpenVpn) / { first = 1 }
+             /windows-e2e[.]ps1 (WireGuard|OpenVpnLifecycle|WireGuardLifecycle) / { later = 1 }
+             END { done_step(); exit bad }' <<<"$job"
 }
 publishing_needs_the_package() { # WORKFLOW
     local job
