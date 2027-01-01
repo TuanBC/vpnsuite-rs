@@ -24,6 +24,16 @@ impl<B: Backend> NetManager<B> {
             if now != pin || !present {
                 self.put_pin(now.clone())?;
             }
+            // A new address on the same interface and gateway, as after a new DHCP
+            // lease: a connection made from the old one is dead once that is gone.
+            // An address that stays, as an older temporary IPv6 one does, is none.
+            if let Some(source) = self.backend.source_address(ip)
+                && let Some(old) = self.sources.insert(ip, source)
+                && old != source
+                && !self.backend.has_address(old)
+            {
+                self.moved = true;
+            }
         }
         // Another network can look just like the one before, with the same
         // interface and gateway. That the server could not be reached in between

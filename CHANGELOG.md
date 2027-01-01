@@ -58,6 +58,8 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - Network changes are noticed at once, as the system reports them, and not only every two seconds: DNS settings that
   another program rewrote are put back sooner. A connection is also made again when the way to every server was lost and
   came back looking the same, as between two Wi-Fi networks with the same router address.
+  On Linux, also when the computer gets a new address from the same router in place of the old one, which left a
+  connection over TCP dead until the server's timeout.
 - The app and `vpnctl` say so when the service is of a version that does not fit, as after an update. About shows the
   service's version.
 - On Windows the service writes its log to a file of bounded size that only administrators can read, and notes its

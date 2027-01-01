@@ -5,6 +5,7 @@
 #
 #   tests/integration.sh             every group, in parallel, each in its own lab
 #   tests/integration.sh GROUP...    some of: basics package pause network crash blocked filter attacks old ipv6 wireguard signin options routing
+#   tests/integration.sh soak        tests/soak.sh: long, so not part of "every group"
 #
 # VPNSUITE_STRICT=1 (the CI): a skipped check, or a group that checked nothing, fails.
 set -uo pipefail
@@ -13,7 +14,7 @@ groups=(basics package pause network crash blocked filter attacks old ipv6 wireg
 if [[ -z "${VPNSUITE_IN_LAB:-}" ]]; then
     (($#)) && groups=("$@")
     for group in "${groups[@]}"; do
-        [[ "$group" =~ ^(basics|package|pause|network|crash|blocked|filter|attacks|old|ipv6|wireguard|signin|options|routing)$ ]] ||
+        [[ "$group" =~ ^(basics|package|pause|network|crash|blocked|filter|attacks|old|ipv6|wireguard|signin|options|routing|soak)$ ]] ||
             { echo "unknown group: $group" >&2; exit 2; }
     done
     out="$(mktemp -d)"
@@ -33,12 +34,15 @@ if [[ -z "${VPNSUITE_IN_LAB:-}" ]]; then
             ip link set lo up
             VPNSUITE_IN_LAB=1 exec "$0" "$1"' "$0" "$group" >"$out/$group" 2>&1 &
         pids+=($!)
+        # The soak test runs for long: show what it does as it goes.
+        [[ "$group" != soak ]] || { tail -n +1 -f "$out/$group" & follow=$!; }
     done
     result=0
     for i in "${!pids[@]}"; do
         wait "${pids[$i]}" || result=1
-        cat "$out/${groups[$i]}"
+        [[ "${groups[$i]}" == soak ]] || cat "$out/${groups[$i]}"
     done
+    [[ -z "${follow:-}" ]] || { sleep 1; kill "$follow"; }
     rm -rf "$out"
     exit "$result"
 fi
@@ -83,6 +87,7 @@ until_true() { # SECONDS COMMAND...
     done
 }
 in_tunnel() { [[ "$(web)" == 10.8.0.* ]]; }
+legacy_in_tunnel() { [[ "$(web)" == 10.8.1.* ]]; }
 new_route() { client ip route show 192.0.2.0/24 | grep -q vpnsuite0; }
 session_moved() { [[ "$(state)" == connected ]] && in_tunnel; }
 wg_web() { [[ "$(web)" == 10.8.4.2 ]]; }
@@ -315,6 +320,18 @@ test_network() {
     check "  coming back online reconnects" until_true 30 in_tunnel
     "$lab" uplink eth1 up >/dev/null 2>&1
     ctl disconnect >/dev/null
+
+    # The same interface and gateway, but the address that the connection was made
+    # from is gone: over TCP nothing arrives any more.
+    connect legacy vpn vpn
+    client ip addr del 10.80.1.2/24 dev eth0
+    client ip addr add 10.80.1.77/24 dev eth0
+    client ip route replace default via 10.80.1.1 dev eth0 metric 100
+    check "a new address in place of the old: reconnects at once" until_true 20 legacy_in_tunnel
+    client ip addr flush dev eth0 scope global
+    "$lab" uplink eth0 up >/dev/null 2>&1
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
 
     (cat "$lab_dir/profiles/full.ovpn"; echo auth-nocache) >"$work/nocache.ovpn"
     ctl import "$work/nocache.ovpn" >/dev/null
@@ -1698,6 +1715,8 @@ test_routing() {
 }
 
 echo "== $group"
+# shellcheck source=tests/soak.sh
+[[ "$group" != soak ]] || source "$root/tests/soak.sh"
 "test_$group"
 if [[ "${VPNSUITE_STRICT:-}" == 1 ]] && ((passed + failed == 0)); then
     echo "FAIL  the group checked nothing"

@@ -22,6 +22,10 @@ impl<B: Backend> NetManager<B> {
         }
         self.open_next_hops()?;
         self.put_pin(route)?;
+        // What the connection that follows is made from.
+        if let Some(source) = self.backend.source_address(ip) {
+            self.sources.insert(ip, source);
+        }
         self.sync_firewall()
     }
 
