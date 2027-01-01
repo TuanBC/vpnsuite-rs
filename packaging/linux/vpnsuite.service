@@ -22,6 +22,8 @@ StateDirectoryMode=0700
 # another user, and end them.
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE CAP_KILL CAP_SETUID CAP_SETGID
 UMask=0077
+# Memory holds passwords and keys: never write it to disk.
+LimitCORE=0
 MemoryDenyWriteExecute=yes
 SystemCallFilter=@system-service
 SystemCallFilter=~@resources

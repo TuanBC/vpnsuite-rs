@@ -5,6 +5,8 @@
 //! lists. Undoing something that never happened is harmless, so it does not
 //! matter where the crash fell.
 
+mod watch;
+pub use watch::watch_network;
 mod dns;
 mod journal;
 mod manager;
@@ -258,6 +260,12 @@ pub trait Backend: Send {
     fn egress(&self, ip: IpAddr) -> Result<Egress>;
     /// Kill the process if it is still the one recorded.
     fn kill(&mut self, process: &ProcessRef) -> Result<()>;
+    /// Whether the system already knows that this network wants a sign-in on a
+    /// web page before it lets anything through. It only reads what the system
+    /// found out; nothing is contacted for it.
+    fn captive_portal(&self) -> bool {
+        false
+    }
     /// What the computer's own hosts file says about `host`.
     fn hosts(&self, _host: &str) -> Vec<IpAddr> {
         Vec::new()

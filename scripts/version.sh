@@ -21,7 +21,8 @@ case "${1:-}" in
     nightly)
         mark='~'
         git rev-parse -q --verify "refs/tags/v$version" >/dev/null && mark='+'
-        echo "$debian${mark}nightly$(date -u +%Y%m%d).$(git rev-parse --short=7 HEAD)"
+        # SOURCE_DATE_EPOCH lets a build of this nightly be repeated later.
+        echo "$debian${mark}nightly$(date -u ${SOURCE_DATE_EPOCH:+-d "@$SOURCE_DATE_EPOCH"} +%Y%m%d).$(git rev-parse --short=7 HEAD)"
         ;;
     *)
         sed -n '2,5p' "$0"

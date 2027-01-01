@@ -4,9 +4,15 @@
 //! daemon answers with [`ServerMsg`]s. Events are only sent after
 //! [`Command::Subscribe`].
 
+pub mod crash;
+pub mod options;
 pub mod profile;
+pub mod redact;
+pub mod same_user;
+pub mod time;
 pub mod transport;
 
+pub use options::{ProfileOptions, Transport};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -16,9 +22,11 @@ pub const VERSION: &str = match option_env!("VPNSUITE_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 /// Bumped on incompatible wire changes; reported in [`Status::protocol`].
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Upper bound on one wire message. Profiles with inline keys are the largest.
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Longest time detailed logging stays on (24 h).
+pub const MAX_LOG_DETAIL_SECS: u64 = 24 * 60 * 60;
 /// Longest timed pause (24 h).
 pub const MAX_PAUSE_SECS: u64 = 24 * 60 * 60;
 
@@ -40,6 +48,39 @@ fn disguises(c: char) -> bool {
         | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
         // Tags, which can carry a whole hidden text, and the rest of that invisible block.
         | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// The host (and port) of a web address that may be opened in a browser, or
+/// `None` for anything else. Such addresses come from servers, so only plain
+/// `http` and `https` ones pass, in printable ASCII and without the tricks that
+/// make one host look like another.
+pub fn web_host(url: &str) -> Option<&str> {
+    if url.len() > 2048 || !url.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"' | b'<' | b'>')) {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => {
+            let (address, after) = v6.split_once(']')?;
+            address.parse::<std::net::Ipv6Addr>().ok()?;
+            (address, if after.is_empty() { None } else { Some(after.strip_prefix(':')?) })
+        }
+        None => {
+            let (host, port) = authority.split_once(':').map_or((authority, None), |(h, p)| (h, Some(p)));
+            if !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')) {
+                return None;
+            }
+            (host, port)
+        }
+    };
+    if host.is_empty() || port.is_some_and(|p| p.parse::<u16>().is_err()) {
+        return None;
+    }
+    Some(authority)
 }
 
 /// A string that is wiped on drop and never shown by `Debug`.
@@ -99,6 +140,16 @@ pub enum Command {
     RemoveProfile {
         profile_id: String,
     },
+    /// Replace the settings of a profile. They apply from the next connect.
+    SetProfileOptions {
+        profile_id: String,
+        options: ProfileOptions,
+    },
+    /// Give a profile another name; everything else, its id included, stays.
+    RenameProfile {
+        profile_id: String,
+        name: String,
+    },
     Connect {
         profile_id: String,
         credentials: Credentials,
@@ -129,6 +180,10 @@ pub enum Command {
     },
     TelemetryHistory,
     LeakCheck,
+    /// Record details ([`Severity::Debug`]) for this long; 0 ends it.
+    SetLogDetail {
+        duration_secs: u64,
+    },
     /// Reply with the current status, then stream [`Event`]s.
     Subscribe,
 }
@@ -147,7 +202,7 @@ pub enum Reply {
     Error(String),
     Status(Box<Status>),
     Profiles(Vec<ProfileInfo>),
-    Imported { profile: ProfileInfo, warnings: Vec<String> },
+    Imported { profile: Box<ProfileInfo>, warnings: Vec<String> },
     Logs(Vec<LogLine>),
     Telemetry(Vec<Sample>),
     LeakCheck(LeakReport),
@@ -183,6 +238,9 @@ pub enum State {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub protocol: u32,
+    /// The daemon's [`VERSION`]; empty from daemons that do not say.
+    #[serde(default)]
+    pub version: String,
     pub state: State,
     /// Human-readable progress such as "Authenticating".
     pub detail: String,
@@ -192,6 +250,9 @@ pub struct Status {
     pub connected_secs: Option<u64>,
     /// Seconds until auto-resume; `None` when not paused or paused indefinitely.
     pub pause_remaining_secs: Option<u64>,
+    /// Seconds for which details are still logged; `None` when they are not.
+    #[serde(default)]
+    pub detailed_log_secs: Option<u64>,
     /// Why the last session failed, cleared by the next connect.
     pub last_error: Option<String>,
     /// The last failure was a rejected username, password or passphrase.
@@ -200,7 +261,31 @@ pub struct Status {
     /// [`Command::Connect`]; otherwise [`Command::Respond`].
     #[serde(default)]
     pub challenge: Option<Challenge>,
+    /// The web page on which the server wants the user to sign in. It passed
+    /// [`web_host`]; a client shows it and opens it only when asked to.
+    #[serde(default)]
+    pub sign_in_url: Option<String>,
     pub session: Option<SessionDetails>,
+}
+
+impl Status {
+    /// What to tell the user if the daemon that sent this speaks another
+    /// version of the protocol than this program, which is so after an update
+    /// until both have been restarted.
+    pub fn mismatch(&self) -> Option<String> {
+        if self.protocol == PROTOCOL_VERSION {
+            return None;
+        }
+        let restart = if self.protocol > PROTOCOL_VERSION {
+            "Close this program and start it again"
+        } else {
+            "Restart the VPN service, or the computer"
+        };
+        let service = if self.version.is_empty() { "unknown".to_owned() } else { printable(&self.version) };
+        Some(format!(
+            "The VPN service (version {service}) and this program (version {VERSION}) do not fit together. {restart}."
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,6 +365,8 @@ pub struct ProfileInfo {
     /// See [`profile::Profile::weaknesses`].
     #[serde(default)]
     pub weaknesses: Vec<String>,
+    #[serde(default)]
+    pub options: ProfileOptions,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -390,6 +477,41 @@ mod tests {
         }
         // Ordinary text of other scripts stays.
         assert_eq!(printable("Zürich 東京 العربية 🔒"), "Zürich 東京 العربية 🔒");
+    }
+
+    #[test]
+    fn only_plain_web_addresses_may_be_opened() {
+        for (url, host) in [
+            ("https://sso.example/login?a=1&b=%20#x", "sso.example"),
+            ("HTTP://10.0.0.1:8080", "10.0.0.1:8080"),
+            ("https://[2001:db8::1]:443/", "[2001:db8::1]:443"),
+            ("https://xn--bcher-kva.example", "xn--bcher-kva.example"),
+        ] {
+            assert_eq!(web_host(url), Some(host), "{url}");
+        }
+        for url in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://h/",
+            "https:/h",
+            "https://",
+            "https://:443/",
+            "https://bank.example@evil.example/",
+            "https://evil.example\\@bank.example/",
+            "https://h/a b",
+            "https://h/\n",
+            "https://h/\u{202e}",
+            "https://bücher.example/",
+            "https://h%2e/",
+            "https://h:99999/",
+            "https://[nonsense]/",
+            "https://[::1]evil/",
+            "-https://h",
+        ] {
+            assert_eq!(web_host(url), None, "{url:?}");
+        }
+        assert_eq!(web_host(&format!("https://h/{}", "a".repeat(3000))), None);
     }
 
     #[test]

@@ -43,7 +43,7 @@
 //! The program itself is built with CMake; see the README. A Tokio runtime is needed.
 
 use ipnet::IpNet;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -131,6 +131,17 @@ pub enum Event {
         data: Option<String>,
         control: Option<String>,
     },
+    /// The server wants the user to sign in on a web page. The address is the
+    /// server's: check it before opening it, show it, and do not log it.
+    OpenUrl {
+        url: String,
+    },
+    /// The server holds the sign-in until something happens elsewhere, such as
+    /// a sign-in on a web page or an approval on a phone.
+    AuthPending {
+        /// How long the server says it waits.
+        timeout_secs: Option<u64>,
+    },
     /// Bytes since the session began.
     Stats {
         received: u64,
@@ -208,6 +219,57 @@ struct Helper {
     process: platform::Process,
 }
 
+/// Longest line accepted from the engine. A tunnel configuration with thousands
+/// of routes stays well below it.
+const MAX_LINE: usize = 1024 * 1024;
+/// Longest text of an event. Log lines may be as long as a line, because the core
+/// lists everything a server sends in one of them.
+const MAX_TEXT: usize = 16 * 1024;
+
+/// The next line of `reader`, without holding more than `max` bytes of it. What
+/// is longer is skipped to its end, and reported in its place. Bytes that are
+/// not UTF-8 are replaced.
+async fn next_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R, max: usize) -> io::Result<Option<String>> {
+    let mut line = Vec::new();
+    let mut overlong = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() && line.is_empty() && !overlong {
+            return Ok(None);
+        }
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let part = &chunk[..end.unwrap_or(chunk.len())];
+        overlong |= part.len() > max - line.len();
+        if overlong {
+            line.clear();
+        } else {
+            line.extend_from_slice(part);
+        }
+        let done = end.is_some() || chunk.is_empty();
+        let used = end.map_or(chunk.len(), |i| i + 1);
+        reader.consume(used);
+        if done {
+            break;
+        }
+    }
+    if overlong {
+        return Ok(Some(format!("a line of the engine was longer than {max} bytes and was dropped")));
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+}
+
+fn shorten(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let end = (0..=max).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+        text.truncate(end);
+        text.push_str(" [shortened]");
+    }
+    text
+}
+
 /// Handle to a session. Methods only send a request and return at once; after the
 /// session has ended they do nothing. Dropping it ends the engine.
 pub struct Engine {
@@ -222,12 +284,13 @@ impl Engine {
         let Helper { mut stdin, output, pid, process } = platform::start(options)?;
 
         // Bounded, so that a flood of output waits in the engine, not in our memory.
-        let (lines_tx, mut lines) = mpsc::channel(256);
+        // Few, because each may be `MAX_LINE` long; the engine waits meanwhile.
+        let (lines_tx, mut lines) = mpsc::channel(16);
         for stream in output {
             let tx = lines_tx.clone();
             tokio::spawn(async move {
-                let mut reader = BufReader::new(stream).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
+                let mut reader = BufReader::new(stream);
+                while let Ok(Some(line)) = next_line(&mut reader, MAX_LINE).await {
                     let _ = tx.send(line).await;
                 }
             });
@@ -269,18 +332,21 @@ impl Engine {
             profile.push_str("\nsetenv CLIENT_CERT 0\n");
         }
         let client = config.client.as_deref().unwrap_or(concat!("ovpn-engine ", env!("CARGO_PKG_VERSION")));
-        session.send(&serde_json::json!({
-            "cmd": "start",
-            "client": client,
-            "config": *profile,
-            "username": config.username,
-            "password": *config.password,
-            "response": *config.response,
-            "password_has_code": config.password_has_code,
-            "cookie": *config.challenge_cookie,
-            "key_passphrase": *config.key_passphrase,
-            "allow_legacy_ciphers": config.allow_legacy_ciphers,
-        }));
+        // Written straight from the borrowed texts into a buffer that is wiped,
+        // so that no other copy of them is made here.
+        let start = Start {
+            cmd: "start",
+            client,
+            config: &profile,
+            username: &config.username,
+            password: &config.password,
+            response: &config.response,
+            password_has_code: config.password_has_code,
+            cookie: &config.challenge_cookie,
+            key_passphrase: &config.key_passphrase,
+            allow_legacy_ciphers: config.allow_legacy_ciphers,
+        };
+        let _ = session.requests.send(start.line()?);
         Ok(session)
     }
 
@@ -295,7 +361,10 @@ impl Engine {
 
     /// Answer an [`Event::Challenge`] that came without a cookie.
     pub fn respond(&self, answer: &str) {
-        self.send(&serde_json::json!({"cmd": "respond", "text": answer}));
+        let respond = Respond { cmd: "respond", text: answer };
+        if let Ok(line) = wiped_line(&respond, answer.len()) {
+            let _ = self.requests.send(line);
+        }
     }
 
     /// The network changed: contact the server again.
@@ -317,6 +386,44 @@ impl Engine {
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }
+}
+
+/// The first line for the engine. It holds every secret of the session.
+#[derive(Serialize)]
+struct Start<'a> {
+    cmd: &'a str,
+    client: &'a str,
+    config: &'a str,
+    username: &'a str,
+    password: &'a str,
+    response: &'a str,
+    password_has_code: bool,
+    cookie: &'a str,
+    key_passphrase: &'a str,
+    allow_legacy_ciphers: bool,
+}
+
+impl Start<'_> {
+    fn line(&self) -> io::Result<Zeroizing<Vec<u8>>> {
+        let texts = [self.client, self.config, self.username, self.password, self.response, self.cookie];
+        wiped_line(self, texts.iter().map(|t| t.len()).sum::<usize>() + self.key_passphrase.len())
+    }
+}
+
+#[derive(Serialize)]
+struct Respond<'a> {
+    cmd: &'a str,
+    text: &'a str,
+}
+
+/// `message` as a line, in a buffer that is wiped on drop. `text` is how many
+/// bytes of text it holds: the buffer is made large enough for all of them
+/// escaped, because a buffer that grows leaves its old content behind.
+fn wiped_line(message: &impl Serialize, text: usize) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut line = Zeroizing::new(Vec::with_capacity(6 * text + 512));
+    serde_json::to_writer(&mut *line, message)?;
+    line.push(b'\n');
+    Ok(line)
 }
 
 #[derive(Deserialize)]
@@ -453,8 +560,8 @@ pub fn fuzz_line(line: &str) {
 
 fn parse(line: &str) -> Vec<Event> {
     match serde_json::from_str(line) {
-        Ok(Wire::Log { text }) => log(text),
-        Ok(Wire::Event { name, info, fatal }) => progress(&name, &info, fatal),
+        Ok(Wire::Log { text }) => log(text), // as long as a line may be
+        Ok(Wire::Event { name, info, fatal }) => progress(&shorten(name, 100), &shorten(info, MAX_TEXT), fatal),
         Ok(Wire::Protect { id, ip }) => vec![Event::Protect { id, ip }],
         Ok(Wire::Tun { id, dev, config }) => {
             vec![Event::Tunnel { id, settings: Box::new(tunnel_settings(dev, *config)) }]
@@ -474,7 +581,12 @@ fn parse(line: &str) -> Vec<Event> {
 
 /// The core reports ciphers only in its log. Servers influence other log lines,
 /// so only accept the exact form and position in which the core writes them.
-fn log(text: String) -> Vec<Event> {
+fn log(mut text: String) -> Vec<Event> {
+    // The core writes what the server sends to its log, too.
+    if let Some(at) = ["WEB_AUTH:", "OPEN_URL:"].iter().filter_map(|m| text.find(m)).min() {
+        text.truncate(at);
+        text.push_str("(sign-in address left out)");
+    }
     let mut events = Vec::new();
     let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
     if text.starts_with("PROTOCOL OPTIONS:") {
@@ -510,6 +622,21 @@ fn text_challenge(info: &str) -> Option<Event> {
     Some(Event::Challenge { text: text.to_owned(), echo, cookie: None })
 }
 
+/// `OPEN_URL:URL`, or `WEB_AUTH:FLAGS:URL`.
+fn sign_in_url(info: &str) -> Option<&str> {
+    if let Some(url) = info.strip_prefix("OPEN_URL:") {
+        return Some(url);
+    }
+    info.strip_prefix("WEB_AUTH:")?.split_once(':').map(|(_, url)| url)
+}
+
+/// The number in `timeout N`, among the words of `AUTH_PENDING`.
+fn pending_timeout(info: &str) -> Option<u64> {
+    let mut words = info.split([' ', ',', ':']);
+    words.find(|w| *w == "timeout")?;
+    words.next()?.parse().ok()
+}
+
 fn progress(name: &str, info: &str, fatal: bool) -> Vec<Event> {
     let step = match name {
         "RESOLVE" => Some(Step::Resolving),
@@ -522,7 +649,15 @@ fn progress(name: &str, info: &str, fatal: bool) -> Vec<Event> {
     };
     // The info of a dynamic challenge is the cookie, which must not be logged.
     let secret = name == "DYNAMIC_CHALLENGE";
-    let text = if info.is_empty() || secret { name.to_owned() } else { format!("{name}: {info}") };
+    // The address of a sign-in page may hold a token for this session.
+    let url = if name == "INFO" { sign_in_url(info) } else { None };
+    let text = if info.is_empty() || secret {
+        name.to_owned()
+    } else if url.is_some() {
+        format!("{name}: the server sent a sign-in address")
+    } else {
+        format!("{name}: {info}")
+    };
     let mut events = vec![Event::Log(text)];
     events.extend(step.map(Event::Step));
     if name == "INFO" {
@@ -531,9 +666,9 @@ fn progress(name: &str, info: &str, fatal: bool) -> Vec<Event> {
     let challenge = if secret { dynamic_challenge(info) } else { None };
     let asked = challenge.is_some();
     events.extend(challenge);
-    if name == "INFO" && (info.starts_with("OPEN_URL") || info.starts_with("WEB_AUTH")) {
-        let message = "This server requires signing in with a browser, which is not supported yet".into();
-        events.push(Event::Fatal(Failure { message, credentials: false }));
+    events.extend(url.map(|url| Event::OpenUrl { url: url.to_owned() }));
+    if name == "AUTH_PENDING" {
+        events.push(Event::AuthPending { timeout_secs: pending_timeout(info) });
     }
     if fatal {
         let readable = name.replace('_', " ").to_lowercase();
@@ -660,9 +795,80 @@ mod tests {
     }
 
     #[test]
+    fn sign_in_pages_are_passed_on_and_not_logged() {
+        for (info, url) in [
+            ("OPEN_URL:https://sso.example/a?t=secret", "https://sso.example/a?t=secret"),
+            ("WEB_AUTH::https://sso.example/b", "https://sso.example/b"),
+            ("WEB_AUTH:hidden,proxy:https://sso.example/c:8443/x", "https://sso.example/c:8443/x"),
+        ] {
+            let events = progress("INFO", info, false);
+            let [Event::Log(log), Event::OpenUrl { url: got }] = &events[..] else { panic!("{events:?}") };
+            assert_eq!(got, url);
+            assert!(!log.contains("sso.example"), "{log}");
+        }
+        // Only the server's messages may send one.
+        assert_eq!(progress("WARNING", "OPEN_URL:https://x", false).len(), 1);
+        let events = log("EVENT: INFO WEB_AUTH::https://sso.example/?t=secret".into());
+        let [Event::Log(line)] = &events[..] else { panic!() };
+        assert_eq!(line, "EVENT: INFO (sign-in address left out)");
+        for (info, timeout) in [("timeout 600", Some(600)), ("timeout:60,webauth", Some(60)), ("webauth", None)] {
+            let events = progress("AUTH_PENDING", info, false);
+            assert!(matches!(events.last(), Some(Event::AuthPending { timeout_secs }) if *timeout_secs == timeout));
+        }
+    }
+
+    #[test]
     fn unstructured_output_becomes_a_log_line() {
         assert!(matches!(&parse("terminate called")[..], [Event::Log(l)] if l == "terminate called"));
         assert!(parse("").is_empty());
+    }
+
+    #[tokio::test]
+    async fn endless_lines_are_dropped_and_texts_shortened() {
+        let long = "x".repeat(100);
+        let input = format!("one\r\n{long}\ntwo\n\nbad \u{fffd}\n{long}");
+        let mut bytes = input.into_bytes();
+        bytes.extend_from_slice(b"\n\xff\nlast");
+        // A small buffer, so that lines arrive in pieces.
+        let mut reader = BufReader::with_capacity(7, &bytes[..]);
+        let mut lines = Vec::new();
+        while let Some(line) = next_line(&mut reader, 10).await.unwrap() {
+            lines.push(line);
+        }
+        let dropped = "a line of the engine was longer than 10 bytes and was dropped";
+        assert_eq!(lines, ["one", dropped, "two", "", "bad \u{fffd}", dropped, "\u{fffd}", "last"]);
+
+        let huge = "é".repeat(MAX_TEXT);
+        assert!(shorten(huge.clone(), MAX_TEXT).ends_with("é [shortened]"));
+        let line = serde_json::json!({"t": "event", "name": "INFO", "info": huge, "fatal": true}).to_string();
+        let texts = parse(&line).into_iter().map(|e| match e {
+            Event::Log(t) => t.len(),
+            Event::Fatal(f) => f.message.len(),
+            _ => 0,
+        });
+        assert!(texts.max().unwrap() < MAX_TEXT + 100);
+    }
+
+    #[test]
+    fn the_start_line_is_built_without_growing() {
+        // Control characters are the longest when escaped.
+        let secret = "\u{1}\"\\\n".repeat(200);
+        let start = Start {
+            cmd: "start",
+            client: "c",
+            config: &secret,
+            username: &secret,
+            password: &secret,
+            response: &secret,
+            password_has_code: true,
+            cookie: &secret,
+            key_passphrase: &secret,
+            allow_legacy_ciphers: false,
+        };
+        let line = start.line().unwrap();
+        assert!(line.len() <= 6 * (6 * secret.len() + 1) + 512 && line.ends_with(b"}\n"));
+        let value: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!((value["cmd"].as_str(), value["password"].as_str()), (Some("start"), Some(&secret[..])));
     }
 
     #[test]

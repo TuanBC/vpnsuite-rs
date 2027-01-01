@@ -14,10 +14,12 @@ Both contain:
 | File | |
 | :--- | :--- |
 | `vpnsuite_<version>_amd64.deb` | Ubuntu 24.04 |
+| `vpnsuite_<version>_arm64.deb` | Ubuntu 24.04 on 64-bit ARM (experimental) |
+| `vpnsuite-<version>-1.fc43.x86_64.rpm` | Fedora 43 (experimental) |
 | `vpnsuite-<version>-setup.exe` | Windows installer, 64-bit (experimental) |
 | `vpnsuite-<version>-portable.zip` | Windows without installing, 64-bit (experimental) |
-| `vpnsuite_<version>.cdx.json`, `vpnsuite-<version>-windows.cdx.json` | SBOMs: what is inside, including the C libraries and drivers |
-| `SHA256SUMS`, `SHA256SUMS-windows` | Checksums of the Linux and Windows files |
+| `vpnsuite_<version>.cdx.json`, `…-arm64.cdx.json`, `…-fedora.cdx.json`, `vpnsuite-<version>-windows.cdx.json` | SBOMs: what is inside, including the C libraries and drivers |
+| `SHA256SUMS`, `SHA256SUMS-arm64`, `SHA256SUMS-fedora`, `SHA256SUMS-windows` | Checksums of the files of each system |
 
 For a release candidate `0.2.0-rc.1`, the Linux names say `0.2.0.rc.1` and the Windows names `0.2.0-rc.1`.
 
@@ -57,7 +59,8 @@ KERNEL_DIR="$PWD/target/kernel" scripts/ci.sh
 ```
 
 Read the `NOT CHECKED` lines at the end: what needs a tool or a login that is missing is left out. That is lintian, the
-upgrade from the last release (`gh`), and the Windows engine under Wine. Nothing that runs on Windows is checked at all:
+upgrade from the last release (`gh`), the `.rpm` (Docker, `tests/rpm/run.sh`), and the Windows engine under Wine. The ARM
+package is only built by the CI. Nothing that runs on Windows is checked at all:
 no tests of the Windows code, and nothing of the installer or the portable version. The package job's list of system
 packages is in `.github/workflows/package.yml`.
 
@@ -65,13 +68,25 @@ On a release commit whose tag exists (`scripts/release.sh tag`):
 
 ```bash
 scripts/release-notes.sh 0.2.0 >notes.md
-gh release create v0.2.0 --verify-tag --draft --notes-file notes.md dist/release/*
+gh release create v0.2.0 --verify-tag --draft --notes-file notes.md dist/release/* dist/release-fedora/*
 ```
 
 Look at the draft on GitHub, then publish it there. The Windows files are built by `scripts/package-windows.sh`, only on
 Windows, into `dist/release-windows`: programs cross-compiled on Linux crashed there. To publish them too, run
 `tests/windows-package.ps1` and `tests/windows-portable.ps1` there, copy the folder to the Linux computer, scan its SBOM
 with `scripts/security-scan.sh sbom`, and add the files to the draft before you publish it.
+
+## Reproducible builds
+
+`scripts/reproduce.sh` builds the last commit twice, in two places, and compares the files byte for byte; the weekly run
+of `watch.yml` does it for the `.deb` on Ubuntu. Times come from the commit (`SOURCE_DATE_EPOCH`), and the programs are
+built without the paths of the build machine.
+
+To rebuild a released file, check out its tag on the same system (Ubuntu 24.04 for the `.deb`) and run
+`scripts/package.sh`; for a nightly, set `SOURCE_DATE_EPOCH` to a time on the day in its name and run
+`scripts/package.sh nightly`. The result matches only with the same versions of the compiler and of the system packages,
+which change over time: Rust is pinned, the C and C++ compiler and libraries are not. Time stamps also follow
+`SOURCE_DATE_EPOCH`, so for a nightly they differ from the published file. Windows files are not reproducible.
 
 ## Watching what was published
 
@@ -80,7 +95,8 @@ with `scripts/security-scan.sh sbom`, and add the files to the draft before you 
 - newer versions of what scripts pin by hand (`scripts/check-updates.sh`): OpenVPN 3 Core, Wintun, wireguard-nt, Inno
   Setup, the scanners;
 - vulnerabilities in OpenVPN 3 Core, and in what the newest release and nightly contain, by their SBOMs;
-- findings of the slower tests: the end-to-end tests with a sanitized engine, and longer fuzzing.
+- findings of the slower tests: the end-to-end tests with a sanitized engine, and longer fuzzing;
+- a `.deb` that two builds of the same commit make differently.
 
 It adds a comment when a check fails or the list changes, because GitHub tells nobody about an edited text, and closes
 the issue when there is nothing left.

@@ -27,7 +27,8 @@ pub async fn forget(profile_id: &str) -> Result<()> {
 /// The Secret Service (GNOME Keyring, KWallet, KeePassXC). `Dh` keeps the
 /// password encrypted on the message bus.
 #[cfg(target_os = "linux")]
-mod system {
+#[cfg_attr(test, allow(dead_code))]
+mod os {
     use super::{Result, Zeroizing};
     use secret_service::{EncryptionType, SecretService};
     use std::collections::HashMap;
@@ -65,7 +66,8 @@ mod system {
 
 /// Windows Credential Manager. Its calls return at once, so they may run here.
 #[cfg(windows)]
-mod system {
+#[cfg_attr(test, allow(dead_code))]
+mod os {
     use super::{Result, Zeroizing};
     use keyring::{Entry, Error};
 
@@ -89,10 +91,46 @@ mod system {
     }
 }
 
+#[cfg(not(test))]
+use os as system;
+
+/// Stands in for the keychain in tests.
+#[cfg(test)]
+mod system {
+    use super::{Result, Zeroizing};
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    static STORE: LazyLock<Mutex<HashMap<String, Vec<u8>>>> = LazyLock::new(Default::default);
+
+    pub async fn load(profile_id: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        Ok(STORE.lock().unwrap().get(profile_id).cloned().map(Zeroizing::new))
+    }
+
+    pub async fn save(profile_id: &str, secret: &[u8]) -> Result<()> {
+        STORE.lock().unwrap().insert(profile_id.into(), secret.to_vec());
+        Ok(())
+    }
+
+    pub async fn forget(profile_id: &str) -> Result<()> {
+        STORE.lock().unwrap().remove(profile_id);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use vpnsuite_protocol::Secret;
+
+    #[tokio::test]
+    async fn saved_loaded_and_forgotten() {
+        let credentials = Credentials { username: "me".into(), ..Default::default() };
+        save("keychain-test", &credentials).await.unwrap();
+        assert_eq!(load("keychain-test").await.unwrap().unwrap().username, "me");
+        forget("keychain-test").await.unwrap();
+        assert!(load("keychain-test").await.unwrap().is_none());
+    }
 
     #[test]
     fn one_time_codes_are_not_remembered() {

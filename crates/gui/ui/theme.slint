@@ -33,6 +33,8 @@ export global Theme {
 }
 
 export global Icons {
+    out property <image> settings: @image-url("icons/settings.svg");
+    out property <image> more: @image-url("icons/more.svg");
     out property <image> shield: @image-url("icons/shield.svg");
     out property <image> chart: @image-url("icons/chart.svg");
     out property <image> details: @image-url("icons/details.svg");
@@ -84,6 +86,8 @@ export component ActionButton inherits Rectangle {
     accessible-enabled: root.enabled;
     accessible-action-default => { root.clicked(); }
 
+    public function take-focus() { focus.focus(); }
+
     content := HorizontalLayout {
         alignment: center;
         padding-left: 16px;
@@ -131,6 +135,8 @@ export component IconButton inherits Rectangle {
     in property <bool> enabled: true;
     callback clicked;
 
+    public function take-focus() { focus.focus(); }
+
     width: 36px;
     height: 36px;
     border-radius: 18px;
@@ -163,5 +169,30 @@ export component IconButton inherits Rectangle {
             }
             reject
         }
+    }
+}
+
+// Text that can be selected and copied.
+export component Selectable inherits TextInput {
+    read-only: true;
+    single-line: false;
+    wrap: word-wrap;
+    color: Theme.text;
+    font-size: 13px;
+    selection-background-color: Theme.accent;
+    selection-foreground-color: Theme.on-accent;
+}
+
+// Puts a text on the clipboard: Slint only offers that for text in a field.
+export component Clipboard inherits Rectangle {
+    width: 0px;
+    height: 0px;
+    visible: false;
+    hidden := TextInput { }
+    public function copy(text: string) {
+        hidden.text = text;
+        hidden.select-all();
+        hidden.copy();
+        hidden.text = "";
     }
 }

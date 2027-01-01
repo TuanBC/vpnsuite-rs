@@ -10,6 +10,7 @@
 # Prerequisites: cargo build --release --workspace; dpkg-deb.
 
 set -eu
+umask 022 # the modes of the directories in the package must not depend on the builder
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 REPO_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/../.." && pwd)
@@ -66,6 +67,18 @@ install -m 0644 "$SCRIPT_DIR/$PKG.desktop" "$STAGE/usr/share/applications/$PKG.d
 install -m 0644 "$SCRIPT_DIR/$PKG.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/$PKG.svg"
 
 mkdir -p "$STAGE/usr/share/doc/$PKG" "$STAGE/usr/share/lintian/overrides"
+# Manual pages and shell completions, from the program itself.
+mkdir -p "$STAGE/usr/share/man/man1" "$STAGE/usr/share/bash-completion/completions" \
+    "$STAGE/usr/share/zsh/vendor-completions" "$STAGE/usr/share/fish/vendor_completions.d"
+"$REL_DIR/vpnctl" man-pages "$STAGE/usr/share/man/man1"
+gzip -9n "$STAGE"/usr/share/man/man1/*.1
+"$REL_DIR/vpnctl" completions bash >"$STAGE/usr/share/bash-completion/completions/vpnctl"
+"$REL_DIR/vpnctl" completions zsh >"$STAGE/usr/share/zsh/vendor-completions/_vpnctl"
+"$REL_DIR/vpnctl" completions fish >"$STAGE/usr/share/fish/vendor_completions.d/vpnctl.fish"
+chmod 0644 "$STAGE"/usr/share/man/man1/* "$STAGE/usr/share/bash-completion/completions/vpnctl" \
+    "$STAGE/usr/share/zsh/vendor-completions/_vpnctl" "$STAGE/usr/share/fish/vendor_completions.d/vpnctl.fish"
+# Not installed as a unit: connecting by itself is for the administrator to turn on.
+install -D -m 0644 "$SCRIPT_DIR/examples/$PKG-connect@.service" "$STAGE/usr/share/doc/$PKG/examples/$PKG-connect@.service"
 # Debian systems have the text of the GPL; packages refer to it.
 {
     printf 'VPN Suite is licensed under GPL-3.0-only, with the additional permission below.\n'
@@ -75,7 +88,7 @@ mkdir -p "$STAGE/usr/share/doc/$PKG" "$STAGE/usr/share/lintian/overrides"
 chmod 0644 "$STAGE/usr/share/doc/$PKG/copyright"
 # Debian wants a changelog of its own form; ours comes with it.
 printf '%s (%s) stable; urgency=medium\n\n  * See CHANGELOG.md.gz.\n\n -- The vpnsuite authors <root@localhost>  %s\n' \
-    "$PKG" "$VERSION" "$(date -R)" | gzip -9n >"$STAGE/usr/share/doc/$PKG/changelog.gz"
+    "$PKG" "$VERSION" "$(date -u -R ${SOURCE_DATE_EPOCH:+-d "@$SOURCE_DATE_EPOCH"})" | gzip -9n >"$STAGE/usr/share/doc/$PKG/changelog.gz"
 gzip -9nc "$REPO_DIR/CHANGELOG.md" >"$STAGE/usr/share/doc/$PKG/CHANGELOG.md.gz"
 chmod 0644 "$STAGE/usr/share/doc/$PKG/changelog.gz" "$STAGE/usr/share/doc/$PKG/CHANGELOG.md.gz"
 install -m 0644 "$SCRIPT_DIR/$PKG.lintian-overrides" "$STAGE/usr/share/lintian/overrides/$PKG"
@@ -119,6 +132,28 @@ fi
 # The protocol helpers run as this account. It owns nothing.
 if ! getent passwd vpnsuite-engine >/dev/null; then
     useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin vpnsuite-engine
+fi
+
+# The account behind "sudo apt install" or pkexec, if there is one besides root.
+installing_user() {
+    user=${SUDO_USER:-}
+    if [ -z "$user" ] && [ -n "${PKEXEC_UID:-}" ]; then
+        user=$(getent passwd "$PKEXEC_UID" | cut -d: -f1)
+    fi
+    [ -n "$user" ] && [ "$user" != root ] && getent passwd "$user" >/dev/null && printf '%s' "$user"
+}
+
+# Who may control the VPN. As on Windows, whoever installs it may, and is told.
+# Only at the first installation, so that taking somebody out again lasts.
+if [ "$1" = "configure" ] && [ -z "${2:-}" ]; then
+    if name=$(installing_user) && usermod -aG vpnsuite "$name"; then
+        echo "vpnsuite: $name may now control the VPN. Sign out and in again first."
+        echo "vpnsuite: to take that back: sudo gpasswd -d $name vpnsuite"
+    else
+        echo "vpnsuite: nobody but root may control the VPN yet. To let someone:"
+        echo "vpnsuite:     sudo usermod -aG vpnsuite NAME"
+        echo "vpnsuite: then they sign out and in again."
+    fi
 fi
 
 # The packet filter is there while traffic is protected. Versions before it show

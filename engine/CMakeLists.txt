@@ -56,8 +56,15 @@ else()
     include(CheckPIESupported)
     check_pie_supported()
     set_target_properties(ovpn3-engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    # Stop a memory error from jumping to code of the attacker's choice. Each
+    # processor has its own option, and the compiler refuses the other's.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+        target_compile_options(ovpn3-engine PRIVATE -fcf-protection=full)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+        target_compile_options(ovpn3-engine PRIVATE -mbranch-protection=standard)
+    endif()
     target_compile_options(ovpn3-engine PRIVATE
-        -fstack-protector-strong -fstack-clash-protection -fcf-protection=full
+        -fstack-protector-strong -fstack-clash-protection
         -ftrivial-auto-var-init=zero -fstrict-flex-arrays=3 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -D_GLIBCXX_ASSERTIONS)
     target_link_options(ovpn3-engine PRIVATE -Wl,-z,relro,-z,now,-z,noexecstack)
 endif()

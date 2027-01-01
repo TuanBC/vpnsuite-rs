@@ -15,7 +15,7 @@ cargo build --release
 cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings          # Windows: compiles only
 tests/integration.sh                          # root; all groups in parallel, about 30 s
-tests/integration.sh network                  # one group: basics, package, pause, network, crash, blocked, filter, attacks, old, ipv6, wireguard
+tests/integration.sh network                  # one group: basics, package, pause, network, crash, blocked, filter, attacks, old, ipv6, wireguard, signin, options
 scripts/build-engine-windows.sh                # ovpn3-engine.exe with MinGW
 tests/windows-engine/run.sh                    # root; runs it under Wine with a stand-in for wintun.dll
 packaging/linux/build-deb.sh                  # dist/vpnsuite_*.deb

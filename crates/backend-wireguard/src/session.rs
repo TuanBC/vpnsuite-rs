@@ -13,6 +13,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{Mutex, PoisonError},
 };
+use vpnsuite_backend::Severity;
 use vpnsuite_backend::{BackendEvent, EventSink, Progress, Stats, TunnelSession};
 #[cfg(unix)]
 use {crate::device::Driver, vpnsuite_core_net::ProcessRef};
@@ -178,6 +179,22 @@ fn addresses(answer: Option<Vec<IpAddr>>, host: &str, port: u16) -> std::io::Res
     }
 }
 
+/// The addresses to try, in order, for a peer that uses `known`; none to stay.
+/// `rotate`: it did not answer there, so the others come first, one after the
+/// other on each retry.
+fn candidates(mut found: Vec<SocketAddr>, known: Option<&SocketAddr>, rotate: bool) -> Vec<SocketAddr> {
+    let Some(known) = known.filter(|known| found.contains(known)) else { return found };
+    if !rotate {
+        return Vec::new();
+    }
+    // Name servers change the order of their answers.
+    found.sort();
+    found.dedup();
+    let at = found.iter().position(|a| a == known).unwrap_or(0);
+    found.rotate_left(at);
+    found.split_off(1)
+}
+
 /// Whether a process has given up every identity but `uid`.
 #[cfg(unix)]
 fn runs_as(pid: u32, uid: u32) -> bool {
@@ -197,8 +214,8 @@ impl Session {
         self.shared.end(reason);
     }
 
-    fn log(&self, text: impl Into<String>) {
-        self.shared.emit(BackendEvent::Log(text.into()));
+    fn log(&self, severity: Severity, text: impl Into<String>) {
+        self.shared.emit(BackendEvent::Note(severity, text.into()));
     }
 
     fn progress(&self, progress: Progress) {
@@ -221,7 +238,7 @@ impl Session {
 
     fn session(&mut self) -> Result<(), End> {
         self.progress(Progress::Resolving);
-        self.resolve()?;
+        self.resolve(false)?;
         if self.addresses.is_empty() {
             return Err(anyhow!("The server cannot be found or reached").into());
         }
@@ -294,11 +311,12 @@ impl Session {
                     if !explained {
                         explained = true;
                         self.log(
+                            Severity::Warning,
                             "No answer from the server. WireGuard gives no reason: check the keys, the address and port, \
                              and that UDP is not blocked",
                         );
                     }
-                    self.resolve()?;
+                    self.resolve(true)?;
                     self.recreate_peers()?;
                     Link::Waiting(now + RETRY)
                 }
@@ -306,9 +324,9 @@ impl Session {
                 Link::Up(_) if self.current.0 > before.0 => Link::Up(None),
                 Link::Up(None) if self.current.1 > before.1 + KEEPALIVE_BYTES => Link::Up(Some(now)),
                 Link::Up(Some(since)) if now - since > UNANSWERED => {
-                    self.log("The server stopped answering");
+                    self.log(Severity::Warning, "The server stopped answering");
                     self.progress(Progress::Retrying);
-                    self.resolve()?;
+                    self.resolve(true)?;
                     self.recreate_peers()?;
                     Link::Waiting(now + RETRY)
                 }
@@ -338,25 +356,23 @@ impl Session {
     }
 
     /// Look up every endpoint and have its address kept outside the tunnel.
-    /// An address that cannot be looked up now keeps its earlier value.
-    fn resolve(&mut self) -> Result<(), Stopped> {
+    /// An address that cannot be looked up now keeps its earlier value. With
+    /// `rotate`, a server with several addresses gets the next one.
+    fn resolve(&mut self, rotate: bool) -> Result<(), Stopped> {
         let endpoints: Vec<([u8; 32], Endpoint)> =
             self.config.peers.iter().filter_map(|p| Some((p.public_key, p.endpoint.clone()?))).collect();
         for (peer, endpoint) in endpoints {
             let found = match self.look_up(&endpoint)? {
                 Ok(addresses) => addresses,
                 Err(e) => {
-                    self.log(format!("Cannot look up {}: {e}", endpoint.host));
+                    self.log(Severity::Warning, format!("Cannot look up {}: {e}", endpoint.host));
                     continue;
                 }
             };
-            if self.addresses.get(&peer).is_some_and(|known| found.contains(known)) {
-                continue;
-            }
-            for address in found {
+            for address in candidates(found, self.addresses.get(&peer), rotate) {
                 let ip = address.ip();
                 if self.ask(|id| BackendEvent::Protect { id, ip })? {
-                    self.log(format!("Contacting {address} via UDP"));
+                    self.log(Severity::Info, format!("Contacting {address} via UDP"));
                     self.addresses.insert(peer, address);
                     break;
                 }
@@ -370,14 +386,14 @@ impl Session {
     fn create_device(&mut self) -> Result<Device, End> {
         if self.options.driver != Driver::Userspace {
             if self.ask(|id| BackendEvent::CreateInterface { id })? {
-                self.log("Using WireGuard in the kernel");
+                self.log(Severity::Info, "Using WireGuard in the kernel");
                 return Ok(Device::kernel(&self.options.dev)?);
             }
             if self.options.driver == Driver::Kernel {
                 return Err(anyhow!("This kernel does not support WireGuard").into());
             }
         }
-        self.log("Using WireGuard in user space");
+        self.log(Severity::Info, "Using WireGuard in user space");
         let socket = PathBuf::from("/var/run/wireguard").join(format!("{}.sock", self.options.dev));
         let _ = std::fs::remove_file(&socket); // left by a crash
         let program = &self.options.helper;
@@ -445,6 +461,18 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_that_does_not_answer_gets_its_next_address() {
+        let at = |last: u8| SocketAddr::from(([192, 0, 2, last], 1));
+        let all = vec![at(3), at(1), at(2)];
+        assert_eq!(candidates(all.clone(), None, false), all);
+        assert!(candidates(all.clone(), Some(&at(1)), false).is_empty());
+        assert_eq!(candidates(all.clone(), Some(&at(9)), true), all, "it has moved");
+        assert_eq!(candidates(all.clone(), Some(&at(1)), true), [at(2), at(3)]);
+        assert_eq!(candidates(all.clone(), Some(&at(3)), true), [at(1), at(2)]);
+        assert!(candidates(vec![at(1)], Some(&at(1)), true).is_empty());
+    }
 
     #[test]
     fn the_system_is_asked_when_the_daemon_finds_nothing() {

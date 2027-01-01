@@ -55,6 +55,10 @@ pub fn main() -> Result<()> {
     if args.recover {
         return crate::recover(&args.state_dir, &args.dev);
     }
+    // It holds passwords: no core dumps, and no debugger of another account.
+    // The unit file says the same for the service and its helpers.
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+        .context("cannot turn off core dumps")?;
     let account = find_account(&args.engine_user)
         .with_context(|| format!("the account \"{}\" does not exist or is root", args.engine_user))?;
     let programs = Programs {
@@ -96,6 +100,14 @@ fn find_account(name: &str) -> Option<Account> {
     let account = Account { uid: fields.get(2)?.parse().ok()?, gid: fields.get(3)?.parse().ok()? };
     (account.uid != 0 && account.gid != 0).then_some(account)
 }
+
+pub enum Event {
+    Information,
+    Warning,
+}
+
+/// The journal keeps the log, so there is nothing to add.
+pub fn record_event(_: Event, _: &str) {}
 
 /// Time since boot, including time spent asleep, unaffected by clock changes.
 pub fn boot_clock() -> Duration {

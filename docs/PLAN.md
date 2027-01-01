@@ -66,15 +66,20 @@ that moves while connected needs a new connection.
 | **M1** Daemon, route flip, journal | **done** on Linux: `SIGKILL` while connected and while paused restores routes and DNS |
 | **M2** Telemetry, logs, auto-resume | **done** on Linux, with IPv4, IPv6 and DNS leak checks |
 | **M3** Slint UI: four views, tray, `AboutSlint` | **done** on Linux. The file dialogs (import, export) are not tested: they need a desktop portal |
-| **M4** Packages, soak tests | `.deb` **done**, tested as a sandboxed service under systemd. Wi-Fi/LAN switch, forced kill and 200 pause/resume cycles pass. **Open:** a soak test over days, other distributions |
+| **M4** Packages, soak tests | `.deb` **done**, tested as a sandboxed service under systemd. Wi-Fi/LAN switch, forced kill and 200 pause/resume cycles pass. `.deb` for arm64 and `.rpm` for Fedora have CI jobs that have not run yet (experimental); the `.deb` builds the same twice on one machine; line coverage and property tests. **Open:** a soak test over days, more distributions (Debian, AUR, Nix) |
 | VPN Gate | Tested against SoftEther, the server software VPN Gate runs, with an original VPN Gate client certificate. All 97 profiles listed on 2026-12-31 import. **Open:** a session with a public server; the cloud container only lets web traffic out |
 | Leak protection (packet filter, DNS, server exception) | **done** on Linux, groups `blocked` and `filter` in `tests/integration.sh`; containers and another VPN only with stand-ins |
 | Windows: routes, DNS, IPv6 guard, firewall filters | **done** for what CI runs on a real Windows (`windows_live`): routes, firewall filters, DNS rules, crash recovery. Not run there: the full-tunnel test, which needs a spare adapter. **Built** only, never run on Windows: the filter rules for the server's address and for name lookups, and the lookup past the tunnel (unit tests). Needs Windows 10 2004 or newer |
 | Windows: service, named pipe, OpenVPN 3 engine, WireGuardNT | **built**. CI on a real Windows runs the service and named pipe, and starts the OpenVPN engine with its adapter against a server that never answers. **Not tested on Windows:** a session with a VPN server, and WireGuardNT. Under Wine the engine runs a complete session with a real server through a stand-in for `wintun.dll` (`tests/windows-engine/run.sh`) |
 | Windows: installer, CI job | **done** for what CI runs: builds the installer and the portable ZIP, then `tests/windows-package.ps1` installs, uses and removes it, and `tests/windows-portable.ps1` runs the portable one. **Not tested:** the window of `vpn-gui`, a restart of Windows, sleep, and a desktop edition on someone's own computer |
 
-Known gaps: the UI uses about 30 MB of memory, above the 9–17 MB goal. Browser sign-in, proxies and tap are not
-supported.
+Known gaps: the UI uses about 30 MB of memory, above the 9–17 MB goal. Tap, SOCKS proxies and proxies that need a
+sign-in are not supported. The app has no page for the settings of a profile.
+
+Browser sign-in (`WEB_AUTH`, `OPEN_URL`, pending authentication) is **built**: group `signin` of `tests/integration.sh`
+passes against an OpenVPN 2.6 server with a stand-in for the page; no real identity provider was tried, and the app's
+button was not clicked in a running window. Settings per profile and HTTP proxies are **done** on Linux (group `options`,
+with a lab proxy).
 
 One-time codes (`static-challenge`, the dynamic challenge `CRV1`, and `CR_TEXT` questions during sign-in) are **built**. On
 2026-12-31 the daemon, `vpnctl` and the engine passed a session of each kind with an OpenVPN 2.6 server, run by hand on

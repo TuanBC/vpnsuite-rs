@@ -9,15 +9,63 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 
 - Desktop VPN client for OpenVPN (OpenVPN 3 Core) and WireGuard, with a **Pause** button that keeps the session signed
   in. Graphical program `vpn-gui` and command line `vpnctl`.
+- The app's window can be used at its smallest size: it scrolls where the content is longer, and Rename, Delete and
+  the sign-in work from the keyboard. Looked at on a virtual X display on Linux only.
 - One-time codes: asked for by the profile (`static-challenge`), or by the server while signing in. `vpnctl respond`
   answers a waiting server. Checked by hand on Linux only.
+- Sign-in with a browser (`WEB_AUTH`, `OPEN_URL`, pending authentication): the app shows the server's page and opens it
+  only when you ask, `vpnctl connect` prints it. Tested against an OpenVPN 2.6 server with a stand-in for the web page,
+  not with a real identity provider; on Windows it is built only.
+- Settings per profile, with `vpnctl options` (not yet in the app): own DNS servers and MTU; for OpenVPN also UDP or
+  TCP, one of the profile's servers, TLS 1.3 or newer, an HTTP proxy, and not giving up a first connection.
+- HTTP proxy for OpenVPN over TCP, from the profile's `http-proxy` or the setting. Proxies that need a sign-in are refused,
+  and SOCKS proxies are not supported.
+- WireGuard tries the next address of a server name that has several, when one does not answer.
+- On Linux without systemd-resolved, a split tunnel with name servers now warns that all name lookups go to them.
+- On Linux, a first connection that fails says when NetworkManager reports a sign-in page (captive portal). Nothing is
+  contacted for this. Not tried with a real portal.
 - PKCS#12 (`.p12`) certificates, in the profile or in a file next to it. Checked by hand only.
 - A warning at import for profiles that weaken security, and `vpnctl leak-check` and `vpnctl status` report routes that
   lead past the tunnel (TunnelVision).
+- The first installation of the Linux package lets the account that installed it with `sudo` or `pkexec` control the VPN,
+  as the Windows installer does, and says so.
 - Linux package (`.deb`), tested as a sandboxed systemd service. It needs `nftables`. An upgrade does not restart a service
   that is protecting traffic. `vpn-daemon --recover` puts the network back if the service is gone.
 - Windows installer and portable version, experimental: tested by the CI on Windows, but not yet with a VPN server.
 - `vpnctl` is on the `PATH` on Windows.
+- Network changes are noticed at once, as the system reports them, and not only every two seconds: DNS settings that
+  another program rewrote are put back sooner. A connection is also made again when the way to every server was lost and
+  came back looking the same, as between two Wi-Fi networks with the same router address.
+- The app and `vpnctl` say so when the service is of a version that does not fit, as after an update. About shows the
+  service's version.
+- On Windows the service writes its log to a file of bounded size that only administrators can read, and notes its
+  starts and stops in the event log.
+- A crash of the service, the app or `vpnctl` is recorded in a local file and mentioned at the next start.
+- `vpnctl diagnose`, and **Diagnostics** in the app, save a report about the system, the service and the connection into
+  one anonymised file, also when the service does not run. Nothing is sent.
+- **Export** and **Copy** of the log replace addresses, host, user and profile names and home directories with
+  placeholders.
+- `vpnctl log-detail` records details for a limited time.
+- The app has desktop notifications (lost and restored connection, the end of a pause, a reminder during long pauses),
+  which can be turned off; a settings view (theme, length of the Pause button, notifications, start at sign-in, connect
+  on start); profile options to rename, sign in as someone else and forget the saved sign-in; a leak test; a searchable
+  log that can be copied; custom and extended pauses; and keyboard shortcuts.
+- The tray menu connects, lists the profiles and offers the same pause lengths as the window.
+- Without a tray (as on a stock GNOME desktop), closing the window ends the app instead of losing it.
+- Opening a profile while the app runs imports it there, several at once. On Windows the installer adds VPN Suite to
+  "Open with" for `.ovpn` and `.conf`, and can start the app and put a shortcut on the desktop.
+- A saved password is stored only after the server has accepted it.
+- `vpnctl rename` gives a profile another name.
+- `vpnctl logs` gives the date and the offset from UTC (ISO 8601, local time), `vpnctl status` gives lengths of time in
+  words and says that traffic is unprotected while paused, and a service that cannot be reached is answered with what to
+  check and start.
+- `vpnctl reconnect` takes up a connection that ended, keeping traffic blocked until it is up. `vpnctl connect` asks for a
+  missing user name on a terminal, `--json` also gives errors as JSON, and `vpnctl stats` says when nothing is connected.
+  Shell completions and manual pages (Linux package), and an example systemd unit for unattended connections
+  (`docs/HEADLESS.md`).
+- Packages for Ubuntu on 64-bit ARM and for Fedora 43, experimental: built and tested by the CI, not yet used on a real
+  desktop.
+- The Linux packages are built to be reproducible: without build times or paths of the build machine.
 - Third-party licence notices in every package, and a bill of materials (SBOM) for the Linux and Windows files.
 - Uninstalling on Windows keeps the imported profiles unless you say otherwise; unattended, `/PURGE` deletes them.
 
@@ -35,4 +83,11 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   and for name lookups have never run on Windows.
 - Profiles that ask for a server check that cannot be made, or for a certificate that cannot be used, are refused instead
   of connecting without it.
+- On Windows, removing somebody from the `vpnsuite` group takes effect on their next command, not only when the service
+  starts again.
 - Windows programs are built with Control Flow Guard and marked compatible with CET shadow stacks.
+- What the OpenVPN engine sends the service is limited in line length and in what may wait to be processed, so that an
+  engine gone wild cannot use up the service's memory.
+- Passwords and keys are wiped from more of the memory they pass through, the service and its helpers write no core
+  dumps on Linux, and the Windows setup tells the system to keep the service and the engine out of its error reports
+  (not the portable version, which changes no such setting).

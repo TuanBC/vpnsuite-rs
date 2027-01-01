@@ -36,7 +36,9 @@ leave it.
 | Imported profiles: name, server, settings, certificates and **private keys** | `/var/lib/vpnsuite/profiles/`, root only | `C:\ProgramData\VPN Suite\profiles\`, system and administrators only |
 | Crash-recovery journal: routes (with the VPN server's address), the DNS settings to restore, the engine's process id | `/var/lib/vpnsuite/journal.json` | `C:\ProgramData\VPN Suite\journal.json` |
 | Saved sign-in, only if you tick "Remember in the system keychain": user name, password, key passphrase | Your Secret Service keyring (GNOME Keyring, KWallet, KeePassXC) | Windows Credential Manager |
-| Logs | The systemd journal | Not written to disk; only a failure of the service goes to the event log |
+| Crash records (only after a crash): version, error message, call trace | `/var/lib/vpnsuite/`, and `~/.local/state/vpnsuite/` for the app and `vpnctl` | `C:\ProgramData\VPN Suite\`, and `%LOCALAPPDATA%\VPN Suite\` for the app and `vpnctl` |
+| App settings: theme and switches, and the identifier of the last connected profile; with **Start when I sign in**, an autostart entry | `~/.config/vpnsuite/gui.json`, `~/.config/autostart/vpnsuite.desktop` | `%APPDATA%\VPN Suite\gui.json`, the user's `Run` registry key |
+| Logs | The systemd journal | `C:\ProgramData\VPN Suite\daemon.log`, `.1` and `.2`, at most 1 MiB each, system and administrators only; the service's starts, stops and failures, without names or addresses, also in the Application event log |
 
 - Profiles are **not encrypted** by VPN Suite; file permissions protect them. A private key that had a passphrase keeps it.
 - Only the settings VPN Suite understands are kept. Comments, commands, and a user name or password written into the file
@@ -45,7 +47,7 @@ leave it.
   reconnect, unless the profile or server says `auth-nocache`. One-time codes are not stored.
 - The box "Remember in the system keychain" is off by default. On Windows the entry is stored with "enterprise"
   persistence, so in a domain with roaming profiles Windows may copy it to other computers you sign in to.
-- `vpnctl` saves nothing.
+- `vpnctl` saves nothing, except the file that you ask `vpnctl diagnose` for and, after a crash, its crash record.
 
 ## Logs
 
@@ -54,7 +56,9 @@ settings, routes and DNS servers that a server pushed, details of your network i
 name, and, with `push-peer-info`, the hardware address. VPN Suite does not log passwords or keys.
 
 On Linux the same lines go to the system journal, which keeps them as long as your system is set to and lets
-administrators read them. **Export** in the app writes the log to a file you choose. Read a log before you share it.
+administrators read them. **Export** in the app writes the log to a file you choose, and **Copy** puts the lines shown on
+the clipboard, both with IP and hardware addresses, host names, user and profile names, certificate names and home
+directories replaced by placeholders. No rule finds everything: read the text before you share it.
 
 The speed graph keeps the last five minutes of transfer rates in memory only.
 
@@ -66,8 +70,8 @@ program offers no way to read the keys back.
 
 ## Removing everything
 
-- **One profile:** delete it in the app, which also forgets its saved sign-in. `vpnctl remove` does **not** remove a saved
-  sign-in; delete it in your keychain. There is one entry per profile: "VPN Suite sign-in" (Linux), or in Windows Credential
+- **One profile:** delete it in the app, which also forgets its saved sign-in. `vpnctl remove` removes it only if the app
+  is running and sees the profile go; otherwise delete it in your keychain. There is one entry per profile: "VPN Suite sign-in" (Linux), or in Windows Credential
   Manager a generic credential whose name is the profile's identifier followed by `.vpnsuite`.
 - **Linux:** `sudo apt purge vpnsuite` deletes `/var/lib/vpnsuite`. If your DNS settings could not be restored, it keeps
   `journal.json`, which holds the original, and says so. It does not delete keychain entries, exported logs or old lines in

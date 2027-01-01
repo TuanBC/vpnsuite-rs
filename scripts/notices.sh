@@ -21,7 +21,7 @@ share="${3:-}"
 cd -- "$here/.."
 
 case "$system" in
-    linux) target=x86_64-unknown-linux-gnu ;;
+    linux) target="$(rustc -vV | sed -n 's/^host: //p')" ;; # the .deb is built where it runs
     windows) target=x86_64-pc-windows-msvc ;;
     *) fail "unknown system: $system" ;;
 esac
@@ -71,10 +71,21 @@ SOURCE
     if [[ "$system" == linux ]]; then
         # Header-only libraries end up in the engine. The others it uses are
         # packages of the system, which ship their own licences.
-        for package in libasio-dev libxxhash-dev; do
-            section "$package $(dpkg-query -W -f='${Version}' "$package"), in ovpn3-engine"
-            file "/usr/share/doc/$package/copyright"
-        done
+        if command -v dpkg-query >/dev/null; then
+            for package in libasio-dev libxxhash-dev; do
+                section "$package $(dpkg-query -W -f='${Version}' "$package"), in ovpn3-engine"
+                file "/usr/share/doc/$package/copyright"
+            done
+        else # Fedora
+            for package in asio-devel xxhash-devel; do
+                section "$package $(rpm -q --qf '%{VERSION}' "$package"), in ovpn3-engine"
+                # The licence files of a header package come with it, or with its library.
+                licences="$(rpm -qL "$package")"
+                [[ -n "$licences" ]] || licences="$(rpm -qL "${package%-devel}-libs" 2>/dev/null || true)"
+                [[ -n "$licences" ]] || fail "$package has no licence file"
+                while read -r licence; do file "$licence"; done <<<"$licences"
+            done
+        fi
     else
         [[ -d "$share" ]] || fail "give the share folder of vcpkg"
         for port in $(jq -r '.dependencies[] | select(type == "string")' engine/vcpkg.json | tr -d '\r'); do

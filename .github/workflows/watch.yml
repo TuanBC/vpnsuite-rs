@@ -127,9 +127,28 @@ jobs:
           path: fuzz/artifacts
           if-no-files-found: ignore
 
+  reproducible:
+    name: Build twice and compare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libxkbcommon-dev pkg-config \
+            cmake ninja-build g++ libasio-dev libssl-dev liblz4-dev libxxhash-dev libjsoncpp-dev
+      - run: rustup toolchain install
+      - run: scripts/reproduce.sh
+
   # The only job that may write. It runs no code from the repository.
   report:
-    needs: [updates, published, sanitize, fuzz]
+    needs: [updates, published, sanitize, fuzz, reproducible]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -143,6 +162,7 @@ jobs:
       PUBLISHED: ${{ needs.published.result }}
       SANITIZE: ${{ needs.sanitize.result }}
       FUZZ: ${{ needs.fuzz.result }}
+      REPRODUCE: ${{ needs.reproducible.result }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.updates.result == 'success'
@@ -158,6 +178,7 @@ jobs:
               echo "Something published, or OpenVPN 3 Core, has a finding, or could not be checked."
             [[ "$SANITIZE" == success ]] || echo "The engine with sanitizers failed."
             [[ "$FUZZ" == success ]] || echo "Fuzzing found something, or failed: see the run."
+            [[ "${REPRODUCE:-success}" == success ]] || echo "Two builds of the same commit differ, or the check failed."
             cat updates.md 2>/dev/null || true
           } >findings.md
           title="Updates and findings"
@@ -177,6 +198,7 @@ jobs:
           before="$(gh issue view "$number" --json body -q .body | tr -d '\r' | sed '/^From http/,$d')"
           gh issue edit "$number" --body-file findings.md
           # A failed check is news every time; a list of newer versions only when it changes.
-          if [[ "$UPDATES $PUBLISHED $SANITIZE $FUZZ" != "success success success success" || "$found" != "$before" ]]; then
+          if [[ "$UPDATES $PUBLISHED $SANITIZE $FUZZ ${REPRODUCE:-success}" != "success success success success success" ||
+            "$found" != "$before" ]]; then
             gh issue comment "$number" --body-file findings.md
           fi

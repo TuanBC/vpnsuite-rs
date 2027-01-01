@@ -17,6 +17,36 @@ const MAX_CLIENTS_PER_USER: usize = 16;
 /// Clients that only ask questions have no reason to stay longer.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often an open connection that only listens is asked whether its user may
+/// still be here.
+const MEMBERSHIP_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Whether the user of a connection may still control the VPN.
+type Allowed = Box<dyn Fn() -> bool + Send>;
+
+/// Who a client is, as far as access goes.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+pub struct Identity {
+    pub user: String,
+    /// The groups that grant something in this token.
+    pub groups: Vec<String>,
+}
+
+/// Whether `client` may control the VPN while `members` are in its group. The
+/// system and elevated administrators always may.
+///
+/// The pipe's access list is made once and groups stay in a token until the user
+/// signs out, so this is what makes removing somebody take effect. The group
+/// itself does not count for that reason: only who is in it now.
+#[cfg(any(windows, test))]
+fn may_use(client: &Identity, members: &[String]) -> bool {
+    const SYSTEM: &str = "S-1-5-18";
+    const ADMINISTRATORS: &str = "S-1-5-32-544";
+    client.user == SYSTEM
+        || members.contains(&client.user)
+        || client.groups.iter().any(|g| g == ADMINISTRATORS || members.contains(g))
+}
 
 #[derive(Clone)]
 pub struct Hub {
@@ -39,15 +69,20 @@ async fn next_event(rx: &mut Option<broadcast::Receiver<Event>>) -> Option<Event
     }
 }
 
-async fn serve<S: AsyncRead + AsyncWrite>(stream: S, hub: Hub) -> std::io::Result<()> {
+async fn serve<S: AsyncRead + AsyncWrite>(stream: S, hub: Hub, allowed: Allowed) -> std::io::Result<()> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
     let mut events = None;
+    let mut check = tokio::time::interval(MEMBERSHIP_INTERVAL);
     loop {
         tokio::select! {
             message = read_message(&mut reader, &mut buf) => {
                 let Some(mut line) = message? else { return Ok(()) };
+                if !allowed() {
+                    line.zeroize();
+                    return Ok(()); // no longer a member: closed without a word
+                }
                 let request = serde_json::from_slice::<Request>(&line);
                 line.zeroize(); // may hold credentials
                 let (id, reply) = match request {
@@ -65,6 +100,11 @@ async fn serve<S: AsyncRead + AsyncWrite>(stream: S, hub: Hub) -> std::io::Resul
                 write(&mut writer, &ServerMsg::Reply { id, reply }).await?;
             }
             () = tokio::time::sleep(IDLE_TIMEOUT), if events.is_none() => return Ok(()),
+            _ = check.tick(), if events.is_some() => {
+                if !allowed() {
+                    return Ok(());
+                }
+            }
             event = next_event(&mut events) => {
                 let Some(event) = event else { return Ok(()) };
                 write(&mut writer, &ServerMsg::Event { event }).await?;
@@ -119,11 +159,17 @@ impl Drop for Slot {
     }
 }
 
-fn spawn<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, user: UserId, hub: &Hub, users: &Users) {
+fn spawn<S: AsyncRead + AsyncWrite + Send + 'static>(
+    stream: S,
+    user: UserId,
+    allowed: Allowed,
+    hub: &Hub,
+    users: &Users,
+) {
     if let Some(slot) = Slot::take(users, user) {
         let hub = hub.clone();
         tokio::spawn(async move {
-            let _ = serve(stream, hub).await;
+            let _ = serve(stream, hub, allowed).await;
             drop(slot);
         });
     }
@@ -180,7 +226,9 @@ mod unix {
             match listener.accept().await {
                 Ok((stream, _)) => {
                     let Ok(peer) = stream.peer_cred() else { continue };
-                    spawn(stream, UserId::Uid(peer.uid()), &hub, &users);
+                    // The kernel checked the socket's permissions against the groups of
+                    // the client's session.
+                    spawn(stream, UserId::Uid(peer.uid()), Box::new(|| true), &hub, &users);
                 }
                 Err(e) => {
                     eprintln!("accept: {e}");
@@ -205,6 +253,7 @@ mod windows {
         /// Waits for the next client. There is always one, so that nobody else can
         /// take over the name.
         next: NamedPipeServer,
+        group: String,
     }
 
     /// Who may use the pipe: the system, administrators and `allowed` (the group
@@ -247,7 +296,7 @@ mod windows {
         let descriptor = Descriptor::parse(&access(&allowed))?;
         // Fails if the name is taken, whoever took it.
         let next = create(name, &descriptor, true).with_context(|| format!("cannot listen on {name}"))?;
-        Ok(Listener { name: name.to_owned(), descriptor, next })
+        Ok(Listener { name: name.to_owned(), descriptor, next, group: group.to_owned() })
     }
 
     pub async fn listen(mut listener: Listener, hub: Hub) -> Result<()> {
@@ -266,8 +315,13 @@ mod windows {
             };
             let pipe = std::mem::replace(&mut listener.next, next);
             if connected.is_ok() {
-                let user = pipe_client(&pipe).map_or(UserId::Unknown, UserId::Sid);
-                spawn(pipe, user, &hub, &users);
+                let client = pipe_client(&pipe);
+                let user = client.as_ref().map_or(UserId::Unknown, |c| UserId::Sid(c.user.clone()));
+                let group = listener.group.clone();
+                // Somebody who cannot be told apart is let in by nobody.
+                let allowed =
+                    Box::new(move || client.as_ref().is_some_and(|c| may_use(c, &local_group_members(&group))));
+                spawn(pipe, user, allowed, &hub, &users);
             }
         }
     }
@@ -320,7 +374,8 @@ mod windows {
             let server = create(&format!("{name}-2"), &Descriptor::parse(&access(&[])).unwrap(), true).unwrap();
             let client = std::fs::File::options().read(true).write(true).open(format!("{name}-2")).unwrap();
             server.connect().await.unwrap();
-            assert!(pipe_client(&server).unwrap().starts_with("S-1-"));
+            let client_identity = pipe_client(&server).unwrap();
+            assert!(client_identity.user.starts_with("S-1-") && !client_identity.groups.is_empty());
             drop(client);
         }
     }
@@ -329,6 +384,46 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_may_use_follows_the_members_of_the_moment() {
+        let text = |all: &[&str]| all.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let client = |user: &str, groups: &[&str]| Identity { user: user.into(), groups: text(groups) };
+        let (alice, group) = ("S-1-5-21-1-1001", "S-1-5-21-1-2000");
+        // Signed in with the group, then removed from it.
+        let removed = client(alice, &[group, "S-1-5-32-545"]);
+        assert!(may_use(&removed, &text(&[alice])));
+        assert!(!may_use(&removed, &[]));
+        // Through a group that is a member, as "everyone who signs in".
+        assert!(may_use(&client(alice, &["S-1-5-4"]), &text(&["S-1-5-4"])));
+        assert!(may_use(&client(alice, &["S-1-5-32-544"]), &[]));
+        assert!(may_use(&client("S-1-5-18", &[]), &[]));
+    }
+
+    /// A connection ends at the first request after its user lost the right.
+    #[tokio::test]
+    async fn a_user_who_lost_the_right_is_dropped() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut client, server) = tokio::io::duplex(4096);
+        let (commands, mut queue) = mpsc::unbounded_channel();
+        let (events, _) = broadcast::channel(4);
+        let allowed = Arc::new(AtomicBool::new(true));
+        let asked = allowed.clone();
+        let check = Box::new(move || asked.load(Ordering::Relaxed));
+        let served = tokio::spawn(serve(server, Hub { commands, events }, check));
+        let request = b"{\"id\":1,\"cmd\":\"disconnect\"}\n";
+        client.write_all(request).await.unwrap();
+        let Some(Msg::Command { reply, .. }) = queue.recv().await else { panic!() };
+        reply.send(Reply::Ok).unwrap();
+        let mut answer = [0; 256];
+        assert!(client.read(&mut answer).await.unwrap() > 0);
+        allowed.store(false, Ordering::Relaxed);
+        client.write_all(request).await.unwrap();
+        assert_eq!(client.read(&mut answer).await.unwrap(), 0, "the connection is still open");
+        served.await.unwrap().unwrap();
+        assert!(queue.try_recv().is_err(), "the command reached the controller");
+    }
 
     #[test]
     fn one_user_cannot_take_every_connection() {

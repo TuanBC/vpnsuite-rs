@@ -63,34 +63,11 @@ async fn open(address: &str) -> io::Result<Stream> {
 /// administrators, though.
 #[cfg(windows)]
 fn check_server(pipe: &std::fs::File) -> io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
-    use windows_sys::Win32::Security::{
-        IsWellKnownSid, OWNER_SECURITY_INFORMATION, WinBuiltinAdministratorsSid, WinLocalSystemSid,
-    };
-    let (mut owner, mut descriptor) = (null_mut(), null_mut());
-    // SAFETY: the pipe is open. The owner points into the descriptor, which is
-    // ours to free afterwards.
-    let trusted = unsafe {
-        let code = GetSecurityInfo(
-            pipe.as_raw_handle(),
-            SE_KERNEL_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            &mut owner,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            &mut descriptor,
-        );
-        if code != 0 {
-            return Err(io::Error::from_raw_os_error(code.cast_signed()));
-        }
-        let trusted = [WinLocalSystemSid, WinBuiltinAdministratorsSid].iter().any(|k| IsWellKnownSid(owner, *k) != 0);
-        LocalFree(descriptor);
-        trusted
-    };
+    use windows_sys::Win32::Security::{IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid};
+    let trusted = crate::same_user::owner(pipe, |owner| {
+        // SAFETY: `owner` passes a valid SID.
+        [WinLocalSystemSid, WinBuiltinAdministratorsSid].iter().any(|k| unsafe { IsWellKnownSid(owner, *k) } != 0)
+    })?;
     if trusted { Ok(()) } else { Err(io::Error::other("another program poses as the VPN Suite service")) }
 }
 
@@ -164,6 +141,9 @@ impl Client {
         loop {
             match self.recv_raw().await? {
                 ServerMsg::Reply { id, reply } if id == want => return Ok(reply),
+                // The daemon could not read the request, as an older one cannot
+                // read a newer command: it does not know its id then.
+                ServerMsg::Reply { id: 0, reply: Reply::Error(e) } => return Ok(Reply::Error(e)),
                 ServerMsg::Reply { .. } => {}
                 ServerMsg::Event { event } => self.events.push_back(event),
             }
@@ -179,6 +159,27 @@ mod tests {
     async fn oversized_messages_are_rejected() {
         let big = vec![b'x'; MAX_MESSAGE_BYTES + 10];
         assert!(read_message(&mut BufReader::new(&big[..]), &mut Vec::new()).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_the_daemon_cannot_read_is_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = tokio::io::split(stream);
+            let mut reader = BufReader::new(reader);
+            read_message(&mut reader, &mut Vec::new()).await.unwrap().unwrap();
+            let reply = ServerMsg::Reply { id: 0, reply: Reply::Error("malformed request".into()) };
+            write_message(&mut writer, &reply).await.unwrap();
+            (reader, writer) // open until the client has read
+        });
+        let mut client = Client::connect(path.to_str().unwrap()).await.unwrap();
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), client.call(Command::Status)).await;
+        assert!(matches!(reply, Ok(Ok(Reply::Error(_)))));
+        drop(daemon.await.unwrap());
     }
 
     #[tokio::test]

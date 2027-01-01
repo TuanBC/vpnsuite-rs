@@ -79,6 +79,14 @@ jobs:
           path: release
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: release-arm64
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-fedora
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
           name: windows
           path: release
       # A draft has no tag yet, so a failed run would leave it for good.
@@ -89,11 +97,11 @@ jobs:
             while read -r tag; do gh release delete "$tag" --yes; done
       - name: Publish
         run: |
-          (cd release && sha256sum -c SHA256SUMS SHA256SUMS-windows)
+          (cd release && sha256sum -c SHA256SUMS SHA256SUMS-arm64 SHA256SUMS-fedora SHA256SUMS-windows)
           tag="nightly-$(date -u +%Y%m%d)-${GITHUB_SHA:0:7}"
           gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
             --title "Nightly $(date -u +%Y-%m-%d)" \
-            --notes "Automatic build of ${GITHUB_SHA:0:7}. The files passed the automatic tests on Linux and Windows, but nobody has tried them yet. The Windows version is experimental." release/*
+            --notes "Automatic build of ${GITHUB_SHA:0:7}. The files passed the automatic tests on Linux and Windows, but nobody has tried them yet. The ARM, Fedora and Windows versions are experimental." release/*
           gh release edit "$tag" --draft=false
       - name: Delete old nightlies
         run: |

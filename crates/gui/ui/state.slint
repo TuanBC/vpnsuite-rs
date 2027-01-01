@@ -13,6 +13,9 @@ export struct ProfileRow {
 
 export struct DetailRow { label: string, value: string }
 
+// Which of the profiles a tray menu entry stands for
+export struct TrayProfile { index: int, name: string }
+
 // severity: 0 debug, 1 info, 2 warning, 3 error
 export struct LogRow { time: string, severity: int, message: string }
 
@@ -35,7 +38,9 @@ export global AppState {
     in property <string> elapsed;
     in property <string> pause-remaining;
     in property <bool> pause-timed;
+    // The message card at the top: 0 error, 1 warning, 2 for information
     in property <string> error;
+    in property <int> error-kind;
     in property <[ProfileRow]> profiles;
 
     in property <string> download-rate: "0 B/s";
@@ -55,6 +60,33 @@ export global AppState {
     in-out property <int> log-level: 1;
     in-out property <bool> log-frozen;
     in property <string> notice;
+    // Only lines that contain this are shown
+    in-out property <string> log-search;
+
+    // Result of the leak test: a headline, then one line per finding
+    in property <string> leak-summary;
+    in property <string> leak-report;
+    in property <bool> leak-bad;
+    in property <bool> leak-running;
+
+    // Pause length of the main button in seconds, 0 for no limit
+    in property <int> pause-default;
+    in property <string> pause-label: "Pause";
+    in property <string> custom-pause-error;
+
+    // Preferences, shown in the settings view
+    in-out property <int> theme; // 0 as the system, 1 light, 2 dark
+    in-out property <int> pause-choice; // index into the list of pause lengths
+    in-out property <bool> notifications: true;
+    in-out property <bool> close-to-tray: true;
+    in-out property <bool> start-at-login;
+    in-out property <bool> connect-on-launch;
+    in property <bool> autostart-available: true;
+    // Without a tray, closing the window ends the program
+    in property <bool> tray-available;
+
+    // Files that can be read but not yet renamed
+    in-out property <string> rename-text;
 
     // A running session waits for an answer to the server's question
     in property <bool> question-waiting;
@@ -82,6 +114,10 @@ export global AppState {
     callback submit-credentials();
     callback cancel-credentials();
     callback answer-question();
+    // The sign-in page the server sent, and its host. Both empty without one.
+    in property <string> sign-in-url;
+    in property <string> sign-in-host;
+    callback open-sign-in();
     callback disconnect();
     callback reconnect();
     callback pause(int); // seconds, 0 for no limit
@@ -89,8 +125,21 @@ export global AppState {
     callback import();
     callback remove(ProfileRow);
     callback dismiss-error();
+    callback extend-pause(int); // seconds
+    callback pause-custom(string);
+    callback rename(ProfileRow, string);
+    callback sign-in-as(ProfileRow);
+    callback forget-sign-in(ProfileRow);
+    callback retry-service();
+    callback leak-check();
+    callback settings-changed();
+    callback quit();
+    callback log-search-changed();
+    pure callback log-text() -> string;
+    pure callback details-text() -> string;
     callback log-level-changed();
     callback export-logs();
+    callback save-diagnostics();
     callback clear-notice();
     callback window-changed();
     // Values at a horizontal position from 0 to 1: time, download, upload

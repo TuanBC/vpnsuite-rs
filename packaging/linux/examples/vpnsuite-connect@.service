@@ -1,0 +1,38 @@
+# Connect a profile without anybody at the computer. An example: nothing installs
+# or enables it. See docs/HEADLESS.md.
+#
+#   systemctl enable --now vpnsuite-connect@office
+#
+# The name after "@" is the profile. A "-" in it stays a "-". For a name that a unit
+# cannot carry, such as one with a space, choose any name and set VPN_PROFILE.
+#
+# /etc/vpnsuite-secrets/office      the lines that --password-stdin reads, root only
+# /etc/vpnsuite-secrets/office.env  VPN_USERNAME=alice, if the profile has a login, and
+#                                   VPN_PROFILE=..., if "office" is not its name
+[Unit]
+Description=VPN Suite: connect the profile %i
+Requires=vpnsuite.service
+After=vpnsuite.service network-online.target
+Wants=network-online.target
+PartOf=vpnsuite.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=120
+# No rights of its own: only the group that may control the VPN.
+DynamicUser=yes
+SupplementaryGroups=vpnsuite
+EnvironmentFile=-/etc/vpnsuite-secrets/%i.env
+# Root reads the file and hands this service a copy. It can also be encrypted, with
+# systemd-creds and LoadCredentialEncrypted=.
+LoadCredential=secrets:/etc/vpnsuite-secrets/%i
+# The service counts as started before it listens, so wait until it answers.
+# Not %I: that would turn every "-" of the name into "/".
+ExecStart=/bin/sh -c 'n=0; until /usr/bin/vpnctl status >/dev/null 2>&1 || [ $$n -ge 50 ]; do n=$$((n+1)); sleep 0.2; done; exec /usr/bin/vpnctl connect "$${VPN_PROFILE:-$$1}" $${VPN_USERNAME:+--username "$$VPN_USERNAME"} --password-stdin <"$$CREDENTIALS_DIRECTORY/secrets"' sh %i
+# No ExecStop on purpose: disconnecting opens direct access, so it is left to you.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX

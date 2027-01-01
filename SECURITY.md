@@ -27,7 +27,7 @@ filters of this program's provider) repeats that for traffic that does not follo
 (TunnelVision) and programs bound to a network card.
 
 - The way to the VPN server is open to the VPN's own programs only, on the profile's ports: by user id or socket mark on
-  Linux, by program path on Windows. **Except WireGuard on Windows:** its driver sends from the kernel, so there is no
+  Linux, by program path on Windows. With an HTTP proxy it is the way to the proxy, on the proxy's port. **Except WireGuard on Windows:** its driver sends from the kernel, so there is no
   program to name, and any program can reach that address on that UDP port, outside the tunnel.
 - In a full tunnel, name lookups (ports 53 and 853) pass only through the tunnel, also to a resolver in the local network.
   A split tunnel leaves lookups alone.

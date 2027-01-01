@@ -61,6 +61,8 @@ check "  none of our routes are left" bash -c '[[ -z $(ip route show proto 157; 
 
 check "service is active" systemctl is-active vpnsuite
 check "  and starts at boot" systemctl is-enabled vpnsuite
+check "  and writes no core dumps" bash -c '[[ $(systemctl show -p LimitCORE --value vpnsuite) == 0 ]] &&
+    grep -q "^Max core file size *0 *0 " /proc/$(systemctl show -p MainPID --value vpnsuite)/limits'
 # From the package: some systems are set up not to unpack documentation.
 notices() {
     dpkg-deb --fsys-tarfile "$new" | tar -xO ./usr/share/doc/vpnsuite/THIRD-PARTY-NOTICES.gz | gunzip >/tmp/notices &&
@@ -101,6 +103,26 @@ check "  direct DNS" resolves 203.0.113.53
 vpnctl resume >/dev/null
 check "resume: tunnel" sees '10.8.0.*'
 check "  tunnel DNS" resolves 10.8.0.1
+vpnctl disconnect >/dev/null
+# The example unit of docs/HEADLESS.md, set up as written there. With a "-" in the
+# name, which the unit must not turn into something else.
+unit=vpnsuite-connect@full-tunnel
+vpnctl import /run/ovpn-lab/profiles/full.ovpn --name full-tunnel >/dev/null 2>&1
+install -d -m 700 /etc/vpnsuite-secrets
+(umask 077 && echo test >/etc/vpnsuite-secrets/full-tunnel)
+echo VPN_USERNAME=test >/etc/vpnsuite-secrets/full-tunnel.env
+# From the package, like the notices above: documentation may not be unpacked.
+dpkg-deb --fsys-tarfile "$new" | tar -xO './usr/share/doc/vpnsuite/examples/vpnsuite-connect@.service' \
+    >'/etc/systemd/system/vpnsuite-connect@.service'
+systemctl daemon-reload
+check "the example unit connects without anybody there" systemctl start "$unit"
+check "  traffic uses the tunnel" sees '10.8.0.*'
+# The unit restarts together with the service, which does not listen at once.
+check "  restarting the service" systemctl restart vpnsuite
+check "  connects again" bash -c \
+    "for _ in {1..100}; do [[ \$(systemctl is-active $unit) == active ]] && exit; sleep 0.2; done; systemctl status $unit; exit 1"
+check "  traffic uses the tunnel again" sees '10.8.0.*'
+check "  stopping it leaves the connection" bash -c "systemctl stop $unit && vpnctl status | grep -q ^Connected"
 vpnctl disconnect >/dev/null
 check "WireGuard connects" bash -c 'vpnctl import /run/ovpn-lab/profiles/wg.conf 2>/dev/null && vpnctl connect wg'
 check "  traffic uses the tunnel" sees 10.8.4.2

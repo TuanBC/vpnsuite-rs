@@ -15,6 +15,7 @@ struct World {
     dns: Vec<IpAddr>,
     interface: Option<String>,
     fail_configure: bool,
+    portal: bool,
     fail_dns: bool,
     fail_revert: bool,
     /// Routes can be added only if they refuse the two halves of everything.
@@ -100,6 +101,9 @@ impl Backend for Net {
     }
     fn ipv6_available(&self) -> bool {
         true
+    }
+    fn captive_portal(&self) -> bool {
+        self.world().portal
     }
     fn dns_backup(&self, _: &str) -> Result<DnsBackup> {
         let content = self.world().dns.iter().map(|d| format!("nameserver {d}\n")).collect();
@@ -398,16 +402,30 @@ fn a_connect_that_takes_too_long_is_stopped() {
 }
 
 #[test]
-fn a_flood_of_log_lines_is_bounded() {
-    let mut lab = Lab::new();
-    lab.connected();
-    let before = lab.c.waiting_logs.load(Ordering::Relaxed);
-    assert_eq!(before, 0);
-    for i in 0..20_000 {
-        lab.c.waiting_logs.fetch_add(1, Ordering::Relaxed);
-        lab.event(BackendEvent::Log(format!("line {i}")));
-    }
-    assert_eq!(lab.c.waiting_logs.load(Ordering::Relaxed), 0);
+fn a_flood_of_events_is_bounded() {
+    let waiting = Waiting::default();
+    let log = BackendEvent::Log("line".into());
+    let admitted = (0..20_000).filter(|_| waiting.admit(&log)).count();
+    assert_eq!(admitted, MAX_WAITING_LOGS);
+    // Other events still get through, up to a limit of their own.
+    let protect = BackendEvent::Protect { id: 1, ip: Ipv4Addr::LOCALHOST.into() };
+    assert_eq!((0..5000).filter(|_| waiting.admit(&protect)).count(), MAX_WAITING_EVENTS);
+    assert!(waiting.admit(&BackendEvent::Exit(None)), "the end of a session is always heard");
+    (0..admitted).for_each(|_| waiting.done(&log));
+    (0..MAX_WAITING_EVENTS).for_each(|_| waiting.done(&protect));
+    waiting.done(&BackendEvent::Exit(None));
+    assert_eq!(waiting.logs.bytes.load(Ordering::Relaxed) + waiting.events.bytes.load(Ordering::Relaxed), 0);
+
+    // Long lines run out of bytes before they run out of places.
+    let long = BackendEvent::Log("x".repeat(64 * 1024));
+    let admitted = (0..MAX_WAITING_LOGS).filter(|_| waiting.admit(&long)).count();
+    assert!(admitted * 64 * 1024 <= MAX_WAITING_BYTES && admitted > 10, "{admitted}");
+
+    // So do long sign-in addresses, which a server chooses.
+    let waiting = Waiting::default();
+    let page = BackendEvent::OpenUrl { url: vpnsuite_protocol::Secret("x".repeat(64 * 1024)) };
+    let admitted = (0..MAX_WAITING_EVENTS).filter(|_| waiting.admit(&page)).count();
+    assert!(admitted * 64 * 1024 <= MAX_WAITING_BYTES && admitted > 10, "{admitted}");
 }
 
 // Connecting again from Blocked must never open traffic.
@@ -831,4 +849,210 @@ fn a_route_that_cannot_be_added_does_not_keep_the_filter_away() {
     lab.net.world().firewall = None;
     lab.tick();
     assert!(lab.net.world().firewall.is_some(), "not repaired");
+}
+
+#[test]
+fn details_are_logged_only_for_as_long_as_asked() {
+    let mut lab = Lab::new();
+    let text = |lab: &Lab| lab.c.logs.after(0).iter().map(|l| l.message.clone()).collect::<Vec<_>>().join("\n");
+    lab.connected();
+    assert!(!text(&lab).contains("Tunnel settings"));
+    assert_eq!(lab.c.status().detailed_log_secs, None);
+
+    lab.command(Command::SetLogDetail { duration_secs: 60 }).unwrap();
+    assert!(lab.c.status().detailed_log_secs.is_some_and(|s| (59..=60).contains(&s)));
+    lab.event(BackendEvent::Progress(Progress::Retrying));
+    lab.event(BackendEvent::Note(Severity::Warning, "careful".into()));
+    let lines = lab.c.logs.after(0);
+    assert!(lines.iter().any(|l| l.severity == Severity::Debug && l.message.contains("Retrying")));
+    assert!(lines.iter().any(|l| l.severity == Severity::Warning && l.message == "careful"));
+
+    lab.c.detail_until = Some(Duration::ZERO); // as if the time had passed
+    lab.tick();
+    assert!(text(&lab).contains("Detailed logging is over"));
+    lab.event(BackendEvent::Progress(Progress::Contacting));
+    assert!(!text(&lab).contains("Contacting"));
+
+    assert!(lab.command(Command::SetLogDetail { duration_secs: MAX_LOG_DETAIL_SECS + 1 }).is_err());
+}
+
+#[tokio::test]
+async fn a_reported_network_change_is_acted_on_without_waiting_for_the_next_look() {
+    let mut lab = Lab::new();
+    lab.connected();
+    lab.c.session.as_mut().unwrap().next_network_check = Instant::now() + Duration::from_secs(3600);
+    // Something takes our routes away.
+    lab.net.world().routes.retain(|r| !r.ours);
+    let notify = lab.c.network_changed();
+    notify();
+    notify();
+    lab.c.note_network_change();
+    lab.tick();
+    assert!(lab.net.ours().is_empty(), "looked before the change had settled");
+    lab.c.change_due = Some(Instant::now());
+    lab.tick();
+    assert!(lab.net.ours().contains(&"0.0.0.0/1 tun".to_owned()), "{:?}", lab.net.ours());
+    // The next one is not looked at before the gap is over.
+    lab.c.note_network_change();
+    assert!(lab.c.change_due.unwrap() >= lab.c.change_seen.unwrap() + CHANGE_GAP);
+}
+
+fn sign_in_page(lab: &mut Lab, url: &str) {
+    lab.event(BackendEvent::OpenUrl { url: vpnsuite_protocol::Secret(url.into()) });
+}
+
+#[test]
+fn a_sign_in_page_is_offered_until_the_connection_is_up() {
+    let mut lab = Lab::new();
+    lab.connect().unwrap();
+    sign_in_page(&mut lab, "https://sso.example/login?state=abc");
+    assert_eq!(lab.c.status().sign_in_url.as_deref(), Some("https://sso.example/login?state=abc"));
+    assert!(lab.c.logs.after(0).iter().all(|l| !l.message.contains("state=abc")));
+    // Longer than a connection may otherwise take.
+    lab.c.session.as_mut().unwrap().started = lab.c.session.as_ref().unwrap().started - CONNECT_TIMEOUT * 2;
+    lab.tick();
+    assert_eq!(lab.fakes.get().stopped, 0);
+    lab.come_up();
+    assert_eq!(lab.c.status().sign_in_url, None);
+}
+
+#[test]
+fn a_server_cannot_extend_a_sign_in_for_ever() {
+    let mut lab = Lab::new();
+    lab.connect().unwrap();
+    lab.event(BackendEvent::AuthPending { timeout_secs: Some(u64::MAX) });
+    let started = lab.c.session.as_ref().unwrap().started;
+    assert!(started <= Instant::now() + MAX_PENDING_TIME);
+}
+
+#[test]
+fn asking_again_does_not_extend_a_sign_in() {
+    let mut lab = Lab::new();
+    lab.connect().unwrap();
+    let begun = Instant::now().checked_sub(Duration::from_secs(8 * 60)).unwrap();
+    let session = lab.c.session.as_mut().unwrap();
+    (session.begun, session.started) = (begun, begun);
+    for _ in 0..3 {
+        lab.event(BackendEvent::AuthPending { timeout_secs: Some(600) });
+        sign_in_page(&mut lab, "https://sso.example/");
+    }
+    let started = lab.c.session.as_ref().unwrap().started;
+    assert_eq!(started + CONNECT_TIMEOUT, begun + MAX_PENDING_TIME);
+}
+
+#[test]
+fn a_sign_in_page_that_is_not_a_web_address_ends_the_attempt() {
+    let mut lab = Lab::new();
+    lab.connect().unwrap();
+    sign_in_page(&mut lab, "file:///etc/passwd");
+    assert_eq!(lab.c.status().sign_in_url, None);
+    assert_eq!(lab.fakes.get().stopped, 1);
+}
+
+#[test]
+fn a_browser_sign_in_does_not_open_held_traffic() {
+    let mut lab = Lab::new();
+    lab.blocked();
+    lab.connect().unwrap();
+    sign_in_page(&mut lab, "https://sso.example/");
+    assert_eq!(lab.fakes.get().stopped, 1);
+    lab.exit(None);
+    assert!(!lab.open() && lab.state() == State::Blocked);
+    assert!(lab.c.status().last_error.unwrap().contains("Disconnect"));
+}
+
+#[test]
+fn the_users_name_servers_and_mtu_reach_a_split_tunnel_through_it() {
+    let chosen: IpAddr = "10.99.0.53".parse().unwrap();
+    let options = ProfileOptions { dns: vec![chosen], mtu: Some(1350), ..Default::default() };
+    let mut config = TunnelConfig {
+        addresses: vec!["10.8.0.2/24".parse().unwrap()],
+        routes: vec!["10.20.0.0/16".parse().unwrap()],
+        excluded: vec!["10.99.0.53/32".parse().unwrap(), "10.0.0.0/8".parse().unwrap()],
+        ..full()
+    };
+    config.full_ipv4 = false;
+    adjust(&mut config, &options).unwrap();
+    assert_eq!((config.dns.servers.as_slice(), config.mtu), ([chosen].as_slice(), Some(1350)));
+    assert!(config.routes.contains(&IpNet::from(chosen)));
+    assert_eq!(config.excluded, ["10.0.0.0/8".parse().unwrap()]);
+    // Also through a full tunnel: the address may be on the local network.
+    let mut config = full();
+    let local = ProfileOptions { dns: vec!["192.168.1.2".parse().unwrap()], ..Default::default() };
+    adjust(&mut config, &local).unwrap();
+    assert!(config.routes.contains(&"192.168.1.2/32".parse().unwrap()));
+    // Nothing changes without settings.
+    let mut config = full();
+    adjust(&mut config, &ProfileOptions::default()).unwrap();
+    assert_eq!(config, full());
+    let v6 = ProfileOptions { dns: vec!["fd00::53".parse().unwrap()], ..Default::default() };
+    assert!(adjust(&mut config, &v6).is_err());
+}
+
+#[test]
+fn settings_of_a_profile_apply_from_the_next_connect() {
+    let mut lab = Lab::new();
+    let options = ProfileOptions { dns: vec!["10.8.0.99".parse().unwrap()], keep_trying: true, ..Default::default() };
+    lab.command(Command::SetProfileOptions { profile_id: lab.profile.clone(), options }).unwrap();
+    lab.connected();
+    assert_eq!(lab.net.world().dns, ["10.8.0.99".parse::<IpAddr>().unwrap()]);
+    lab.command(Command::Disconnect).unwrap();
+    lab.exit(None);
+    lab.connect().unwrap();
+    lab.c.session.as_mut().unwrap().started = Instant::now().checked_sub(CONNECT_TIMEOUT * 2).unwrap();
+    lab.tick();
+    assert_eq!(lab.fakes.get().stopped, 1, "keep trying");
+}
+
+#[test]
+fn behind_a_proxy_the_filter_opens_the_way_to_the_proxy() {
+    let mut lab = Lab::new();
+    let (p, _) =
+        lab.c.store.import("proxied", &PROFILE.replace("1194 udp", "443 tcp\nhttp-proxy 6.6.6.6 3128")).unwrap();
+    lab.profile = p.id;
+    lab.connect().unwrap();
+    lab.event(BackendEvent::Protect { id: 1, ip: "6.6.6.6".parse().unwrap() });
+    lab.event(BackendEvent::Tunnel { id: 2, config: Box::new(full()) });
+    let firewall = lab.net.world().firewall.clone().unwrap();
+    let servers: Vec<_> = firewall.servers.iter().map(|s| (s.ip.to_string(), s.port, s.tcp)).collect();
+    assert_eq!(servers, [("6.6.6.6".to_owned(), 3128, true)]);
+}
+
+#[test]
+fn a_failed_first_connect_behind_a_portal_says_so() {
+    let mut lab = Lab::new();
+    lab.net.world().portal = true;
+    lab.connect().unwrap();
+    lab.exit(Some("no answer"));
+    let error = lab.c.status().last_error.unwrap();
+    assert!(error.starts_with("no answer. This network seems to want a sign-in"), "{error}");
+    // Held traffic gets nowhere anyway, and a user who gave up knows why.
+    lab.net.world().portal = false;
+    lab.blocked();
+    lab.net.world().portal = true;
+    lab.connect().unwrap();
+    lab.exit(Some("no answer"));
+    assert_eq!(lab.c.status().last_error.as_deref(), Some("no answer"));
+}
+
+#[test]
+fn a_split_tunnel_that_takes_over_all_lookups_warns() {
+    let warned = |full_ipv4: bool| {
+        let mut lab = Lab::new();
+        lab.connect().unwrap();
+        lab.event(BackendEvent::Tunnel { id: 2, config: Box::new(TunnelConfig { full_ipv4, ..full() }) });
+        lab.c.status().session.unwrap().warnings.iter().any(|w| w == ALL_LOOKUPS)
+    };
+    assert!(warned(false));
+    assert!(!warned(true));
+}
+
+#[test]
+fn the_warning_about_all_lookups_also_follows_a_pause() {
+    let mut lab = Lab::new();
+    lab.connected();
+    lab.command(Command::Pause { duration_secs: None, dormant: false }).unwrap();
+    lab.event(BackendEvent::Tunnel { id: 3, config: Box::new(TunnelConfig { full_ipv4: false, ..full() }) });
+    lab.command(Command::Resume).unwrap();
+    assert!(lab.c.status().session.unwrap().warnings.iter().any(|w| w == ALL_LOOKUPS));
 }

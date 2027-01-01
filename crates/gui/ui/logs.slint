@@ -1,27 +1,36 @@
-import { ListView, ComboBox, Switch } from "std-widgets.slint";
-import { Theme, Card, ActionButton } from "theme.slint";
+import { ListView, ComboBox, Switch, LineEdit } from "std-widgets.slint";
+import { Theme, Card, ActionButton, Selectable, Clipboard } from "theme.slint";
 import { AppState } from "state.slint";
 
 export component LogsView inherits VerticalLayout {
     padding: 16px;
     spacing: 10px;
 
+    ComboBox {
+        accessible-label: "Lowest severity to show";
+        model: ["Everything", "Warnings and errors", "Errors only"];
+        current-index: AppState.log-level - 1;
+        selected => { AppState.log-level = self.current-index + 1; AppState.log-level-changed(); }
+    }
+    // A row of their own: beside the list box they did not fit the window.
     HorizontalLayout {
         spacing: 8px;
-        ComboBox {
-            horizontal-stretch: 1;
-            accessible-label: "Lowest severity to show";
-            model: ["Everything", "Warnings and errors", "Errors only"];
-            current-index: AppState.log-level - 1;
-            selected => { AppState.log-level = self.current-index + 1; AppState.log-level-changed(); }
-        }
-        ActionButton { text: "Export"; height: 34px; clicked => { AppState.export-logs(); } }
+        ActionButton { text: "Copy"; height: 34px; horizontal-stretch: 1; clicked => { clipboard.copy(AppState.log-text()); } }
+        ActionButton { text: "Export"; height: 34px; horizontal-stretch: 1; clicked => { AppState.export-logs(); } }
+        ActionButton { text: "Diagnostics"; height: 34px; horizontal-stretch: 1; clicked => { AppState.save-diagnostics(); } }
+    }
+    clipboard := Clipboard { }
+    LineEdit {
+        placeholder-text: "Search the log";
+        accessible-label: "Search the log";
+        text <=> AppState.log-search;
+        edited => { AppState.log-search-changed(); }
     }
 
     Card {
         vertical-stretch: 1;
         clip: true;
-        if AppState.logs.length == 0: Text { text: "Nothing logged yet."; color: Theme.text-soft; font-size: 13px; }
+        if AppState.logs.length == 0: Text { text: AppState.log-search == "" ? "Nothing logged yet." : "No line matches."; color: Theme.text-soft; font-size: 13px; }
         list := ListView {
             x: 1px;
             y: 1px;
@@ -43,7 +52,7 @@ export component LogsView inherits VerticalLayout {
                 padding-bottom: 3px;
                 spacing: 8px;
                 Text { text: row.time; width: 54px; color: Theme.text-soft; font-size: 12px; }
-                Text {
+                Selectable {
                     horizontal-stretch: 1;
                     text: (row.severity == 3 ? "Error: " : row.severity == 2 ? "Warning: " : "") + row.message;
                     color: row.severity == 3 ? Theme.critical : row.severity == 2 ? Theme.warning : Theme.text;
@@ -54,21 +63,16 @@ export component LogsView inherits VerticalLayout {
         }
     }
 
-    HorizontalLayout {
-        spacing: 10px;
-        Switch {
-            text: "Freeze the view";
-            checked <=> AppState.log-frozen;
-            toggled => { if !self.checked { list.follow(); } }
-        }
-        Text {
-            horizontal-stretch: 1;
-            text: AppState.notice;
-            color: Theme.text-soft;
-            font-size: 12px;
-            overflow: elide;
-            horizontal-alignment: right;
-            vertical-alignment: center;
-        }
+    Switch {
+        text: "Freeze the view";
+        checked <=> AppState.log-frozen;
+        toggled => { if !self.checked { list.follow(); } }
+    }
+    // What was saved where: the whole path, over as many lines as it takes.
+    if AppState.notice != "": Selectable {
+        text: AppState.notice;
+        color: Theme.text-soft;
+        font-size: 12px;
+        accessible-label: AppState.notice;
     }
 }

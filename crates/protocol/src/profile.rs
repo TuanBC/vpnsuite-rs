@@ -5,6 +5,7 @@
 //! therefore never passes a user's text on: it parses the file, keeps only
 //! directives from [`ALLOWED`], and renders a fresh config with its own quoting.
 
+use crate::options::{ProfileOptions, Transport};
 use base64::Engine as _;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -33,6 +34,7 @@ const ALLOWED: &[&str] = &[
     "explicit-exit-notify",
     "float",
     "hand-window",
+    "http-proxy",
     "key-direction",
     "keepalive",
     "link-mtu",
@@ -161,7 +163,6 @@ pub struct Remote {
 /// the client certificate that it expects.
 fn refusal(name: &str) -> Option<&'static str> {
     Some(match name {
-        "http-proxy" => "http-proxy is not supported",
         "socks-proxy" => "socks-proxy is not supported",
         "secret" => "static-key profiles are not supported",
         "verify-hash" => {
@@ -195,6 +196,17 @@ fn valid_dns(tokens: &[String]) -> bool {
         }
         _ => false,
     }
+}
+
+fn valid_proxy(tokens: &[String]) -> bool {
+    matches!(tokens, [_, host, port, rest @ ..]
+        if rest.iter().all(|r| r == "none") && rest.len() <= 1
+            && crate::options::host_port(&proxy_address(host, port)).is_some())
+}
+
+/// `host:port` of a proxy, as [`crate::options::host_port`] reads it.
+fn proxy_address(host: &str, port: &str) -> String {
+    if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
 }
 
 /// `static-challenge`: ask the user for more than a password, such as a one-time
@@ -461,6 +473,10 @@ impl Profile {
                 {
                     return err("\"static-challenge\" is invalid");
                 }
+                // Further arguments can name a file with a password.
+                "http-proxy" if !valid_proxy(tokens) => {
+                    return err("only an HTTP proxy that needs no sign-in is supported, as \"http-proxy HOST PORT\"");
+                }
                 "tls-remote" if !matches!(&tokens[1..], [server] if !server.is_empty()) => {
                     return err("\"tls-remote\" needs the name of the server");
                 }
@@ -513,6 +529,10 @@ impl Profile {
                     let lines = block_content(&tag, lines.iter().map(String::as_str))?;
                     items.push(Item::Inline { tag, lines });
                 }
+                // Dropping it would connect past the proxy the profile asks for.
+                Item::Inline { tag, .. } if tag == "http-proxy" => {
+                    return err("write the proxy as one line, \"http-proxy HOST PORT\"");
+                }
                 Item::Inline { tag, .. } => {
                     if let Some(reason) = refusal(&tag) {
                         return err(reason);
@@ -522,6 +542,9 @@ impl Profile {
                 Item::Connection(entries) => {
                     let mut kept = Vec::new();
                     for tokens in entries {
+                        if tokens[0] == "http-proxy" {
+                            return err("\"http-proxy\" is only supported outside <connection> blocks");
+                        }
                         if keep(&tokens, &mut dropped)? {
                             kept.push(tokens);
                         }
@@ -675,6 +698,96 @@ impl Profile {
         out
     }
 
+    /// The HTTP proxy that the connection goes through, if there is one.
+    pub fn proxy(&self) -> Option<(String, u16)> {
+        let tokens = self.directives().filter(|t| t[0] == "http-proxy").last()?;
+        Some((tokens.get(1)?.clone(), tokens.get(2)?.parse().ok()?))
+    }
+
+    /// Change the profile as the user's settings for it ask. Fails if they do
+    /// not suit it. Name servers and the MTU are not settings of the profile:
+    /// the tunnel gets those.
+    pub fn apply(&mut self, options: &ProfileOptions) -> Result<(), ProfileError> {
+        options.check().map_err(|e| ProfileError(e.into()))?;
+        if let Some(wanted) = &options.server {
+            self.only_server(wanted)?;
+        }
+        if let Some(transport) = options.transport {
+            self.set_transport(transport);
+        }
+        if options.tls13 {
+            self.items.retain(|i| !matches!(i, Item::Directive(t) if t[0] == "tls-version-min"));
+            self.items.push(Item::Directive(vec!["tls-version-min".into(), "1.3".into()]));
+        }
+        if let Some(proxy) = &options.proxy {
+            let (host, port) = crate::options::host_port(proxy).ok_or_else(|| ProfileError("bad proxy".into()))?;
+            self.items.retain(|i| !matches!(i, Item::Directive(t) if t[0] == "http-proxy"));
+            self.items.push(Item::Directive(vec!["http-proxy".into(), host.into(), port.to_string()]));
+        }
+        if self.proxy().is_some() && !self.remotes().iter().any(|r| r.proto.starts_with("tcp")) {
+            return err("an HTTP proxy only carries TCP: the profile has no TCP server, or set the protocol to TCP");
+        }
+        Ok(())
+    }
+
+    /// Drop all `remote` lines but those named `host` or `host:port`.
+    fn only_server(&mut self, wanted: &str) -> Result<(), ProfileError> {
+        let remotes = self.remotes();
+        let named = |host: &str, port: Option<&str>| {
+            host == wanted || port.is_some_and(|port| proxy_address(host, port) == wanted)
+        };
+        if !remotes.iter().any(|r| named(&r.host, Some(&r.port))) {
+            let known: Vec<_> = remotes.iter().map(|r| proxy_address(&r.host, &r.port)).collect();
+            return err(format!("the profile has no server \"{wanted}\"; it has {}", known.join(", ")));
+        }
+        let default_port = self.value("rport").or(self.value("port")).unwrap_or("1194").to_owned();
+        let keep = |t: &[String], port: &str| {
+            t[0] != "remote" || t.get(1).is_some_and(|host| named(host, Some(t.get(2).map_or(port, String::as_str))))
+        };
+        self.items.retain_mut(|item| match item {
+            Item::Directive(t) => keep(t, &default_port),
+            Item::Connection(entries) => {
+                let port = entries.iter().find(|t| t[0] == "rport" || t[0] == "port").and_then(|t| t.get(1));
+                let port = port.unwrap_or(&default_port).clone();
+                let had = entries.iter().any(|t| t[0] == "remote");
+                entries.retain(|t| keep(t, &port));
+                // A block without its server has nothing left to say.
+                !had || entries.iter().any(|t| t[0] == "remote")
+            }
+            Item::Inline { .. } => true,
+        });
+        Ok(())
+    }
+
+    /// Name the protocol on every server, keeping the address family it asks for.
+    fn set_transport(&mut self, transport: Transport) {
+        let renamed = |old: &str| {
+            let family = old.chars().find(|c| matches!(c, '4' | '6')).map(String::from).unwrap_or_default();
+            match transport {
+                Transport::Udp => format!("udp{family}"),
+                Transport::Tcp => format!("tcp{family}-client"),
+            }
+        };
+        let default = renamed(self.value("proto").unwrap_or("udp"));
+        let change = |t: &mut Vec<String>| {
+            if t[0] == "proto" && t.len() > 1 {
+                t[1] = renamed(&t[1]);
+            } else if t[0] == "remote" && t.len() > 3 {
+                t[3] = renamed(&t[3]);
+            }
+        };
+        for item in &mut self.items {
+            match item {
+                Item::Directive(t) => change(t),
+                Item::Connection(entries) => entries.iter_mut().for_each(change),
+                Item::Inline { .. } => {}
+            }
+        }
+        if !self.items.iter().any(|i| matches!(i, Item::Directive(t) if t[0] == "proto")) {
+            self.items.insert(0, Item::Directive(vec!["proto".into(), default]));
+        }
+    }
+
     /// Write addresses where remotes have names, for when the engine cannot
     /// look the names up itself. A name without a suitable address stays.
     pub fn use_addresses(&mut self, addresses: &HashMap<String, Vec<IpAddr>>) {
@@ -694,9 +807,19 @@ impl Profile {
             tokens
         };
         let mut items = Vec::new();
+        // Behind a proxy, the proxy looks the servers up, and this computer only
+        // the proxy.
+        let proxy = self.proxy();
         for item in std::mem::take(&mut self.items) {
             match item {
-                Item::Directive(t) if t[0] == "remote" => {
+                Item::Directive(t) if t[0] == "http-proxy" => {
+                    let address = addresses.get(&t[1]).and_then(|found| found.first());
+                    items.push(Item::Directive(match address {
+                        Some(ip) => with_host(&t, &ip.to_string()),
+                        None => t,
+                    }));
+                }
+                Item::Directive(t) if t[0] == "remote" && proxy.is_none() => {
                     let hosts = suitable(&t, &default_proto);
                     match hosts.as_slice() {
                         [] => items.push(Item::Directive(t)),
@@ -704,7 +827,7 @@ impl Profile {
                     }
                 }
                 // A connection block holds one server, so there is one per address.
-                Item::Connection(entries) => {
+                Item::Connection(entries) if proxy.is_none() => {
                     let proto = entries.iter().find(|t| t[0] == "proto").and_then(|t| t.get(1));
                     let proto = proto.unwrap_or(&default_proto);
                     let remote = entries.iter().position(|t| t[0] == "remote");
@@ -911,11 +1034,78 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_is_kept_without_a_sign_in() {
+        let (p, w) = parse("proto tcp\nhttp-proxy proxy.example 3128\n");
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(p.proxy(), Some(("proxy.example".into(), 3128)));
+        assert!(Profile::parse(&p.render()).unwrap().0.proxy().is_some());
+        for bad in [
+            "http-proxy p\n",
+            "http-proxy p 80 auto\n",
+            "http-proxy p 80 /etc/shadow basic\n",
+            "http-proxy \"a b\" 80\n",
+            "<connection>\nremote b\nhttp-proxy p 80\n</connection>\n",
+            "<http-proxy>\np 80\n</http-proxy>\n",
+        ] {
+            assert!(Profile::parse(&format!("client\nremote a\n{bad}")).is_err(), "{bad}");
+        }
+        let (p, w) = parse("<http-proxy-user-pass>\nalice\nhunter2\n</http-proxy-user-pass>\n");
+        assert_eq!(w, ["ignored: http-proxy-user-pass"]);
+        assert!(!p.render().contains("hunter2"));
+    }
+
+    #[test]
+    fn settings_change_the_profile() {
+        let text = "client\nremote a.example 1194\nremote b.example 443 tcp6\ntls-version-min 1.2\n\
+                    <connection>\nremote c.example 8443\nproto udp\n</connection>\n";
+        let apply = |options: ProfileOptions| {
+            let mut p = Profile::parse(text).unwrap().0;
+            p.apply(&options).map(|()| p)
+        };
+        let servers = |p: &Profile| {
+            p.remotes().into_iter().map(|r| format!("{} {} {}", r.host, r.port, r.proto)).collect::<Vec<_>>()
+        };
+        let p = apply(ProfileOptions { transport: Some(Transport::Tcp), tls13: true, ..Default::default() }).unwrap();
+        assert_eq!(
+            servers(&p),
+            ["a.example 1194 tcp-client", "b.example 443 tcp6-client", "c.example 8443 tcp-client"]
+        );
+        assert!(p.render().contains("tls-version-min 1.3\n") && !p.render().contains("tls-version-min 1.2"));
+        for wanted in ["c.example", "c.example:8443"] {
+            let p = apply(ProfileOptions { server: Some(wanted.into()), ..Default::default() }).unwrap();
+            assert_eq!(servers(&p), ["c.example 8443 udp"]);
+        }
+        let p = apply(ProfileOptions { server: Some("a.example".into()), ..Default::default() }).unwrap();
+        assert_eq!(servers(&p), ["a.example 1194 udp"]);
+        assert!(!p.render().contains("<connection>"));
+        let missing = apply(ProfileOptions { server: Some("a.example:1".into()), ..Default::default() });
+        assert!(missing.unwrap_err().0.contains("b.example:443"));
+        let proxy = Some("10.0.0.9:3128".to_owned());
+        let p = apply(ProfileOptions { proxy: proxy.clone(), ..Default::default() }).unwrap();
+        assert_eq!(p.proxy(), Some(("10.0.0.9".into(), 3128)));
+        let udp = apply(ProfileOptions { proxy, transport: Some(Transport::Udp), ..Default::default() });
+        assert!(udp.unwrap_err().0.contains("TCP"));
+    }
+
+    #[test]
+    fn behind_a_proxy_only_the_proxy_is_looked_up() {
+        let (mut p, _) = parse("remote vpn.example 443\nproto tcp\nhttp-proxy proxy.example 3128\n");
+        let found = |ip: &str| vec![ip.parse().unwrap()];
+        p.use_addresses(&HashMap::from([
+            ("proxy.example".to_owned(), found("192.0.2.1")),
+            ("vpn.example".to_owned(), found("192.0.2.2")),
+        ]));
+        assert_eq!(p.proxy(), Some(("192.0.2.1".into(), 3128)));
+        assert!(p.remotes().iter().any(|r| r.host == "vpn.example"));
+    }
+
+    #[test]
     fn unsupported_kinds_are_explained() {
         for (text, want) in [
             ("client\n", "no remote"),
             ("client\nremote a\ndev tap0\n", "tap"),
-            ("client\nremote a\nhttp-proxy p 80\n", "http-proxy"),
+            ("client\nremote a\nproto tcp\nhttp-proxy p 80 auth.txt\n", "no sign-in"),
+            ("client\nremote a\nsocks-proxy p 80\n", "socks-proxy"),
             ("client\nremote a\nfragment 1300\n", "fragment"),
             ("client\nremote a\n<ca>\nX\n", "never closed"),
             ("client\nremote \"a\n", "quote"),
@@ -1106,3 +1296,7 @@ mod tests {
         assert!(!parse("").0.needs_credentials());
     }
 }
+
+#[cfg(test)]
+#[path = "profile_properties.rs"]
+mod properties;
