@@ -5,7 +5,7 @@
 //! therefore never passes a user's text on: it parses the file, keeps only
 //! directives from `ALLOWED`, and renders a fresh config with its own quoting.
 
-use crate::options::{ProfileOptions, Transport};
+use crate::options::{ProfileOptions, Security, Transport};
 use base64::Engine as _;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -84,6 +84,24 @@ const ALLOWED: &[&str] = &[
     "tran-window",
     "tun-mtu",
     "verify-x509-name",
+];
+
+/// The directives that may also stand in a `<connection>` block: those that say
+/// how to reach one server. None of their arguments is a path.
+const IN_CONNECTION: &[&str] = &[
+    "connect-retry",
+    "connect-timeout",
+    "explicit-exit-notify",
+    "float",
+    "link-mtu",
+    "mssfix",
+    "nobind",
+    "port",
+    "proto",
+    "remote",
+    "rport",
+    "server-poll-timeout",
+    "tun-mtu",
 ];
 
 /// Dropped without a warning: common, harmless, and handled by the daemon.
@@ -316,13 +334,35 @@ fn parse_items(text: &str) -> Result<Vec<Item>, ProfileError> {
             }
         }
         items.push(if tag == "connection" {
-            let entries = body.iter().map(|l| tokenize(l)).collect::<Result<Vec<_>, _>>().map_err(at)?;
-            Item::Connection(entries.into_iter().filter(|t| !t.is_empty()).collect())
+            Item::Connection(connection_entries(&body).map_err(at)?)
         } else {
             Item::Inline { tag: tag.to_owned(), lines: body }
         });
     }
     Ok(items)
+}
+
+/// The lines of a `<connection>` block. Of a block inside it only the tag is
+/// kept, as `<tag>`: what it holds, which may be a key, must not be read as
+/// directives and named in warnings.
+fn connection_entries(body: &[String]) -> Result<Vec<Vec<String>>, ProfileError> {
+    let mut entries = Vec::new();
+    let mut lines = body.iter();
+    while let Some(line) = lines.next() {
+        let Some(tag) = opening_tag(line) else {
+            let tokens = tokenize(line)?;
+            if !tokens.is_empty() {
+                entries.push(tokens);
+            }
+            continue;
+        };
+        let close = format!("</{tag}>");
+        if !lines.by_ref().any(|l| l.trim_start().starts_with(&close)) {
+            return err(format!("<{tag}> is never closed"));
+        }
+        entries.push(vec![format!("<{tag}>")]);
+    }
+    Ok(entries)
 }
 
 fn render_items(items: &[Item]) -> String {
@@ -565,11 +605,22 @@ impl Profile {
                 Item::Connection(entries) => {
                     let mut kept = Vec::new();
                     for tokens in entries {
-                        if tokens[0] == "http-proxy" {
+                        let name = tokens[0].trim_start_matches('<').trim_end_matches('>');
+                        if name == "http-proxy" {
                             return err("\"http-proxy\" is only supported outside <connection> blocks");
                         }
-                        if keep(&tokens, &mut dropped)? {
+                        if let Some(reason) = refusal(name) {
+                            return err(reason);
+                        }
+                        if !keep(&tokens, &mut dropped)? {
+                            continue;
+                        }
+                        // None of these takes a path, so none may look like one.
+                        let path = tokens[1..].iter().any(|argument| argument.contains(['/', '\\']));
+                        if IN_CONNECTION.contains(&name) && !path {
                             kept.push(tokens);
+                        } else {
+                            dropped.insert(format!("{name} in <connection>"));
                         }
                     }
                     items.push(Item::Connection(kept));
@@ -627,10 +678,9 @@ impl Profile {
         list.split(':').all(outdated).then_some(list)
     }
 
-    /// What makes a connection with this profile less safe than usual, each
-    /// completing the sentence "This profile ...". The profile is still used: the
-    /// server it was made for may need these settings.
-    pub fn weaknesses(&self) -> Vec<String> {
+    /// The weaknesses that are not accepted unless the user allows them: what
+    /// would leave traffic or the server unprotected altogether.
+    fn forbidden(&self) -> Vec<&'static str> {
         let ciphers = ["cipher", "data-ciphers", "data-ciphers-fallback", "ncp-ciphers"];
         let no_cipher = ciphers
             .iter()
@@ -642,11 +692,21 @@ impl Profile {
                 self.value("auth").is_some_and(|a| a.eq_ignore_ascii_case("none")),
                 "turns off message authentication (auth none)",
             ),
-            (matches!(self.value("tls-version-min"), Some("1.0" | "1.1")), "allows the outdated TLS 1.0 or 1.1"),
             (
                 self.value("tls-cert-profile") == Some("insecure"),
                 "accepts certificates with broken signatures (tls-cert-profile insecure)",
             ),
+        ];
+        found.into_iter().filter(|(applies, _)| *applies).map(|(_, text)| text).collect()
+    }
+
+    /// What makes a connection with this profile less safe than usual, each
+    /// completing the sentence "This profile ...". See also
+    /// [`Self::check_security`].
+    pub fn weaknesses(&self) -> Vec<String> {
+        let proxy = self.directives().filter(|t| t[0] == "http-proxy").last().and_then(|t| t.get(3));
+        let found = [
+            (matches!(self.value("tls-version-min"), Some("1.0" | "1.1")), "allows the outdated TLS 1.0 or 1.1"),
             // Without a check of its own, OpenVPN 3 still refuses a certificate
             // that is marked for something else, but not an unmarked one.
             (
@@ -654,8 +714,83 @@ impl Profile {
                 "does not require the server's certificate to be marked for servers, so another certificate of this \
                  VPN that has no stated purpose could pose as the server",
             ),
+            (proxy.is_some_and(|how| how == "basic"), "sends the HTTP proxy's password unencrypted (Basic sign-in)"),
+            (
+                proxy.is_some_and(|how| how == "auto"),
+                "sends the HTTP proxy's password unencrypted if the proxy asks for that (Basic sign-in)",
+            ),
         ];
-        found.into_iter().filter(|(applies, _)| *applies).map(|(_, text)| text.to_owned()).collect()
+        let weak = found.into_iter().filter(|(applies, _)| *applies).map(|(_, text)| text);
+        self.forbidden().into_iter().chain(weak).map(str::to_owned).collect()
+    }
+
+    /// Whether the profile may be connected with at this level. To be asked
+    /// after [`Self::apply`].
+    pub fn check_security(&self, level: Security) -> Result<(), ProfileError> {
+        let forbidden = self.forbidden();
+        if level == Security::AllowWeak || forbidden.is_empty() {
+            return Ok(());
+        }
+        err(format!(
+            "this profile {}. It is not used unless you allow that for it: in the app under the profile's Settings, \
+             or with `vpnctl options NAME --security allow-weak`",
+            forbidden.join("; it ")
+        ))
+    }
+
+    /// [`Self::check_security`] for a profile that is about to be connected. The
+    /// core has no level for `tls-cert-profile insecure` and would not connect,
+    /// so an allowed one gets the weakest that there is.
+    pub fn admit(&mut self, level: Security) -> Result<(), ProfileError> {
+        self.check_security(level)?;
+        for item in &mut self.items {
+            if let Item::Directive(t) = item
+                && t[0] == "tls-cert-profile"
+                && t.get(1).is_some_and(|name| name == "insecure")
+            {
+                t[1] = "legacy".into();
+            }
+        }
+        Ok(())
+    }
+
+    /// Change the profile so that the core accepts nothing below
+    /// [`Security::Strict`].
+    fn make_strict(&mut self) {
+        let minimum = if self.value("tls-version-min") == Some("1.3") { "1.3" } else { "1.2" };
+        let certificates = if self.value("tls-cert-profile") == Some("suiteb") { "suiteb" } else { "preferred" };
+        // Without these, OpenVPN 3 offers and accepts only AEAD data ciphers.
+        let replaced = [
+            "cipher",
+            "data-ciphers",
+            "data-ciphers-fallback",
+            "ncp-ciphers",
+            "tls-cert-profile",
+            "tls-cipher",
+            "tls-version-min",
+        ];
+        self.items.retain(|i| !matches!(i, Item::Directive(t) if replaced.contains(&t[0].as_str())));
+        let mut add = |name: &str, value: &str| self.items.push(Item::Directive(vec![name.into(), value.into()]));
+        add("tls-version-min", minimum);
+        add("tls-cert-profile", certificates);
+        // A name to look for is not a purpose: only these say what the server's
+        // certificate is for, or which one it is.
+        let marked = self.value("remote-cert-tls") == Some("server")
+            || self.has("remote-cert-eku")
+            || self.has("peer-fingerprint")
+            || self.has_inline("peer-fingerprint");
+        if !marked {
+            self.items.push(Item::Directive(vec!["remote-cert-tls".into(), "server".into()]));
+        }
+        for item in &mut self.items {
+            if let Item::Directive(t) = item
+                && t[0] == "http-proxy"
+                && t.get(3).is_some_and(|how| how == "auto" || how == "basic")
+            {
+                // Any method but one that sends the password as it is.
+                t[3] = "auto-nct".into();
+            }
+        }
     }
 
     /// Whether the profile says how to tell the server's certificate from others.
@@ -744,6 +879,34 @@ impl Profile {
         (servers, text)
     }
 
+    /// What the profile asks for besides its servers, all of it, as label and
+    /// value, for a person to read before saving the profile. The values are the
+    /// profile's words: pass them through [`crate::printable`].
+    pub fn requests(&self) -> Vec<(&'static str, String)> {
+        let all = |names: &[&str], each: &dyn Fn(&[String]) -> String| {
+            let found: Vec<String> = self.directives().filter(|t| names.contains(&t[0].as_str())).map(each).collect();
+            (!found.is_empty()).then(|| found.join("; "))
+        };
+        let arguments = |t: &[String]| t[1..].join(" ");
+        let whole = |t: &[String]| t.join(" ");
+        let proxy = self.proxy().map(|(host, port)| {
+            let sign_in = if self.proxy_needs_sign_in() { " (asks for a sign-in)" } else { "" };
+            format!("{}{sign_in}", proxy_address(&host, &port.to_string()))
+        });
+        let random = (self.has("remote-random") || self.has("remote-random-hostname"))
+            .then(|| all(&["remote-random", "remote-random-hostname"], &whole).unwrap_or_default());
+        [
+            ("Proxy", proxy),
+            ("DNS", all(&["dhcp-option", "dns"], &arguments)),
+            ("Routes", all(&["redirect-gateway", "redirect-private", "route", "route-ipv6", "route-nopull"], &whole)),
+            ("Server's settings", all(&["pull-filter"], &arguments)),
+            ("Order of servers", random.map(|how| format!("random ({how})"))),
+        ]
+        .into_iter()
+        .filter_map(|(label, value)| Some((label, value?)))
+        .collect()
+    }
+
     /// The HTTP proxy that the connection goes through, if there is one.
     pub fn proxy(&self) -> Option<(String, u16)> {
         let tokens = self.directives().filter(|t| t[0] == "http-proxy").last()?;
@@ -779,6 +942,9 @@ impl Profile {
             if proxy.len() == 3 {
                 proxy.push("auto".into());
             }
+        }
+        if options.security == Security::Strict {
+            self.make_strict();
         }
         if self.proxy().is_some() && !self.remotes().iter().any(|r| r.proto.starts_with("tcp")) {
             return err("an HTTP proxy only carries TCP: the profile has no TCP server, or set the protocol to TCP");
@@ -1387,6 +1553,109 @@ mod tests {
         for fine in ["cipher AES-128-CBC\n", "cipher BF-CBC\ndata-ciphers AES-256-GCM:BF-CBC\n", ""] {
             assert!(parse(fine).1.is_empty(), "{fine}");
         }
+    }
+
+    #[test]
+    fn a_connection_block_holds_less_than_the_profile() {
+        let block = |inside: &str| parse(&format!("<connection>\nremote two.example 443\n{inside}</connection>\n"));
+        for (line, name) in [
+            ("auth-user-pass /etc/shadow\n", "auth-user-pass"),
+            ("auth-user-pass\n", "auth-user-pass"),
+            ("route 10.0.0.0 255.0.0.0\n", "route"),
+            ("verify-x509-name /etc/x name\n", "verify-x509-name"),
+            ("float /etc/shadow\n", "float"),
+            ("proto C:\\\\x\n", "proto"),
+        ] {
+            let (profile, warnings) = block(line);
+            assert!(!profile.render().contains(line.trim()) && !profile.render().contains("/etc"), "{line}");
+            assert_eq!(warnings, [format!("ignored: {name} in <connection>")], "{line}");
+        }
+        // A key in a block of its own is not read line by line into warnings.
+        let (profile, warnings) = block(
+            "<tls-crypt>\n-----BEGIN OpenVPN Static key V1-----\n0a1b\n-----END OpenVPN Static key V1-----\n</tls-crypt>\n",
+        );
+        assert!(!profile.render().contains("0a1b"));
+        assert_eq!(warnings, ["ignored: <tls-crypt>"]);
+        assert!(Profile::parse(&format!("{BASE}<connection>\n<secret>\n</secret>\n</connection>\n")).is_err());
+        let all = "proto tcp\nrport 443\nconnect-timeout 5\nmssfix 1400\nnobind\nfloat\n";
+        let (profile, warnings) = block(all);
+        assert!(warnings.is_empty() && profile.render().contains(all), "{warnings:?}");
+    }
+
+    #[test]
+    fn what_turns_protection_off_needs_to_be_allowed() {
+        for weak in ["cipher none\n", "data-ciphers AES-256-GCM:none\n", "auth none\n", "tls-cert-profile insecure\n"] {
+            let (profile, _) = parse(weak);
+            let error = profile.check_security(Security::Standard).unwrap_err().0;
+            assert!(error.contains("--security allow-weak"), "{error}");
+            assert!(profile.check_security(Security::Strict).is_err(), "{weak}");
+            assert!(profile.check_security(Security::AllowWeak).is_ok());
+        }
+        // What is only worth a warning connects.
+        for fine in ["", "tls-version-min 1.0\n", "cipher AES-128-CBC\n", "http-proxy p.example 80 basic\n"] {
+            assert!(parse(fine).0.check_security(Security::Standard).is_ok(), "{fine}");
+        }
+    }
+
+    #[test]
+    fn an_allowed_profile_asks_the_core_for_nothing_it_lacks() {
+        let (mut profile, _) = parse("tls-cert-profile insecure\n");
+        assert!(profile.admit(Security::Standard).is_err());
+        profile.admit(Security::AllowWeak).unwrap();
+        assert!(profile.render().contains("tls-cert-profile legacy\n"));
+    }
+
+    #[test]
+    fn strict_leaves_nothing_weak() {
+        let weak = "tls-version-min 1.0\ncipher BF-CBC\ntls-cipher DEFAULT\ntls-cert-profile insecure\n\
+                    http-proxy p.example 80 basic\nremote vpn.example.com 443 tcp\n";
+        let (mut profile, _) = parse(weak);
+        let strict = ProfileOptions { security: Security::Strict, ..Default::default() };
+        profile.apply(&strict).unwrap();
+        let rendered = profile.render();
+        for line in ["tls-version-min 1.2\n", "tls-cert-profile preferred\n", "remote-cert-tls server\n", " auto-nct\n"]
+        {
+            assert!(rendered.contains(line), "{rendered}");
+        }
+        assert!(!rendered.contains("cipher") && !profile.needs_legacy_ciphers(), "{rendered}");
+        assert!(profile.weaknesses().is_empty() && profile.check_security(Security::Strict).is_ok());
+        // A check of the name alone does not say that it is a server's certificate.
+        for check in ["verify-x509-name server name\n", "remote-cert-tls client\n"] {
+            let (mut profile, _) = parse(check);
+            profile.apply(&strict).unwrap();
+            assert_eq!(profile.value("remote-cert-tls"), Some("server"), "{check}");
+        }
+        // Nothing that the profile asks for is lowered.
+        let (mut profile, _) = parse("tls-version-min 1.3\ntls-cert-profile suiteb\n");
+        profile.apply(&strict).unwrap();
+        assert!(profile.render().contains("tls-version-min 1.3\ntls-cert-profile suiteb\n"));
+    }
+
+    #[test]
+    fn a_proxy_password_sent_as_it_is_is_pointed_out() {
+        for (how, warned) in [("basic", true), ("auto", true), ("auto-nct", false), ("ntlm", false), ("", false)] {
+            let weak = parse(&format!("http-proxy p.example 80 {how}\n")).0.weaknesses();
+            assert_eq!(weak.iter().any(|w| w.contains("Basic")), warned, "{how}: {weak:?}");
+        }
+    }
+
+    #[test]
+    fn says_everything_that_it_asks_for() {
+        assert!(parse("").0.requests().is_empty());
+        let text = "http-proxy p.example 3128 auto\ndhcp-option DNS 192.0.2.53\ndhcp-option DOMAIN corp.example\n\
+                    dns search-domains a.example\nredirect-gateway def1\nroute 10.0.0.0 255.0.0.0\n\
+                    route-ipv6 2001:db8::/32\nroute-nopull\nremote-random\npull-filter ignore dns\n";
+        assert_eq!(
+            parse(text).0.requests(),
+            [
+                ("Proxy", "p.example:3128 (asks for a sign-in)"),
+                ("DNS", "DNS 192.0.2.53; DOMAIN corp.example; search-domains a.example"),
+                ("Routes", "redirect-gateway def1; route 10.0.0.0 255.0.0.0; route-ipv6 2001:db8::/32; route-nopull"),
+                ("Server's settings", "ignore dns"),
+                ("Order of servers", "random (remote-random)"),
+            ]
+            .map(|(label, value)| (label, value.to_owned()))
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use vpnsuite_backend_wireguard::Config as WireGuardConfig;
 use vpnsuite_core_net::write_atomic;
 use vpnsuite_protocol::profile::{MAX_PROFILE_BYTES, Profile as OpenVpnProfile};
-use vpnsuite_protocol::{Challenge, ProfileInfo, ProfileKind, ProfileOptions, SignInTo, printable};
+use vpnsuite_protocol::{Challenge, ProfileInfo, ProfileKind, ProfileOptions, Security, SignInTo, printable};
 
 const MAX_PROFILES: usize = 200;
 
@@ -15,7 +15,7 @@ const MAX_PROFILES: usize = 200;
 /// to what is stored, new settings included: an older version must not use a
 /// profile while ignoring a part of it. Add a fixture of the old format to
 /// `testdata`. Version 0 is the format from before it had a version.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const NEWER: &str = "made by a newer version of VPN Suite; update the program";
 const DAMAGED: &str = "the file is damaged";
 
@@ -191,7 +191,10 @@ impl Store {
         let (profile, _) = Profile::parse(&stored.config).context("its configuration cannot be used")?;
         let mut info = info(id, &stored.name, &profile);
         info.options = stored.options;
-        info.sign_in_proxy = with_options(&profile, &info.options);
+        if let Some(used) = with_options(&profile, &info.options) {
+            info.sign_in_proxy = sign_in_proxy(&used);
+            info.weaknesses = used.weaknesses();
+        }
         Ok((info, profile))
     }
 
@@ -231,11 +234,11 @@ impl Store {
         }
         let id = random_id()?;
         let (config, options) = (profile.render(), ProfileOptions::default());
+        let warnings = said(&warnings, &profile, options.security);
         self.write(&id, Stored { version: FORMAT, name: name.to_owned(), config, options })?;
         let info = info(&id, name, &profile);
         self.known.push(info.clone());
         self.sort();
-        let warnings = warnings.iter().map(|w| printable(w)).collect();
         Ok((info, warnings))
     }
 
@@ -245,13 +248,13 @@ impl Store {
         let mut stored = self.read(id)?;
         let (profile, warnings) = Profile::parse(config)?;
         stored.config = profile.render();
+        let warnings = said(&warnings, &profile, stored.options.security);
         suits(profile, &stored.options).context("the profile's settings do not fit the new file; remove them first")?;
         self.write(id, stored)?;
         let (info, _) = self.load(id)?;
         if let Some(known) = self.known.iter_mut().find(|p| p.id == id) {
             known.clone_from(&info);
         }
-        let warnings = warnings.iter().map(|w| printable(w)).collect();
         Ok((info, warnings))
     }
 
@@ -296,13 +299,23 @@ fn sign_in_proxy(profile: &OpenVpnProfile) -> Option<Box<str>> {
     Some(format!("{host}:{port}").into())
 }
 
-/// The same with the user's settings, which may name another proxy.
-fn with_options(profile: &Profile, options: &ProfileOptions) -> Option<Box<str>> {
+/// An OpenVPN profile with the user's settings, which may name another proxy or
+/// ask for more protection.
+fn with_options(profile: &Profile, options: &ProfileOptions) -> Option<OpenVpnProfile> {
     let Profile::OpenVpn(profile) = profile else { return None };
     let mut profile = profile.clone();
     // Settings that no longer fit are reported when connecting.
     let _ = profile.apply(options);
-    sign_in_proxy(&profile)
+    Some(profile)
+}
+
+/// What to say about a profile that is about to be saved with this setting.
+fn said(warnings: &[String], profile: &Profile, security: Security) -> Vec<String> {
+    let refused = match profile {
+        Profile::OpenVpn(openvpn) => openvpn.check_security(security).err(),
+        Profile::WireGuard(_) => None,
+    };
+    warnings.iter().map(|w| printable(w)).chain(refused.map(|e| e.0)).collect()
 }
 
 /// Whether the settings can be applied to the profile.
@@ -342,6 +355,7 @@ mod tests {
     /// What versions before this one wrote.
     const FORMAT_0: &str = include_str!("../testdata/format-0/profile.json");
     const FORMAT_1: &str = include_str!("../testdata/format-1/profile.json");
+    const FORMAT_2: &str = include_str!("../testdata/format-2/profile.json");
     const ID: &str = "0123456789abcdef";
 
     /// The directory is made by the store itself: on Windows it refuses one that
@@ -359,7 +373,7 @@ mod tests {
 
     #[test]
     fn stored_profiles_of_every_format_are_read_and_upgraded() {
-        for (format, text) in [FORMAT_0, FORMAT_1].into_iter().enumerate() {
+        for (format, text) in [FORMAT_0, FORMAT_1, FORMAT_2].into_iter().enumerate() {
             let (dir, mut store) = store_with(&[(ID, text)]);
             let (info, _) = store.load(ID).unwrap();
             assert_eq!((info.name.as_str(), info.server.as_str()), ("work", "vpn.example.com:443"), "{format}");
@@ -393,8 +407,8 @@ mod tests {
 
     #[test]
     fn what_cannot_be_read_is_listed_and_left_alone() {
-        let newer = FORMAT_1.replace(r#""version":1"#, r#""version":2,"new":true"#);
-        assert_ne!(newer, FORMAT_1);
+        let newer = FORMAT_2.replace(r#""version":2"#, r#""version":3,"new":true"#);
+        assert_ne!(newer, FORMAT_2);
         let unparsable = r#"{"version":1,"name":"broken","config":"nonsense"}"#;
         let files = [
             ("1111111111111111", newer.as_str()),

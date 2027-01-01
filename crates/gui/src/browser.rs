@@ -1,12 +1,12 @@
 //! Open a sign-in page, after the user has asked for it.
 
 use std::io;
-use vpnsuite_protocol::web_host;
+use vpnsuite_protocol::sign_in_host;
 
 /// Hand `url` to the desktop's browser. It comes from a VPN server, so anything
 /// but a plain web address is refused, and no shell ever sees it.
 pub fn open(url: &str) -> io::Result<()> {
-    if web_host(url).is_none() {
+    if sign_in_host(url).is_none() {
         return Err(io::Error::other("this is not a web address"));
     }
     launch(url)
@@ -50,7 +50,7 @@ fn launch(url: &str) -> io::Result<()> {
 mod tests {
     #[test]
     fn refuses_what_is_not_a_web_address() {
-        for url in ["file:///etc/passwd", "--help", "https://a@b/"] {
+        for url in ["file:///etc/passwd", "--help", "https://a@b/", "https://127.0.0.1/"] {
             assert!(super::open(url).is_err(), "{url}");
         }
     }

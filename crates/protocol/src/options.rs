@@ -18,6 +18,29 @@ pub enum Transport {
     Tcp,
 }
 
+/// How much an OpenVPN connection may ask of its protection. There is no level
+/// below what a profile asks for itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Security {
+    /// As the profile says, unless it turns off encryption, message
+    /// authentication or the check of certificates' signatures: then no
+    /// connection is made.
+    #[default]
+    Standard,
+    /// TLS 1.2 or newer, strong certificates, AEAD data ciphers only, a server
+    /// certificate marked for servers, and no password unencrypted to a proxy.
+    Strict,
+    /// Connect with what the profile asks for, however weak.
+    AllowWeak,
+}
+
+impl Security {
+    fn is_standard(&self) -> bool {
+        *self == Self::Standard
+    }
+}
+
 /// The default is to do what the profile and the server say.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -32,6 +55,12 @@ pub struct ProfileOptions {
     pub server: Option<String>,
     /// OpenVPN: refuse TLS below 1.3.
     pub tls13: bool,
+    /// OpenVPN: offer a sign-in page of the server that is not https.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub http_sign_in: bool,
+    /// OpenVPN: see [`Security`].
+    #[serde(skip_serializing_if = "Security::is_standard")]
+    pub security: Security,
     /// OpenVPN over TCP: go through this HTTP proxy (`host:port`), without
     /// signing in to it.
     pub proxy: Option<String>,
@@ -98,7 +127,13 @@ impl ProfileOptions {
 
     /// Whether some setting only means something to OpenVPN.
     pub fn needs_openvpn(&self) -> bool {
-        self.transport.is_some() || self.server.is_some() || self.tls13 || self.proxy.is_some() || self.proxy_sign_in
+        self.transport.is_some()
+            || self.server.is_some()
+            || self.tls13
+            || self.http_sign_in
+            || self.security != Security::Standard
+            || self.proxy.is_some()
+            || self.proxy_sign_in
     }
 
     /// What is wrong with the values themselves. Whether they suit a profile,

@@ -43,6 +43,11 @@ fn answer(path: &str, base: &str, profile: &str) -> Option<Vec<u8>> {
         "/binary" => ok(&[0xff, 0xfe, 0]),
         "/files" => ok(b"client\nremote vpn.example\nca /etc/hostname\n"),
         "/script" => ok(b"client\nremote vpn.example\nup /bin/sh\n<ca>\n</ca>\n"),
+        "/many" => {
+            let remotes: String = (1..=9).map(|n| format!("remote s{n}.example 1194\n")).collect();
+            ok(format!("client\n{remotes}http-proxy proxy.example 3128\nroute 10.0.0.0 255.0.0.0\n<ca>\n\
+                        -----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n</ca>\n").as_bytes())
+        }
         "/wg.conf" => ok(b"[Interface]\nAddress = 10.0.0.2/32\n[Peer]\nEndpoint = vpn.example:51820 # a\n"),
         "/slow" => None,
         _ => reply("404 Not Found", "Content-Length: 0\r\n", b""),
@@ -151,6 +156,17 @@ fn only_a_trusted_certificate_is_accepted() {
     // Nor does the system trust it.
     let system = agent(RootCerts::PlatformVerifier, Duration::from_secs(2)).proxy(None).build().into();
     assert!(get(&format!("{}/dir/office.ovpn", server.base), system).is_err());
+}
+
+#[test]
+fn every_server_and_the_proxy_are_shown() {
+    let found = Server::start().get("/many").unwrap();
+    assert_eq!(found.servers.len(), 9);
+    assert_eq!(found.servers[8], "s9.example:1194");
+    let want = [("Proxy", "proxy.example:3128"), ("Routes", "route 10.0.0.0 255.0.0.0")];
+    assert_eq!(found.details, want.map(|(label, value)| (label, value.to_owned())));
+    let wireguard = wireguard_details("[Interface]\nDNS = 10.0.0.1\n[Peer]\nAllowedIPs = 0.0.0.0/0, ::/0 # all\n");
+    assert_eq!(wireguard, [("DNS", "10.0.0.1".to_owned()), ("Routes", "0.0.0.0/0, ::/0".to_owned())]);
 }
 
 #[test]

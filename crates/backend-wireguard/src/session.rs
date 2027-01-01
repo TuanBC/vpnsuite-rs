@@ -321,7 +321,7 @@ impl Session {
                         announced = true;
                         let cipher = Some("ChaCha20-Poly1305".to_owned());
                         let control = Some("Noise IKpsk2, Curve25519".to_owned());
-                        self.shared.emit(BackendEvent::Cipher { data: cipher, control });
+                        self.shared.emit(BackendEvent::Cipher { data: cipher, digest: None, control });
                         let config = Box::new(tunnel.clone());
                         if !self.ask(|id| BackendEvent::Tunnel { id, config })? {
                             return Err(End::Stopped);
