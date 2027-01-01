@@ -236,3 +236,19 @@ connects. So ours is worth sharing.
   OpenVPN trademark.
 - **Nothing is published to crates.io before the owner has approved the name.** A published version is public
   and cannot be fully removed.
+
+## Backlog
+
+Wanted perhaps later, not being built now.
+
+### A kill switch that stays on after a reboot or a service stop (Linux first)
+
+- **Today:** traffic is blocked when a connection drops, and stays blocked if the service crashes while blocking. After
+  a reboot, or when the service is stopped, the network is normal and nothing connects by itself
+  ([SECURITY_MODEL.md](SECURITY_MODEL.md)).
+- **Idea:** an opt-in setting, off by default: no traffic outside the VPN from boot on.
+- **Why not now:** it only matters when any traffic outside the VPN is a problem, and it can leave a computer without a
+  network when the server is down or the program has a bug.
+- **Needed if built:** rules that are in place before the network comes up, a documented command that turns it off
+  without the app or the service, a way to sign in to a hotel or airport network, and tests for reboot, service stop,
+  upgrade and removal of the package.
