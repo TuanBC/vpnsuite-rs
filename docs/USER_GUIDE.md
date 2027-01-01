@@ -311,7 +311,8 @@ No notification button opens unprotected traffic.
 
 **Settings** also has the theme, **Start when I sign in** (not in the portable version) and **Connect the last profile on
 start**; both are off by default. A connection made on start is tried again, with longer waits, until it is up or you
-disconnect; a rejected password or a question ends that. It is not, if the app had to ask you for the sign-in first. The settings are kept in `~/.config/vpnsuite/gui.json` (Linux) or
+disconnect; a rejected password or a question ends that. It is not, if the app had to ask you for the sign-in first. Where
+you are **Blocked** on that same profile, as after a restart, it connects too, and traffic stays blocked until it is up. The settings are kept in `~/.config/vpnsuite/gui.json` (Linux) or
 `%APPDATA%\VPN Suite\gui.json` (Windows). `vpn-gui --hidden` starts in the tray.
 
 Keyboard: Tab and Enter or Space reach the controls, Ctrl+1 to Ctrl+5 change the view, Ctrl+O imports, Ctrl+Q quits, and

@@ -336,10 +336,15 @@ impl Ui {
                     self.message(Kind::Error, &message);
                 }
                 self.show_speed();
+                // Blocked is how a restart finds what was protected. Only the
+                // same profile then: another might protect less.
                 if !std::mem::replace(&mut self.launched, true)
                     && self.settings.connect_on_launch
-                    && self.status.state == State::Disconnected
                     && let Some(id) = &self.settings.last_profile
+                    && (self.status.state == State::Disconnected
+                        || self.status.state == State::Blocked
+                            && !self.status.auth_failed
+                            && self.status.profile_id.as_ref() == Some(id))
                 {
                     self.connect_on_launch(id);
                 }

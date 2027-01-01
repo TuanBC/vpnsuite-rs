@@ -235,6 +235,20 @@ fn the_last_profile_is_connected_on_start_only_once_and_only_when_asked() {
     }
 }
 
+// After a restart of the computer or the service, what was protected is blocked
+// instead of disconnected, and that must not stop the connect the user asked for.
+#[test]
+fn the_last_profile_is_connected_on_start_also_where_it_is_blocked() {
+    for (blocked, auth_failed, connects) in [("a", false, 1), ("b", false, 0), ("a", true, 0)] {
+        let settings = Settings { connect_on_launch: true, last_profile: Some("a".into()), ..Default::default() };
+        let (_window, mut rx) = lab(settings);
+        let profiles = vec![profile("a", "work", false), profile("b", "home", false)];
+        snapshot(profiles, Status { auth_failed, ..status(State::Blocked, blocked) });
+        let found = sent(&mut rx).iter().filter(|r| matches!(r, ToLink::Connect(p, true) if p.id == "a")).count();
+        assert_eq!(found, connects, "blocked on {blocked}, auth failed: {auth_failed}");
+    }
+}
+
 #[test]
 fn another_profile_can_be_chosen_while_connected() {
     let (window, mut rx) = lab(Settings::default());
