@@ -348,3 +348,21 @@ async fn a_password_saved_without_a_destination_is_asked_for_again() {
     assert_eq!((known.username.as_str(), known.password.0.as_str()), ("me", ""));
     assert!(notice.contains("server.example:1194"), "{notice}");
 }
+
+/// A service that is older than a setting cannot read the request at all, and
+/// so does not know which one it answers.
+#[tokio::test]
+async fn settings_an_older_service_cannot_read_are_reported_as_not_saved() {
+    let (mut link, listener) = Link::start();
+    let mut service = Service::accept(&listener, vec![]).await;
+    let _ = link.tx.send(ToLink::SetOptions { profile_id: "p".into(), options: ProfileOptions::default() });
+    service.request().await;
+    service.reply(0, Reply::Error("malformed request".into())).await;
+    loop {
+        if let ToUi::OptionsSaved(result) = link.next().await {
+            let error = result.unwrap_err();
+            assert!(error.contains("older"), "{error}");
+            break;
+        }
+    }
+}

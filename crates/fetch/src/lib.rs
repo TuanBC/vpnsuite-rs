@@ -85,7 +85,10 @@ fn get(url: &str, agent: Agent) -> Result<Downloaded> {
         bail!("the server answered with status {}", status.as_u16());
     }
     let last = response.get_uri().clone();
-    let from = last.authority().map(|a| printable(a.as_str())).unwrap_or_default();
+    // Without a name before the host, which a redirect could choose to look
+    // like another host.
+    let authority = last.authority().map(|a| a.as_str().rsplit('@').next().unwrap_or_default());
+    let from = authority.map(printable).unwrap_or_default();
     let mut bytes = Vec::new();
     let limit = MAX_PROFILE_BYTES as u64 + 1;
     response.body_mut().as_reader().take(limit).read_to_end(&mut bytes).map_err(|e| explain(ureq::Error::from(e)))?;
@@ -93,7 +96,8 @@ fn get(url: &str, agent: Agent) -> Result<Downloaded> {
         bail!("the file is too large for a profile");
     }
     let config = String::from_utf8(bytes).map_err(|_| anyhow!("what was downloaded is not a text file"))?;
-    let (servers, weaknesses) = preview(&config)?;
+    // The reason can quote the file.
+    let (servers, weaknesses) = preview(&config).map_err(|e| anyhow!("{}", printable(&e.to_string())))?;
     let file = last.path().rsplit('/').find(|s| !s.is_empty()).unwrap_or_default();
     let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
     let name: String = printable(stem).chars().take(100).collect();
@@ -113,13 +117,7 @@ fn preview(config: &str) -> Result<(Vec<String>, Vec<String>)> {
             };
             (profile.remotes().into_iter().map(shown).collect::<Vec<_>>(), profile.weaknesses())
         }
-        ProfileKind::WireGuard => {
-            let endpoints = config.lines().filter_map(|line| {
-                let (key, value) = line.split('#').next()?.split_once('=')?;
-                key.trim().eq_ignore_ascii_case("endpoint").then(|| value.trim().to_owned())
-            });
-            (endpoints.collect(), Vec::new())
-        }
+        ProfileKind::WireGuard => (endpoints(config), Vec::new()),
     };
     servers = servers.iter().map(|s| printable(s).chars().take(260).collect()).collect();
     servers.dedup();
@@ -134,6 +132,23 @@ fn preview(config: &str) -> Result<(Vec<String>, Vec<String>)> {
     Ok((servers, weaknesses))
 }
 
+/// Each peer's `Endpoint`: of several, the service takes the last one.
+fn endpoints(config: &str) -> Vec<String> {
+    let mut peers: Vec<Option<&str>> = vec![None];
+    for line in config.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.starts_with('[') {
+            peers.push(None);
+        } else if let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("endpoint")
+            && let Some(peer) = peers.last_mut()
+        {
+            *peer = Some(value.trim());
+        }
+    }
+    peers.into_iter().flatten().map(str::to_owned).collect()
+}
+
 /// What went wrong, without the address.
 fn explain(error: ureq::Error) -> anyhow::Error {
     use ureq::Error as E;
@@ -142,12 +157,18 @@ fn explain(error: ureq::Error) -> anyhow::Error {
         E::TooManyRedirects => anyhow!("the server redirects too many times"),
         E::Timeout(_) => anyhow!("the download took too long"),
         E::HostNotFound => anyhow!("the server's name was not found"),
-        E::Io(e) => anyhow!("the download failed: {e}"),
-        E::Rustls(e) => anyhow!("no secure connection to the server: {e}"),
-        E::Tls(e) => anyhow!("no secure connection to the server: {e}"),
+        E::Io(e) => anyhow!("the download failed: {}", shown(&e)),
+        E::Rustls(e) => anyhow!("no secure connection to the server: {}", shown(&e)),
+        E::Tls(e) => anyhow!("no secure connection to the server: {}", shown(&e)),
         E::ConnectionFailed => anyhow!("cannot connect to the server"),
         _ => anyhow!("the download failed"),
     }
+}
+
+/// An error that can quote what the server sent, such as the names in its
+/// certificate.
+fn shown(error: &dyn std::fmt::Display) -> String {
+    printable(&error.to_string()).chars().take(300).collect()
 }
 
 #[cfg(test)]

@@ -327,6 +327,17 @@ async fn call(client: &mut Client, command: Command) -> Result<Reply> {
     }
 }
 
+/// The service could not read a request with a setting that it does not know.
+fn unread(error: anyhow::Error) -> anyhow::Error {
+    if error.to_string() != "malformed request" {
+        return error;
+    }
+    anyhow::anyhow!(
+        "not saved: the running VPN service is older than this program and does not know one of these settings; \
+         restart the service or the computer"
+    )
+}
+
 fn find<'a>(profiles: &'a [ProfileInfo], wanted: &str) -> Result<&'a ProfileInfo> {
     profiles
         .iter()
@@ -773,7 +784,7 @@ async fn run(cli: Cli) -> Result<()> {
             match changes.apply(&profile.options) {
                 Some(options) => {
                     let profile_id = profile.id.clone();
-                    call(&mut client, Command::SetProfileOptions { profile_id, options }).await?
+                    call(&mut client, Command::SetProfileOptions { profile_id, options }).await.map_err(unread)?
                 }
                 None => {
                     if cli.json {

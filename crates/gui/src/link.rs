@@ -501,6 +501,9 @@ async fn session(
     }
 }
 
+const OLDER_SERVICE: &str = "Not saved: the running VPN service is older than this program and does not know one of \
+    these settings. Restart the service or the computer.";
+
 async fn answered(
     state: &mut Session,
     client: &mut Client,
@@ -517,6 +520,11 @@ async fn answered(
             if state.replacing == Some(id) {
                 state.replacing = None;
                 deliver(ToUi::Message(Kind::Error, capitalize(&e)));
+            } else if id == 0 && state.options.is_some() {
+                // The service could not read the request, as an older one
+                // cannot read a setting that it does not know.
+                state.options = None;
+                deliver(ToUi::OptionsSaved(Err(OLDER_SERVICE.into())));
             } else if state.options == Some(id) {
                 state.options = None;
                 deliver(ToUi::OptionsSaved(Err(capitalize(&e))));

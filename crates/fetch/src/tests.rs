@@ -31,6 +31,9 @@ fn answer(path: &str, base: &str, profile: &str) -> Option<Vec<u8>> {
     match path {
         "/dir/office.ovpn" => ok(profile.as_bytes()),
         "/moved" => to(&format!("{base}/dir/office.ovpn")),
+        // A name before the host that looks like another one.
+        "/disguised" => to(&format!("{}/dir/office.ovpn", base.replace("//", "//vpn.company.example@"))),
+        "/two.conf" => ok(b"[Interface]\n[Peer]\nEndpoint = decoy.example:1\nendpoint = vpn.example:51820\n[Peer]\nEndpoint=b.example:2\n"),
         "/plain" => to("http://127.0.0.1:1/dir/office.ovpn"),
         "/loop" => to("/loop"),
         "/big" => ok(&vec![b'#'; MAX_PROFILE_BYTES + 1]),
@@ -148,6 +151,19 @@ fn only_a_trusted_certificate_is_accepted() {
     // Nor does the system trust it.
     let system = agent(RootCerts::PlatformVerifier, Duration::from_secs(2)).proxy(None).build().into();
     assert!(get(&format!("{}/dir/office.ovpn", server.base), system).is_err());
+}
+
+#[test]
+fn the_host_shown_is_the_one_that_sent_the_file() {
+    let server = Server::start();
+    let found = server.get("/disguised").unwrap();
+    assert_eq!(format!("https://{}", found.from), server.base);
+}
+
+#[test]
+fn the_servers_shown_are_the_ones_used() {
+    // Of two in one peer, the service takes the later one.
+    assert_eq!(Server::start().get("/two.conf").unwrap().servers, ["vpn.example:51820", "b.example:2"]);
 }
 
 #[test]
