@@ -444,7 +444,7 @@ enum Wire {
     Event { name: String, info: String, fatal: bool },
     Protect { id: u64, ip: IpAddr },
     Tun { id: u64, dev: String, config: Box<Capture> },
-    Connected { endpoint: String, proto: String, proxy: Option<IpAddr> },
+    Connected { endpoint: String, proto: String, proxy: Option<String> },
     Stats { rx: u64, tx: u64 },
     Exit { error: bool, message: String },
 }
@@ -578,7 +578,12 @@ fn parse(line: &str) -> Vec<Event> {
             vec![Event::Tunnel { id, settings: Box::new(tunnel_settings(dev, *config)) }]
         }
         Ok(Wire::Connected { endpoint, proto, proxy }) => {
-            let server = proxy.or_else(|| endpoint.parse::<SocketAddr>().map(|a| a.ip()).ok());
+            // With a proxy, the endpoint names the server, which is not where
+            // this computer is connected to, even if it is an address.
+            let server = match proxy {
+                Some(address) => address.parse().ok(),
+                None => endpoint.parse::<SocketAddr>().map(|a| a.ip()).ok(),
+            };
             vec![Event::Connected { endpoint, server, transport: proto }]
         }
         Ok(Wire::Stats { rx, tx }) => {
@@ -744,6 +749,11 @@ mod tests {
         let (shown, used) =
             connected(r#"{"t":"connected","endpoint":"vpn.example:443","proto":"TCPv4-via-HTTP","proxy":"192.0.2.9"}"#);
         assert_eq!((shown.as_str(), used.as_deref()), ("vpn.example:443", Some("192.0.2.9")));
+        // An address that cannot be read loses neither the event nor puts the
+        // server's address in the proxy's place.
+        let (shown, used) =
+            connected(r#"{"t":"connected","endpoint":"192.0.2.1:443","proto":"TCPv4-via-HTTP","proxy":""}"#);
+        assert_eq!((shown.as_str(), used), ("192.0.2.1:443", None));
         let (shown, used) = connected(r#"{"t":"connected","endpoint":"[2001:db8::1]:1194","proto":"UDPv6"}"#);
         assert_eq!((shown.as_str(), used.as_deref()), ("[2001:db8::1]:1194", Some("2001:db8::1")));
     }

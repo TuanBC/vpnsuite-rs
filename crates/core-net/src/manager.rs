@@ -173,6 +173,16 @@ impl<B: Backend> NetManager<B> {
         Ok(nets)
     }
 
+    /// Those of `links` where a route that refuses a router is not kept. Where
+    /// the local network is allowed, only private ones: public addresses that a
+    /// link claims stay refused.
+    fn yielding(&self, mut links: Vec<IpNet>) -> Vec<IpNet> {
+        if self.allow_local {
+            links.retain(is_local);
+        }
+        links
+    }
+
     /// The routers that other routes go through. They must keep a route that
     /// leads to them, or the system rejects those routes.
     fn next_hops(&self) -> Result<Vec<IpAddr>> {
@@ -191,11 +201,11 @@ impl<B: Backend> NetManager<B> {
     fn open_next_hops(&mut self) -> Result<()> {
         // Also where the local network is allowed: the VPN's name servers and
         // subnet may have routes in it, which a router of another network now
-        // needs out of the way. Only private ones; refused public ones stay.
-        let mut local = self.link_nets()?;
-        if self.allow_local {
-            local.retain(is_local);
-        }
+        // needs out of the way.
+        let links = self.link_nets();
+        // Refusing them needs to know them; allowing them does not.
+        let links = if self.allow_local { links.unwrap_or_default() } else { links? };
+        let local = self.yielding(links);
         if local.is_empty() {
             return Ok(());
         }
@@ -341,6 +351,8 @@ impl<B: Backend> NetManager<B> {
             self.backend.kill(&engine).context("cannot stop the previous VPN process")?;
         }
         self.journal.entries.engine = None;
+        // A move that was still due concerned the session that is gone.
+        self.moved = false;
         let mut errors = Vec::new();
         self.remove_interface(&mut errors);
         self.finish(errors)?;
@@ -643,7 +655,6 @@ impl<B: Backend> NetManager<B> {
         let local = if self.allow_local { &[][..] } else { &links[..] };
         let hops = if links.is_empty() { Vec::new() } else { self.next_hops()? };
         let subnets = config.addresses.iter().filter(|a| a.prefix_len() < a.max_prefix_len());
-        let in_local = |dest: &IpNet| local.iter().any(|net| net.contains(dest));
         // The VPN's name servers where the local network has the same addresses,
         // whether it is allowed or not: a system without a resolver per link
         // would ask the local network for them, which a full tunnel refuses.
@@ -734,10 +745,13 @@ impl<B: Backend> NetManager<B> {
         // tunnel disappears for any reason, the system falls back to that one and
         // not to the normal network. They go in first.
         let guarded = |r: &&Route| matches!(&r.target, Target::Dev { dev, .. } if *dev == config.dev);
-        // Except over a router in a refused local network: `open_next_hops` takes
-        // such a route away again at every look. The filter refuses it there.
+        // Except over a router on the local link: `open_next_hops` takes such a
+        // route away again at every look. Where that network is refused, the
+        // filter refuses the router's addresses all the same.
+        let yielding = self.yielding(links.clone());
         let leads_home = |r: &&Route| {
-            !((in_local(&r.dest) || taken.contains(&r.dest)) && hops.iter().any(|hop| r.dest.contains(hop)))
+            let yields = yielding.iter().any(|net| net.contains(&r.dest)) || taken.contains(&r.dest);
+            !(yields && hops.iter().any(|hop| r.dest.contains(hop)))
         };
         let guards = unique.iter().filter(guarded).filter(leads_home);
         let guards = guards.map(|r| Route { dest: r.dest, target: Target::Unreachable });
@@ -1413,6 +1427,26 @@ mod tests {
         assert!(!ours.iter().any(|r| r.starts_with("10.0.0.") && r != "10.0.0.1/32 tun"), "the rest stays: {ours:?}");
         m.teardown().unwrap();
         assert!(s.ours().is_empty());
+    }
+
+    #[test]
+    fn a_route_over_the_router_of_an_allowed_local_network_is_not_undone_at_every_look() {
+        let s = Setup::new();
+        {
+            let mut w = s.fake.0.lock().unwrap();
+            w.routes.push(KernelRoute { gateway: None, ..kernel("10.0.0.0/24", "eth0", "10.0.0.1", 0) });
+            w.routes.push(kernel("0.0.0.0/0", "eth0", "10.0.0.1", 100));
+        }
+        let mut m = s.manager();
+        m.protect(ip("5.5.5.5")).unwrap();
+        let mut config = full();
+        // The VPN's side has the same network as the local one.
+        config.routes.push("10.0.0.0/24".parse().unwrap());
+        m.activate(&config).unwrap();
+        // What `open_next_hops` takes away must not be in the plan.
+        let wanted = m.plan(&config).unwrap();
+        m.open_next_hops().unwrap();
+        assert!(!m.plan_changed(&config).unwrap(), "{wanted:?}\n{:?}", s.ours());
     }
 
     #[test]

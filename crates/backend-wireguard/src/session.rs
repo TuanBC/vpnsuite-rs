@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::{
@@ -50,15 +50,21 @@ struct Shared {
     helper: Mutex<Option<Child>>,
 }
 
+/// How long the end waits for a change of the device that is under way. One
+/// that hangs must not hang the daemon, which kills the session for that.
+const STUCK: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5000 });
+
 impl Shared {
     /// Report the end once, whoever notices it first.
     fn end(&self, reason: Option<String>) {
         // First, so that a change that waits for the helper returns.
         self.kill_helper();
-        let first = {
-            let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
-            !self.ended.swap(true, Ordering::SeqCst)
-        };
+        // From here on no change begins.
+        let first = !self.ended.swap(true, Ordering::SeqCst);
+        let give_up = Instant::now() + STUCK;
+        while matches!(self.changing.try_lock(), Err(TryLockError::WouldBlock)) && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         self.kill_helper(); // one that was started in the meantime
         if first {
             (self.events)(BackendEvent::Exit(reason));
@@ -75,7 +81,8 @@ impl Shared {
 
     /// Change the device, unless the session has ended. The thread may have
     /// been stuck while it was killed, and the interface of that name may be
-    /// the next session's by now. Nothing changes once the end is reported.
+    /// the next session's by now. No change begins once the session has ended,
+    /// and the end is reported after the one under way, unless that one hangs.
     fn touch<T>(&self, change: impl FnOnce() -> T) -> Result<T, Stopped> {
         let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         if self.ended.load(Ordering::SeqCst) { Err(Stopped) } else { Ok(change()) }
@@ -560,6 +567,25 @@ mod tests {
         }
         session.shared.end(None);
         session
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_change_that_hangs_does_not_hang_the_end() {
+        let shared = session(killed().config.clone()).shared;
+        let (begun, wait) = (channel(), channel::<()>());
+        let busy = shared.clone();
+        let change = std::thread::spawn(move || {
+            busy.touch(|| {
+                begun.0.send(()).unwrap();
+                // Released only after the end, or by the test giving up.
+                wait.1.recv_timeout(Duration::from_secs(30)).is_ok()
+            })
+        });
+        begun.1.recv().unwrap();
+        shared.end(None);
+        wait.0.send(()).unwrap();
+        assert!(matches!(change.join().unwrap(), Ok(true)), "the end waited for the change");
     }
 
     #[cfg(unix)]
