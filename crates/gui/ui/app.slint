@@ -1,5 +1,5 @@
 import { AboutSlint, CheckBox, ComboBox, LineEdit, Palette, ScrollView, Switch } from "std-widgets.slint";
-import { Theme, Icons, Icon, Card, ActionButton, IconButton } from "theme.slint";
+import { Theme, Icons, Icon, Card, ActionButton, IconButton, Selectable, Clipboard } from "theme.slint";
 import { AppState, Phase, ProfileRow, DetailRow, LogRow, TrayProfile } from "state.slint";
 import { SettingsView } from "settings.slint";
 import { ConnectionView } from "connection.slint";
@@ -58,7 +58,9 @@ component Overlay inherits Rectangle {
     callback escape();
     background: #000000.with-alpha(0.55);
     TouchArea { }
+    // Escape only: not a stop of its own for Tab, where nothing would show it.
     FocusScope {
+        focus-on-tab-navigation: false;
         key-pressed(event) => {
             if event.text == Key.Escape { root.escape(); return accept; }
             reject
@@ -95,7 +97,11 @@ component SignIn inherits Overlay {
         else { pass.focus(); }
     }
     function passphrase-first() { key.focus(); }
-    function proxy-first() { proxy-user.focus(); }
+    // To the part of the proxy's sign-in that is still missing.
+    function proxy-first() {
+        if AppState.proxy-username == "" { proxy-user.focus(); }
+        else { proxy-pass.focus(); }
+    }
     function code-first() { code.focus(); }
     // Enter goes on to the next field that is asked for, then sends.
     function after-password() {
@@ -104,7 +110,8 @@ component SignIn inherits Overlay {
     }
     // After the VPN's own sign-in comes the proxy's.
     function next() {
-        if AppState.asking-for.proxy != "" && AppState.proxy-username == "" && !AppState.code-only { proxy-user.focus(); }
+        if AppState.asking-for.proxy != "" && !AppState.code-only
+            && (AppState.proxy-username == "" || AppState.proxy-password == "") { proxy-first(); }
         else { root.last(); }
     }
     function last() {
@@ -233,16 +240,13 @@ component ProfileSettings inherits Overlay {
     Text { text: AppState.editing-for.name; color: Theme.text-soft; font-size: 13px; overflow: elide; }
     Note { text: "Left empty, the profile and the server decide. Changes apply from the next connect."; }
 
+    // Shown whole, wrapped: a field would cut it off.
     if AppState.editing-for.public-key != "": VerticalLayout {
         spacing: 8px;
         Label { text: "Public key of this computer, for the server's owner"; }
-        LineEdit { text: AppState.editing-for.public-key; read-only: true; accessible-label: "Public key"; }
-    }
-
-    if AppState.option-error != "": HorizontalLayout {
-        spacing: 8px;
-        VerticalLayout { alignment: center; Icon { source: Icons.alert; colorize: Theme.critical; size: 18px; } }
-        Text { horizontal-stretch: 1; text: AppState.option-error; color: Theme.text; font-size: 13px; wrap: word-wrap; }
+        Selectable { text: AppState.editing-for.public-key; accessible-label: "Public key"; }
+        copier := Clipboard { }
+        ActionButton { text: "Copy the public key"; height: 34px; clicked => { copier.copy(AppState.editing-for.public-key); } }
     }
 
     Label { text: "Name servers (up to four, separated by commas)"; }
@@ -268,6 +272,21 @@ component ProfileSettings inherits Overlay {
     Switch { text: "Block the local network"; checked <=> AppState.option-block-local; }
     Note {
         text: "While connected, printers and other devices nearby cannot be reached, nor the router. Your computer still gets its address.";
+    }
+
+    // Next to Save: at the top of the card it would be out of view.
+    if AppState.option-error != "": HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout { alignment: center; Icon { source: Icons.alert; colorize: Theme.critical; size: 18px; } }
+        Text {
+            horizontal-stretch: 1;
+            text: AppState.option-error;
+            color: Theme.text;
+            font-size: 13px;
+            wrap: word-wrap;
+            accessible-role: text;
+            accessible-label: self.text;
+        }
     }
 
     HorizontalLayout {

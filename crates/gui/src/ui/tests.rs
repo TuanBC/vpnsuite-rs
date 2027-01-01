@@ -529,6 +529,26 @@ fn a_proxy_that_asks_gets_its_own_name_and_password() {
     assert_eq!((credentials.username.as_str(), credentials.password.0.as_str()), ("alice", "one"));
     assert_eq!((credentials.proxy_username.as_str(), credentials.proxy_password.0.as_str()), ("bob", "two"));
     assert!(state.get_proxy_password().is_empty(), "not kept in the window");
+
+    // Refused: asked again with both names still there.
+    settle(); // the first dialog goes
+    event(status(State::Connecting, "a"));
+    let error = Some("the HTTP proxy rejected the username or password".into());
+    event(Status { auth_failed: true, last_error: error, ..status(State::Disconnected, "a") });
+    assert!(state.get_asking());
+    assert_eq!((state.get_username().as_str(), state.get_proxy_username().as_str()), ("alice", "bob"));
+
+    // Enter after the password goes on to the proxy's, and does not send.
+    settle();
+    sent(&mut rx);
+    press(&window, "x");
+    press(&window, Key::Return);
+    assert!(state.get_asking() && sent(&mut rx).is_empty());
+    press(&window, "y");
+    press(&window, Key::Return);
+    let requests = sent(&mut rx);
+    let [ToLink::SignIn { credentials, .. }] = &requests[..] else { panic!("not sent") };
+    assert_eq!((credentials.password.0.as_str(), credentials.proxy_password.0.as_str()), ("x", "y"));
 }
 
 #[test]
@@ -548,6 +568,105 @@ fn the_keyboard_reaches_the_end_of_the_settings_in_the_smallest_window() {
             .is_some_and(|save| save.absolute_position().y + save.size().height <= 520.)
     });
     assert!(reached);
+}
+
+#[test]
+fn a_refusal_of_the_settings_shows_next_to_the_button() {
+    let (window, _rx) = lab(Settings::default());
+    smallest(&window);
+    snapshot(vec![profile("a", "work", false)], Status::default());
+    settle();
+    let state = window.global::<AppState>();
+    state.invoke_edit_options("a".into());
+    settle();
+    state.set_option_mtu("12".into());
+    // Back from the first field: the button that removes, then Save.
+    for _ in 0..2 {
+        press(&window, Key::Backtab);
+        settle();
+    }
+    press(&window, " ");
+    settle();
+    // The dialog covers the row that changes the view, so all the window counts.
+    let error = state.get_option_error();
+    let shown = ElementHandle::find_by_accessible_label(&window, &error).next();
+    let shown = shown.map(|e| (e.absolute_position().y, e.size().height));
+    assert!(!error.is_empty() && shown.is_some_and(|(y, h)| y >= 0. && y + h <= 520.), "{error:?} {shown:?}");
+}
+
+#[test]
+fn every_tab_in_a_dialog_lands_on_a_control() {
+    let (window, _rx) = lab(Settings::default());
+    snapshot(vec![], Status::default());
+    // About has one control, so Tab stays on it.
+    for tabs in 0..3 {
+        ElementHandle::find_by_accessible_label(&window, "About").next().unwrap().invoke_accessible_default_action();
+        settle();
+        for _ in 0..tabs {
+            press(&window, Key::Tab);
+        }
+        press(&window, Key::Return);
+        settle();
+        assert!(!labelled(&window, "Close"), "after {tabs} times Tab");
+    }
+}
+
+#[test]
+fn the_public_key_is_shown_whole_and_can_be_copied() {
+    let (window, _rx) = lab(Settings::default());
+    smallest(&window);
+    let key = "NotARealPublicKeyNotARealPublicKeyNotAReal0=";
+    let mut a = profile("a", "work", false);
+    a.public_key = Some(key.into());
+    snapshot(vec![a], Status::default());
+    settle();
+    window.global::<AppState>().invoke_edit_options("a".into());
+    settle();
+    // Too long for one line of the smallest window.
+    let shown = ElementHandle::find_by_accessible_label(&window, "Public key").next().unwrap();
+    assert!(shown.size().height > 24., "{:?}", shown.size());
+    ElementHandle::find_by_accessible_label(&window, "Copy the public key")
+        .next()
+        .unwrap()
+        .invoke_accessible_default_action();
+    // Pasted into the field that has the focus.
+    let control: SharedString = Key::Control.into();
+    window.window().dispatch_event(WindowEvent::KeyPressed { text: control.clone() });
+    press(&window, "v");
+    window.window().dispatch_event(WindowEvent::KeyReleased { text: control });
+    assert_eq!(window.global::<AppState>().get_option_dns(), key);
+}
+
+#[test]
+fn the_keyboard_keeps_its_place_after_replace_from_file() {
+    // However many Tabs the menu of the profile is away.
+    let (window, mut rx) = (1..10)
+        .find_map(|tabs| {
+            let (window, rx) = lab(Settings::default());
+            window.window().set_size(slint::LogicalSize::new(400., 2000.));
+            snapshot(vec![profile("a", "work", false)], Status::default());
+            settle();
+            for _ in 0..tabs {
+                press(&window, Key::Tab);
+            }
+            press(&window, Key::Return);
+            settle();
+            labelled(&window, "Replace from file").then_some((window, rx))
+        })
+        .expect("the profile's menu by keyboard");
+    sent(&mut rx);
+    // Settings, then Replace from file
+    for _ in 0..2 {
+        press(&window, Key::Tab);
+    }
+    press(&window, Key::Return);
+    settle();
+    assert!(matches!(&sent(&mut rx)[..], [ToLink::Replace(id)] if id == "a"));
+    let control: SharedString = Key::Control.into();
+    window.window().dispatch_event(WindowEvent::KeyPressed { text: control.clone() });
+    press(&window, "3");
+    window.window().dispatch_event(WindowEvent::KeyReleased { text: control });
+    assert_eq!(window.get_view(), 2, "the shortcuts still work");
 }
 
 #[test]
