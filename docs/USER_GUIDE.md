@@ -266,7 +266,7 @@ question and `vpnctl connect` prompts for the answer. With `vpnctl connect --pas
 the password, the code, the key passphrase, and then codes the server asks for. If a server is waiting for an answer and no
 program is asking for it, `vpnctl status` shows the question and `vpnctl respond` answers it. **Cancel** in the app's
 dialog ends an attempt that has not connected yet; if you were **Blocked**, you stay Blocked. While reconnecting, it only
-closes the dialog, and **Answer the VPN's question** opens it again. Codes were tried by hand on Linux with an OpenVPN 2.6
+closes the dialog, and **Answer the VPN's question** opens it again. Codes are tested on Linux with an OpenVPN 2.6
 server only.
 
 ### Signing in with a browser

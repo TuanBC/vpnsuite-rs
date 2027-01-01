@@ -15,7 +15,7 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   app or `vpnctl` downloads it, never the service; the host that sent it and the VPN servers are shown before it is saved.
   Tested against a test server on Linux; on Windows it is built only.
 - One-time codes: asked for by the profile (`static-challenge`), or by the server while signing in. `vpnctl respond`
-  answers a waiting server. Checked by hand on Linux only.
+  answers a waiting server. Tested end to end against an OpenVPN 2.6 server on Linux only.
 - Sign-in with a browser (`WEB_AUTH`, `OPEN_URL`, pending authentication): the app shows the server's page and opens it
   only when you ask, `vpnctl connect` prints it. Tested against an OpenVPN 2.6 server with a stand-in for the web page,
   not with a real identity provider; on Windows it is built only.
@@ -45,7 +45,8 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - On Linux without systemd-resolved, a split tunnel with name servers now warns that all name lookups go to them.
 - On Linux, a first connection that fails says when NetworkManager reports a sign-in page (captive portal). Nothing is
   contacted for this. Not tried with a real portal.
-- PKCS#12 (`.p12`) certificates, in the profile or in a file next to it. Checked by hand only.
+- PKCS#12 (`.p12`) certificates, in the profile or in a file next to it. Tested end to end
+  on Linux only.
 - A warning at import for profiles that weaken security, and `vpnctl leak-check` and `vpnctl status` report routes that
   lead past the tunnel (TunnelVision).
 - The first installation of the Linux package lets the account that installed it with `sudo` or `pkexec` control the VPN,

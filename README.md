@@ -23,8 +23,8 @@ signed in, so resuming takes milliseconds and never asks for your password. Paus
 **Status:** Linux works. On Windows, the CI connects the installed version to OpenVPN and WireGuard test servers with split
 tunnels over IPv4. A full tunnel, IPv6, a server across the internet and anybody's own
 computer have not been tried there, and the packet filter rules for name lookups have never run on Windows. One-time codes
-and PKCS#12 were checked by hand on Linux only, and have no end-to-end test. That containers and other VPNs stay reachable
-was tested with stand-ins, not with the real ones.
+and PKCS#12 have end-to-end tests on Linux only (groups `codes` and `pkcs12` of `tests/integration.sh`). That containers
+and other VPNs stay reachable was tested with stand-ins, not with the real ones.
 
 **Help:** [user guide](docs/USER_GUIDE.md), [troubleshooting](docs/TROUBLESHOOTING.md), [privacy](PRIVACY.md).
 
