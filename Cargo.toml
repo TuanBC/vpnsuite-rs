@@ -39,6 +39,7 @@ rustix = { version = "1", features = ["fs", "process", "termios", "thread", "tim
 rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 slint = { version = "1.19.1", features = ["software-renderer-path"] }
 slint-build = "1.19.1"
 tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time", "macros", "process", "signal"] }

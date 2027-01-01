@@ -2,11 +2,12 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use vpnsuite_backend_wireguard::Config as WireGuardConfig;
 use vpnsuite_core_net::write_atomic;
 use vpnsuite_protocol::profile::{MAX_PROFILE_BYTES, Profile as OpenVpnProfile};
-use vpnsuite_protocol::{Challenge, ProfileInfo, ProfileKind, ProfileOptions, printable};
+use vpnsuite_protocol::{Challenge, ProfileInfo, ProfileKind, ProfileOptions, SignInTo, printable};
 
 const MAX_PROFILES: usize = 200;
 
@@ -70,6 +71,7 @@ fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
                 weaknesses: profile.weaknesses(),
                 public_key: None,
                 sign_in_proxy: sign_in_proxy(profile),
+                sign_in_to: Some(sign_in_to(profile).into()),
                 options: ProfileOptions::default(),
                 static_challenge: profile
                     .static_challenge()
@@ -89,6 +91,7 @@ fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
             static_challenge: None,
             public_key: Some(config.public_key().into()),
             sign_in_proxy: None,
+            sign_in_to: None,
             options: ProfileOptions::default(),
         },
     }
@@ -218,6 +221,18 @@ impl Store {
         self.known.retain(|p| p.id != id);
         Ok(())
     }
+}
+
+fn sign_in_to(profile: &OpenVpnProfile) -> SignInTo {
+    /// More than anybody reads; the fingerprint covers all of them.
+    const SHOWN: usize = 20;
+    let (servers, text) = profile.sign_in_destination();
+    let mut shown: Vec<String> = servers.iter().take(SHOWN).map(|s| printable(s)).collect();
+    if servers.len() > SHOWN {
+        shown.push(format!("and {} more", servers.len() - SHOWN));
+    }
+    let fingerprint = Sha256::digest(text).iter().map(|b| format!("{b:02x}")).collect();
+    SignInTo { servers: shown.join(", "), fingerprint }
 }
 
 fn sign_in_proxy(profile: &OpenVpnProfile) -> Option<Box<str>> {

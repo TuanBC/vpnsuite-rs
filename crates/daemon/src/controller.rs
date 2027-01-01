@@ -708,6 +708,12 @@ impl<B: Backend> Controller<B> {
     /// The next attempt of a connect that is retried.
     fn try_again(&mut self) {
         let Some(mut retry) = self.retry.take() else { return };
+        if let Err(e) = self.same_proxy(&retry.profile) {
+            let message = format!("Cannot connect to \"{}\": {e:#}", retry.profile.name);
+            self.log(Severity::Error, &message);
+            self.last_error = Some(message);
+            return;
+        }
         let error = self.last_error.take();
         let loaded = self.prepare(&retry.profile.id, &retry.credentials);
         let credentials = retry.credentials.clone();
@@ -754,6 +760,17 @@ impl<B: Backend> Controller<B> {
         Ok((info, profile))
     }
 
+    /// A password that is kept for a later attempt was given for the proxy
+    /// that `asked` named, and is not for another one. (A replaced file, which
+    /// changes the servers, ends such attempts by itself.)
+    fn same_proxy(&self, asked: &ProfileInfo) -> Result<()> {
+        let now = self.store.info(&asked.id).and_then(|info| info.sign_in_proxy.as_ref());
+        if now.is_some() && now != asked.sign_in_proxy.as_ref() {
+            bail!("the HTTP proxy has changed; sign in again");
+        }
+        Ok(())
+    }
+
     /// End the session and then connect `next`. Whatever was protected stays
     /// so: traffic is held from here on, and if the new connection does not
     /// come up, the state is Blocked.
@@ -793,7 +810,7 @@ impl<B: Backend> Controller<B> {
     /// The connection that waited for the previous session to end.
     fn connect_next(&mut self, next: Next) {
         let Next { profile, credentials, retry } = next;
-        let loaded = self.prepare(&profile.id, &credentials);
+        let loaded = self.same_proxy(&profile).and_then(|()| self.prepare(&profile.id, &credentials));
         let started = loaded.and_then(|(info, loaded)| self.start_and_retry(info, loaded, credentials, retry));
         if let Err(e) = started {
             let message = format!("Cannot connect to \"{}\": {e:#}", profile.name);

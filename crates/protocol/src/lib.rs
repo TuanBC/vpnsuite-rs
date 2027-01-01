@@ -366,6 +366,16 @@ pub enum Ipv6Mode {
     Blocked,
 }
 
+/// Where the sign-in of a profile goes, so that a client does not send what it
+/// remembers to another place. Nothing secret.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInTo {
+    /// The profile's servers, as shown to people.
+    pub servers: String,
+    /// Changes with the servers, and with how their certificate is checked.
+    pub fingerprint: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProfileInfo {
     pub id: String,
@@ -393,6 +403,9 @@ pub struct ProfileInfo {
     /// for, beside those of the VPN.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in_proxy: Option<Box<str>>,
+    /// OpenVPN: the servers that the VPN's user name and password go to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_to: Option<Box<SignInTo>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]

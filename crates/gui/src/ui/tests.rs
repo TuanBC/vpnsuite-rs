@@ -4,6 +4,7 @@ use i_slint_backend_testing::ElementHandle;
 use slint::platform::{Key, WindowEvent};
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use vpnsuite_protocol::SignInTo;
 
 /// A window on the testing backend, wired as in the program.
 fn lab(settings: Settings) -> (AppWindow, UnboundedReceiver<ToLink>) {
@@ -106,6 +107,7 @@ fn the_sign_in_dialog_forgets_secrets_and_escape_closes_it() {
         known: Box::new(known.clone()),
         question: None,
         saved: false,
+        notice: None,
     };
 
     update(ask());
@@ -123,12 +125,42 @@ fn the_sign_in_dialog_forgets_secrets_and_escape_closes_it() {
 }
 
 #[test]
+fn a_password_is_not_sent_where_the_open_dialog_did_not_name() {
+    let (window, mut rx) = lab(Settings::default());
+    let state = window.global::<AppState>();
+    let to = |fingerprint: &str| {
+        let mut p = profile("a", "work", true);
+        let servers = format!("{fingerprint}.example:1194");
+        p.sign_in_to = Some(Box::new(SignInTo { servers, fingerprint: fingerprint.into() }));
+        p
+    };
+    snapshot(vec![to("old")], Status::default());
+    let known = Credentials { username: "me".into(), password: Secret("hunter2".into()), ..Default::default() };
+    let (profile, known) = (Box::new(to("old")), Box::new(known));
+    update(ToUi::AskCredentials { profile, known, question: None, saved: false, notice: None });
+    sent(&mut rx);
+
+    // Somebody else replaces the file while the dialog is open.
+    update(ToUi::Event(Event::Profiles(vec![to("new")])));
+    state.invoke_submit_credentials();
+    assert!(sent(&mut rx).is_empty(), "sent to the new server");
+    assert!(state.get_asking() && state.get_password().is_empty());
+    assert!(state.get_asking_error().contains("new.example:1194"), "{}", state.get_asking_error());
+}
+
+#[test]
 fn keys_do_not_reach_what_is_behind_a_dialog() {
     let (window, mut rx) = lab(Settings::default());
     let state = window.global::<AppState>();
     let a = profile("a", "work", true);
     snapshot(vec![a.clone()], Status::default());
-    update(ToUi::AskCredentials { profile: Box::new(a), known: Box::default(), question: None, saved: false });
+    update(ToUi::AskCredentials {
+        profile: Box::new(a),
+        known: Box::default(),
+        question: None,
+        saved: false,
+        notice: None,
+    });
     // Go round the dialog with Tab and press everything that takes the focus,
     // except that a press which closes the dialog ends the test of that round.
     for tabs in 0..12 {
@@ -309,6 +341,7 @@ fn shortcuts_work_again_after_the_sign_in_dialog() {
         known: Box::default(),
         question: None,
         saved: false,
+        notice: None,
     });
     press(&window, Key::Escape);
     assert!(!window.global::<AppState>().get_asking(), "Escape closes it");
@@ -426,7 +459,13 @@ fn enter_goes_through_every_field_of_the_sign_in() {
     a.needs_key_passphrase = true;
     snapshot(vec![a.clone()], Status::default());
     let question = Some(Challenge { text: "Code".into(), echo: true });
-    update(ToUi::AskCredentials { profile: Box::new(a), known: Box::default(), question: None, saved: false });
+    update(ToUi::AskCredentials {
+        profile: Box::new(a),
+        known: Box::default(),
+        question: None,
+        saved: false,
+        notice: None,
+    });
     with_ui(|ui| ui.ask(&ui.profiles[0].clone(), Credentials::default(), "", Asking::SignIn, question)).unwrap();
     settle();
     for typed in ["u", "p", "k", "c"] {
@@ -516,7 +555,13 @@ fn a_proxy_that_asks_gets_its_own_name_and_password() {
     snapshot(vec![a.clone()], Status::default());
     settle();
     sent(&mut rx);
-    update(ToUi::AskCredentials { profile: Box::new(a), known: Box::default(), question: None, saved: false });
+    update(ToUi::AskCredentials {
+        profile: Box::new(a),
+        known: Box::default(),
+        question: None,
+        saved: false,
+        notice: None,
+    });
     settle();
     assert!(labelled(&window, "Proxy username") && labelled(&window, "Proxy password"));
     state.set_username("alice".into());

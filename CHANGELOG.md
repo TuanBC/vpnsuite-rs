@@ -100,6 +100,9 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - The Windows **portable** version is the exception: there the OpenVPN engine keeps administrator rights, so a flaw in
   it that a server can use would give the server those rights. Use the installer if you can.
 - A connection that is lost holds traffic back instead of leaking it, also while connecting again.
+- A saved password is sent only to the servers, certificate authority and HTTP proxy that it was typed for. When
+  another user of the VPN service replaces a shared profile or changes its proxy, the app asks again and shows where the
+  password would go. A sign-in saved before this is asked for once.
 - Connecting again while traffic is blocked does not open the local network before the new tunnel is there, also if
   the attempt fails. An exception for the server that could not be removed is removed later, and the packet filter is
   restored even while the rest of the tunnel cannot be.

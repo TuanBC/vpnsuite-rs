@@ -1,7 +1,7 @@
 //! Background thread: the daemon connection, file dialogs, the keychain and
 //! notifications. None of these may ever block the UI.
 
-use crate::keychain;
+use crate::keychain::{self, Destination, Saved};
 use crate::notify::{self, Answer, Note};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -96,6 +96,8 @@ pub enum ToUi {
         question: Option<Challenge>,
         /// A sign-in is remembered, though it is not filled in.
         saved: bool,
+        /// Why a remembered password was not used, and where it would go now.
+        notice: Option<String>,
     },
     Leak(Result<LeakReport, String>),
     /// The answer to [`ToLink::SetOptions`].
@@ -226,6 +228,8 @@ async fn run(
 struct Pending {
     profile_id: String,
     credentials: Credentials,
+    /// What they were typed for.
+    to: Destination,
     remember: bool,
     /// Of the command that sent them.
     request: u64,
@@ -276,7 +280,7 @@ impl Session {
                 if pending.remember {
                     let deliver = deliver.clone();
                     tokio::spawn(async move {
-                        if keychain::save(&pending.profile_id, &pending.credentials).await.is_err() {
+                        if keychain::save(&pending.profile_id, &pending.credentials, &pending.to).await.is_err() {
                             let message = "The password could not be saved in the system keychain";
                             deliver(ToUi::Message(Kind::Error, message.into()));
                         }
@@ -305,12 +309,17 @@ impl Session {
         self.profiles = now;
     }
 
-    /// What was remembered, or what is being tried right now.
-    async fn known(&self, profile_id: &str) -> Credentials {
-        match &self.pending {
-            Some(p) if p.profile_id == profile_id => Credentials { response: None, ..p.credentials.clone() },
-            _ => keychain::load(profile_id).await.ok().flatten().unwrap_or_default(),
-        }
+    /// What was remembered, or what is being tried right now, as far as it
+    /// was entered for where `profile` leads; and whether that held back some.
+    async fn known(&self, profile: &ProfileInfo) -> (Credentials, bool) {
+        let known = match &self.pending {
+            Some(p) if p.profile_id == profile.id => {
+                let credentials = Credentials { response: None, ..p.credentials.clone() };
+                Saved { credentials, to: p.to.clone() }
+            }
+            _ => keychain::load(&profile.id).await.ok().flatten().unwrap_or_default(),
+        };
+        known.for_profile(profile)
     }
 }
 
@@ -395,29 +404,31 @@ async fn session(
                         state.pending = None;
                         let (tx, deliver) = (tx.clone(), deliver.clone());
                         tokio::spawn(async move {
-                            match keychain::load(&profile.id).await {
-                                Ok(Some(credentials)) if enough(&profile, &credentials) => {
-                                    let command = Command::Connect { profile_id: profile.id, credentials, retry };
-                                    let _ = tx.send(ToLink::Command(command));
-                                }
-                                known => {
-                                    let known = known.ok().flatten().unwrap_or_default();
-                                    let known = Box::new(known);
-                                    deliver(ToUi::AskCredentials { profile: Box::new(profile), known, question: None, saved: false });
-                                }
+                            let saved = keychain::load(&profile.id).await.ok().flatten();
+                            let found = saved.is_some();
+                            let (known, moved) = saved.unwrap_or_default().for_profile(&profile);
+                            if found && !moved && enough(&profile, &known) {
+                                let command = Command::Connect { profile_id: profile.id, credentials: known, retry };
+                                let _ = tx.send(ToLink::Command(command));
+                            } else {
+                                let notice = moved.then(|| moved_notice(&profile));
+                                let (known, profile) = (Box::new(known), Box::new(profile));
+                                deliver(ToUi::AskCredentials { profile, known, question: None, saved: moved, notice });
                             }
                         });
                     }
                     ToLink::SignInAs(profile) => {
                         let saved = keychain::load(&profile.id).await.ok().flatten().is_some();
-                        let before = state.known(&profile.id).await;
+                        let (before, _) = state.known(&profile).await;
                         let (username, proxy_username) = (before.username.clone(), before.proxy_username.clone());
                         let known = Box::new(Credentials { username, proxy_username, ..Default::default() });
-                        deliver(ToUi::AskCredentials { profile: Box::new(profile), known, question: None, saved });
+                        deliver(ToUi::AskCredentials { profile: Box::new(profile), known, question: None, saved, notice: None });
                     }
                     ToLink::Ask { profile, question } => {
-                        let known = Box::new(state.known(&profile.id).await);
-                        deliver(ToUi::AskCredentials { profile: Box::new(profile), known, question: Some(question), saved: false });
+                        let (known, moved) = state.known(&profile).await;
+                        let notice = moved.then(|| moved_notice(&profile));
+                        let (known, profile) = (Box::new(known), Box::new(profile));
+                        deliver(ToUi::AskCredentials { profile, known, question: Some(question), saved: moved, notice });
                     }
                     ToLink::SignIn { profile, credentials, remember } => {
                         let command = Command::Connect {
@@ -431,6 +442,7 @@ async fn session(
                             tokio::spawn(async move { keychain::forget(&id).await.is_ok() });
                         }
                         state.pending = Some(Pending {
+                            to: Destination::of(&profile),
                             profile_id: profile.id,
                             credentials,
                             remember,
@@ -569,6 +581,20 @@ fn enough(profile: &ProfileInfo, saved: &Credentials) -> bool {
     profile.static_challenge.is_none()
         && (!profile.needs_credentials || !saved.username.is_empty())
         && (profile.sign_in_proxy.is_none() || !saved.proxy_username.is_empty())
+}
+
+/// What to say when a password that is remembered, or was typed, is not for
+/// where the profile leads now.
+pub fn moved_notice(profile: &ProfileInfo) -> String {
+    let mut text = "Type the password again: it was not entered for where this profile leads now.".to_owned();
+    if let Some(to) = profile.sign_in_to.as_ref().filter(|_| profile.needs_credentials) {
+        text.push_str(&format!(" Server: {}.", to.servers));
+    }
+    if let Some(proxy) = &profile.sign_in_proxy {
+        text.push_str(&format!(" HTTP proxy: {proxy}."));
+    }
+    text.push_str(" Check this before you sign in.");
+    text
 }
 
 fn replace(profile_id: String, tx: Sender, deliver: Deliver) {

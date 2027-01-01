@@ -1561,3 +1561,23 @@ fn a_server_exception_that_did_not_close_is_closed_later() {
     assert!(!format!("{firewall:?}").contains("5.5.5.5"), "{firewall:?}");
     assert!(!lab.open());
 }
+
+#[test]
+fn a_password_is_not_tried_again_at_another_proxy() {
+    let mut lab = Lab::new();
+    let proxy = |host: &str| ProfileOptions {
+        proxy: Some(format!("{host}:3128")),
+        proxy_sign_in: true,
+        transport: Some(vpnsuite_protocol::Transport::Tcp),
+        ..Default::default()
+    };
+    lab.command(Command::SetProfileOptions { profile_id: lab.profile.clone(), options: proxy("a.example") }).unwrap();
+    let credentials = Credentials { proxy_username: "me".into(), ..Default::default() };
+    lab.command(Command::Connect { profile_id: lab.profile.clone(), credentials, retry: true }).unwrap();
+    lab.exit(Some("no answer"));
+    lab.command(Command::SetProfileOptions { profile_id: lab.profile.clone(), options: proxy("b.example") }).unwrap();
+    lab.c.retry.as_mut().expect("tried again").due = Some(Instant::now());
+    lab.tick();
+    assert_eq!(lab.fakes.get().started, 1, "sent to the new proxy");
+    assert!(lab.c.retry.is_none() && lab.c.status().last_error.unwrap().contains("proxy"));
+}

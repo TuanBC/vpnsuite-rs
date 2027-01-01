@@ -1,23 +1,83 @@
 //! Remembered credentials in the system keychain, one entry per profile.
 
-use vpnsuite_protocol::Credentials;
+use serde::{Deserialize, Serialize};
+use vpnsuite_protocol::{Credentials, ProfileInfo, Secret};
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-pub async fn load(profile_id: &str) -> Result<Option<Credentials>> {
+/// Where a sign-in goes. A profile keeps its id when somebody gives it another
+/// file or proxy, so the id alone does not say that.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Destination {
+    /// [`SignInTo::fingerprint`](vpnsuite_protocol::SignInTo) of the servers.
+    sent_to_server: Option<String>,
+    /// `host:port` of the HTTP proxy.
+    sent_to_proxy: Option<String>,
+}
+
+impl Destination {
+    pub fn of(profile: &ProfileInfo) -> Self {
+        Self {
+            sent_to_server: profile.sign_in_to.as_ref().map(|to| to.fingerprint.clone()),
+            sent_to_proxy: profile.sign_in_proxy.as_deref().map(str::to_owned),
+        }
+    }
+}
+
+/// A sign-in, and what it was entered for.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Saved {
+    #[serde(flatten)]
+    pub credentials: Credentials,
+    #[serde(flatten)]
+    pub to: Destination,
+}
+
+impl Saved {
+    /// What of it may be used for `profile` as it is now, and whether something
+    /// is held back because it is not recorded to have been entered for where
+    /// the profile leads. The user names stay, to be offered in the dialog.
+    pub fn for_profile(self, profile: &ProfileInfo) -> (Credentials, bool) {
+        let now = Destination::of(profile);
+        let Self { mut credentials, to } = self;
+        let has = |name: &str, password: &Secret| !name.is_empty() || !password.0.is_empty();
+        let server_moved = profile.needs_credentials
+            && has(&credentials.username, &credentials.password)
+            && (now.sent_to_server.is_none() || to.sent_to_server != now.sent_to_server);
+        let proxy_moved = now.sent_to_proxy.is_some()
+            && has(&credentials.proxy_username, &credentials.proxy_password)
+            && to.sent_to_proxy != now.sent_to_proxy;
+        if server_moved || !profile.needs_credentials {
+            credentials.password = Secret::default();
+        }
+        if proxy_moved || now.sent_to_proxy.is_none() {
+            credentials.proxy_password = Secret::default();
+        }
+        (credentials, server_moved || proxy_moved)
+    }
+}
+
+pub async fn load(profile_id: &str) -> Result<Option<Saved>> {
     let Some(secret) = system::load(profile_id).await? else { return Ok(None) };
     Ok(Some(serde_json::from_slice(&secret)?))
 }
 
-pub async fn save(profile_id: &str, credentials: &Credentials) -> Result<()> {
-    system::save(profile_id, &kept(credentials)?).await
+pub async fn save(profile_id: &str, credentials: &Credentials, to: &Destination) -> Result<()> {
+    system::save(profile_id, &kept(credentials, to)?).await
 }
 
 /// What is remembered: never an answer to a question, such as a one-time code.
-fn kept(credentials: &Credentials) -> Result<Zeroizing<Vec<u8>>> {
-    let kept = Credentials { response: None, ..credentials.clone() };
-    Ok(Zeroizing::new(serde_json::to_vec(&kept)?))
+fn kept(credentials: &Credentials, to: &Destination) -> Result<Zeroizing<Vec<u8>>> {
+    let credentials = Credentials { response: None, ..credentials.clone() };
+    Ok(Zeroizing::new(serde_json::to_vec(&Saved { credentials, to: to.clone() })?))
+}
+
+/// As versions before destinations were recorded did.
+#[cfg(all(test, unix))]
+pub async fn save_unrecorded(profile_id: &str, credentials: &Credentials) -> Result<()> {
+    system::save(profile_id, &serde_json::to_vec(credentials)?).await
 }
 
 pub async fn forget(profile_id: &str) -> Result<()> {
@@ -126,8 +186,8 @@ mod tests {
     #[tokio::test]
     async fn saved_loaded_and_forgotten() {
         let credentials = Credentials { username: "me".into(), ..Default::default() };
-        save("keychain-test", &credentials).await.unwrap();
-        assert_eq!(load("keychain-test").await.unwrap().unwrap().username, "me");
+        save("keychain-test", &credentials, &Destination::default()).await.unwrap();
+        assert_eq!(load("keychain-test").await.unwrap().unwrap().credentials.username, "me");
         forget("keychain-test").await.unwrap();
         assert!(load("keychain-test").await.unwrap().is_none());
     }
@@ -140,9 +200,10 @@ mod tests {
             response: Some(Secret("123456".into())),
             ..Default::default()
         };
-        let stored = String::from_utf8(kept(&credentials).unwrap().to_vec()).unwrap();
+        let to = Destination { sent_to_proxy: Some("proxy:1".into()), ..Default::default() };
+        let stored = String::from_utf8(kept(&credentials, &to).unwrap().to_vec()).unwrap();
         assert!(stored.contains(r#""password":"p""#) && !stored.contains("123456"), "{stored}");
-        let back: Credentials = serde_json::from_str(&stored).unwrap();
-        assert!(back.response.is_none());
+        let back: Saved = serde_json::from_str(&stored).unwrap();
+        assert!(back.credentials.response.is_none() && back.to == to);
     }
 }

@@ -1,6 +1,7 @@
 //! What is on the screen: the state of the window and the tray icon.
 
-use crate::link::{self, Kind, ToLink, ToUi};
+use crate::keychain::Destination;
+use crate::link::{self, Kind, ToLink, ToUi, moved_notice};
 use crate::notify::{self, Action, Answer};
 use crate::settings::{PAUSE_CHOICES, Settings};
 use crate::{AppState, AppTray, AppWindow, DetailRow, LogRow, Phase, ProfileRow, TrayProfile};
@@ -54,6 +55,8 @@ pub struct Ui {
     /// The error the user has dismissed.
     dismissed: Option<String>,
     asking: Asking,
+    /// Where the sign-in that the dialog asks for would go.
+    asked_to: Destination,
     profiles: Vec<ProfileInfo>,
     samples: VecDeque<Sample>,
     logs: VecDeque<LogLine>,
@@ -118,6 +121,7 @@ impl Ui {
             status_at: Instant::now(),
             dismissed: None,
             asking: Asking::SignIn,
+            asked_to: Destination::default(),
             profiles: vec![],
             samples: VecDeque::new(),
             logs: VecDeque::new(),
@@ -345,12 +349,14 @@ impl Ui {
             ToUi::Event(Event::Profiles(profiles)) => self.set_profiles(profiles),
             ToUi::Message(kind, message) => self.message(kind, &message),
             ToUi::Notice(message) => self.state().set_notice(message.into()),
-            ToUi::AskCredentials { profile, known, question: Some(question), .. } => {
-                self.ask(&profile, *known, "", Asking::Again, Some(question));
+            ToUi::AskCredentials { profile, known, question: Some(question), notice, .. } => {
+                // With a password held back, it has to be asked for again.
+                let asking = if notice.is_some() { Asking::SignIn } else { Asking::Again };
+                self.ask(&profile, *known, notice.as_deref().unwrap_or_default(), asking, Some(question));
             }
-            ToUi::AskCredentials { profile, known, question: None, saved } => {
+            ToUi::AskCredentials { profile, known, question: None, saved, notice } => {
                 let question = profile.static_challenge.clone();
-                self.ask(&profile, *known, "", Asking::SignIn, question);
+                self.ask(&profile, *known, notice.as_deref().unwrap_or_default(), Asking::SignIn, question);
                 // Connecting with the box clear removes what is remembered.
                 if saved {
                     self.state().set_remember(true);
@@ -408,6 +414,7 @@ impl Ui {
         question: Option<Challenge>,
     ) {
         self.asking = asking;
+        self.asked_to = Destination::of(profile);
         let state = self.window.global::<AppState>();
         // An open dialog is built anew, so that the right field has the focus.
         state.set_asking(false);
@@ -816,6 +823,19 @@ pub fn wire(window: &AppWindow) {
             if ui.asking == Asking::Waiting {
                 ui.send(Command::Respond { response: code.unwrap_or_default() });
             } else if let Some(profile) = ui.profiles.iter().find(|x| x.id == wanted.as_str()) {
+                // Changed while the dialog was open: what was typed or filled
+                // in was meant for the place it named then.
+                if Destination::of(profile) != ui.asked_to {
+                    let profile = profile.clone();
+                    let known = Credentials {
+                        username: state.get_username().into(),
+                        proxy_username: state.get_proxy_username().into(),
+                        ..Default::default()
+                    };
+                    let question = profile.static_challenge.clone();
+                    ui.ask(&profile, known, &moved_notice(&profile), Asking::SignIn, question);
+                    return;
+                }
                 let credentials = Credentials {
                     username: state.get_username().into(),
                     password: Secret(state.get_password().into()),
