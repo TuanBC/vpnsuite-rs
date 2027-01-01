@@ -554,6 +554,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.4",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -963,7 +975,7 @@ dependencies = [
  "base64 0.22.1",
  "boringtun",
  "ipnet",
- "nix 0.31.4",
+ "nix 0.32.0",
  "rustix",
  "socket2 0.6.7",
  "vpnsuite-backend",
