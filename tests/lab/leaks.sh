@@ -672,10 +672,13 @@ leaks_resolved() {
     client resolvectl revert vpnsuite0
     check "they are set again within 2 seconds" until_true 2 vpn_dns_set
     check "  and answer" until_true 3 resolved_answers
+    # However quickly that went, long enough for the probes to judge it.
+    hold
     step "the search domains alone removed" "$HELD"
     client resolvectl domain vpnsuite0 ""
     # Nothing announces this one: the regular look finds it.
     check "they are set again at the next look" until_true 4 vpn_dns_set
+    hold
     step "systemd-resolved restarted" "$HELD"
     kill "$resolved"
     wait "$resolved" 2>/dev/null
@@ -684,6 +687,7 @@ leaks_resolved() {
     rm -rf /run/systemd/resolve/netif
     check "it starts again" resolved_run
     check "the VPN's settings are back" until_true 5 vpn_dns_set
+    hold
     local_lookups
     step "the session dies, with systemd-resolved" "$HELD" --rounds 0
     check "blocked" crash_engine
