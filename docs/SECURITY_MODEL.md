@@ -104,8 +104,8 @@ routes use: routes with refusing ones behind them, and the packet filter.
   else is protected: there are no refusals of lookups past the tunnel, and no blocking of IPv6 outside the list.
 
 Before the first connection is up, everything is direct, as without a list. Tested on Linux, IPv4 and IPv6, including a
-change of network, a crashed engine and programs bound to the network card (`routing` in `tests/integration.sh`), with
-OpenVPN servers only. With WireGuard it is not tested, and on Windows it is built only.
+change of network, a crashed engine and programs bound to the network card (`routing` in `tests/integration.sh` with
+OpenVPN servers, `wireguard` with a WireGuard server). On Windows it is built only.
 
 ## Blocking the local network
 

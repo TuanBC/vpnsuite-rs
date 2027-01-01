@@ -4,16 +4,16 @@
 #   cargo build --release && cmake --build engine/build/engine
 #
 #   tests/integration.sh             every group, in parallel, each in its own lab
-#   tests/integration.sh GROUP...    some of: basics package pause network crash blocked filter attacks old ipv6 wireguard signin options routing
+#   tests/integration.sh GROUP...    some of: basics package pause network crash blocked filter attacks old ipv6 wireguard signin codes pkcs12 options routing
 #
 # VPNSUITE_STRICT=1 (the CI): a skipped check, or a group that checked nothing, fails.
 set -uo pipefail
 
-groups=(basics package pause network crash blocked filter attacks old ipv6 wireguard signin options routing)
+groups=(basics package pause network crash blocked filter attacks old ipv6 wireguard signin codes pkcs12 options routing)
 if [[ -z "${VPNSUITE_IN_LAB:-}" ]]; then
     (($#)) && groups=("$@")
     for group in "${groups[@]}"; do
-        [[ "$group" =~ ^(basics|package|pause|network|crash|blocked|filter|attacks|old|ipv6|wireguard|signin|options|routing)$ ]] ||
+        [[ "$group" =~ ^(basics|package|pause|network|crash|blocked|filter|attacks|old|ipv6|wireguard|signin|codes|pkcs12|options|routing)$ ]] ||
             { echo "unknown group: $group" >&2; exit 2; }
     done
     out="$(mktemp -d)"
@@ -1054,6 +1054,151 @@ wg_crash() {
     until_true 5 is state blocked
 }
 
+# The user's lists of networks kept outside the VPN, or alone inside it, with
+# WireGuard. Here "listed" is 203.0.113.80 and "other" 203.0.113.81.
+wg_listed() {
+    local web2 web2v6="" profile
+    ip -n ovl-inet addr add 203.0.113.81/32 dev lo
+    ip netns exec ovl-inet python3 -I "$root/tests/lab/helpers/web.py" --bind 203.0.113.81 \
+        --pidfile "$work/web2.pid" >"$work/web2.log" 2>&1 &
+    web2=$!
+    check "lists: two web addresses answer directly" until_true 5 from other 10.80.1.2
+    check "  also for a program that picks the adapter" bound 203.0.113.81
+
+    ctl options wg --outside 203.0.113.80/32 >/dev/null
+    check "an address outside the VPN, connects" ctl connect wg
+    check "  it is reached directly" equal "$(listed)" 10.80.1.2
+    check "    also by a program that picks the adapter" bound 203.0.113.80
+    check "  the rest uses the tunnel" equal "$(other)" 10.8.4.2
+    check "    and nothing else gets out past it" not bound 203.0.113.81
+    check "  DNS uses the tunnel" equal "$(lookup)" 10.8.0.1
+    check "  the user is told" status_says "203.0.113.80/32 stay outside"
+    check "  no leaks" ctl leak-check
+    ctl pause >/dev/null
+    check "  pause sends the rest direct" equal "$(other)" 10.80.1.2
+    ctl resume >/dev/null
+    check "  resume" until_true 5 from other 10.8.4.
+    "$lab" uplink eth0 down >/dev/null 2>&1
+    check "  a change of network never sends the rest direct" never_direct 5 other
+    check "    and it moves along" until_true 30 from other 10.8.4.
+    "$lab" uplink eth0 up >/dev/null 2>&1
+    check "    also on the way back" never_direct 5 other
+    until_true 30 from other 10.8.4.
+    "$lab" stop-server wg >/dev/null 2>&1
+    other >/dev/null
+    check "  a lost server" until_true 35 is state reconnecting
+    check "    holds the rest" never_direct 3 other
+    check "      for the adapter too" not bound 203.0.113.81
+    check "    what is listed stays reachable" equal "$(listed)" 10.80.1.2
+    "$lab" start-server wg >/dev/null 2>&1
+    check "    and comes back" until_true 25 from other 10.8.4.
+    check "  a lost interface blocks" wg_crash
+    check "    the rest" never_direct 3 other
+    check "      for the adapter too" not bound 203.0.113.81
+    check "    what is listed stays reachable" equal "$(listed)" 10.80.1.2
+    check "    connecting again is accepted" ctl connect wrongkey --no-wait
+    check "      and without an answer keeps it blocked" never_direct 3 other
+    check "      and it was this attempt" equal "$(ctl --json status | jq -r .profile_name)" wrongkey
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+
+    # The VPN's name server does not leave the tunnel, however it is listed, and
+    # the VPN server does not go into it.
+    for profile in 10.8.0.0/24 198.51.100.10/32; do
+        check "$profile can be listed outside" ctl options wg --outside "$profile"
+        check "with $profile outside, connects" ctl connect wg
+        check "  the list is in force" status_says "$profile stay outside"
+        check "  the tunnel works" equal "$(other)" 10.8.4.2
+        check "  the name server answers through it" equal "$(lookup)" 10.8.0.1
+        check "  reached through the tunnel" bash -c "ip netns exec ovl-client ip route get 10.8.0.1 | grep -q vpnsuite0"
+        ctl disconnect >/dev/null
+        check "  disconnect restores everything" clean
+    done
+
+    ctl options wg --outside none --only 203.0.113.81/32 >/dev/null
+    check "only one address through the VPN, connects" ctl connect wg
+    check "  it uses the tunnel" equal "$(other)" 10.8.4.2
+    check "    and cannot be reached past it" not bound 203.0.113.81
+    check "  everything else is direct" equal "$(listed)" 10.80.1.2
+    check "  the VPN's name server is reached through it" until_true 5 is lookup 10.8.0.1
+    check "  the user is told" status_says "only 203.0.113.81/32 go through"
+    check "  no leaks" ctl leak-check
+    ctl pause >/dev/null
+    check "  pause opens it" equal "$(other)" 10.80.1.2
+    ctl resume >/dev/null
+    check "  resume closes it" until_true 5 from other 10.8.4.
+    ctl pause --dormant >/dev/null
+    check "  a silent pause opens it" equal "$(other)" 10.80.1.2
+    ctl resume >/dev/null
+    check "    resume closes it" until_true 5 from other 10.8.4.
+    "$lab" uplink eth0 down >/dev/null 2>&1
+    check "  a change of network never sends it direct" never_direct 5 other
+    check "    and it moves along" until_true 30 from other 10.8.4.
+    "$lab" uplink eth0 up >/dev/null 2>&1
+    check "    also on the way back" never_direct 5 other
+    until_true 30 from other 10.8.4.
+    "$lab" stop-server wg >/dev/null 2>&1
+    other >/dev/null
+    check "  a lost server holds it" until_true 35 is state reconnecting
+    check "    and does not leak it" never_direct 3 other
+    check "    nothing else is held" equal "$(listed)" 10.80.1.2
+    "$lab" start-server wg >/dev/null 2>&1
+    check "    it comes back" until_true 25 from other 10.8.4.
+    check "  a lost interface" wg_crash
+    check "    blocks the listed address" never_direct 3 other
+    check "      for the adapter too" not bound 203.0.113.81
+    check "    and nothing else" equal "$(listed)" 10.80.1.2
+    check "  connecting again is accepted" ctl connect wrongkey --no-wait
+    check "    and keeps it blocked" never_direct 3 other
+    check "    and it was this attempt" equal "$(ctl --json status | jq -r .profile_name)" wrongkey
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+
+    # The VPN server's address in the list must not send the tunnel into itself.
+    check "the server's own address can be listed" ctl options wg --only 203.0.113.81/32,198.51.100.10/32
+    check "with the server's own address listed, connects" ctl connect wg
+    check "  the list is in force" status_says "198.51.100.10/32"
+    check "  the tunnel works" equal "$(other)" 10.8.4.2
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+
+    if [[ -e /proc/net/if_inet6 ]]; then
+        ip -n ovl-inet -6 addr add 2001:db8:80::81/128 dev lo nodad
+        ip netns exec ovl-inet python3 -I "$root/tests/lab/helpers/web.py" --bind 2001:db8:80::81 \
+            --pidfile "$work/web2v6.pid" >"$work/web2v6.log" 2>&1 &
+        web2v6=$!
+        check "IPv6 lists: works directly" until_true 10 from other6 fd80:1::2
+        check "  also for a program that picks the adapter" bound '[2001:db8:80::81]'
+        ctl options wg --only none --outside 2001:db8:80::80/128 >/dev/null
+        check "  an address outside, connects" ctl connect wg
+        check "    it is reached directly" equal "$(listed6)" fd80:1::2
+        check "    the rest uses the tunnel" equal "$(other6)" fd08:4::2
+        check "    and does not get past it" not bound '[2001:db8:80::81]'
+        check "    no leaks" ctl leak-check
+        check "    a lost interface" wg_crash
+        check "      blocks the rest" never_direct 3 other6
+        check "      for the adapter too" not bound '[2001:db8:80::81]'
+        ctl disconnect >/dev/null
+        ctl options wg --outside none --only 2001:db8:80::81/128 >/dev/null
+        check "  only one address inside, connects" ctl connect wg
+        check "    it uses the tunnel" equal "$(other6)" fd08:4::2
+        check "    and cannot be reached past it" not bound '[2001:db8:80::81]'
+        check "    other IPv6 is direct" equal "$(listed6)" fd80:1::2
+        check "    and IPv4" equal "$(listed)" 10.80.1.2
+        check "    no leaks" ctl leak-check
+        check "    a lost interface" wg_crash
+        check "      blocks it" never_direct 3 other6
+        check "      for the adapter too" not bound '[2001:db8:80::81]'
+        ctl disconnect >/dev/null
+        check "  disconnect restores everything" clean
+    else
+        skip "this kernel has no IPv6: WireGuard's listed IPv6 networks are not checked"
+    fi
+    ctl options wg --reset >/dev/null
+    kill "$web2" ${web2v6:+"$web2v6"}
+    wait "$web2" ${web2v6:+"$web2v6"} 2>/dev/null
+}
+
 test_wireguard() {
     if [[ ! -e /proc/net/if_inet6 ]] && ! ip link add wgtest type wireguard 2>/dev/null; then
         skip "this kernel has neither WireGuard nor IPv6; use tests/vm.sh"
@@ -1248,6 +1393,7 @@ test_wireguard() {
     rm /etc/netns/ovl-client/hosts
     start_daemon
 
+    wg_listed
     ctl connect chatty >/dev/null
     kill -KILL "$daemon"
     wait "$daemon" 2>/dev/null
@@ -1299,6 +1445,326 @@ VERIFY
     check "  with the reason" grep -q "not a plain web address" "$work/err"
     check "  and nothing changed" clean
     kill "${evils[@]}" 2>/dev/null
+}
+
+# The sign-in check of a server that asks for one-time codes, each good once.
+# Every submitted code is noted, so a test can tell what was sent and how often.
+# $1 says how the server asks; as client-crresponse script, $2 holds the answer.
+write_code_check() {
+    cat >"$work/code.sh" <<CHECK
+#!/bin/sh
+# A code that is in the list of valid ones, and was not used before.
+spend() {
+    echo "\$1" >>"$work/codes"
+    case "\$1" in 10????) ;; *) return 1 ;; esac
+    ! grep -qx "\$1" "$work/used" 2>/dev/null && echo "\$1" >>"$work/used"
+}
+if [ "\$1" = answer ]; then
+    if spend "\$(base64 -d <"\$2")"; then echo 1; else echo 0; fi >"\$auth_control_file"
+    exit 0
+fi
+password="\$(sed -n 2p "\$2")"
+case "\$1" in
+    static)
+        IFS=: read -r kind pass code <<FIELDS
+\$password
+FIELDS
+        [ "\$kind" = SCRV1 ] && [ "\$(echo "\$pass" | base64 -d)" = test ] && spend "\$(echo "\$code" | base64 -d)"
+        ;;
+    concat) case "\$password" in test?*) spend "\${password#test}" ;; *) false ;; esac ;;
+    dynamic)
+        case "\$password" in
+            test) echo "CRV1:R,E:state1:\$(printf test | base64):Enter the code" >"\$auth_failed_reason_file"; false ;;
+            CRV1::state1::*) spend "\${password#CRV1::state1::}" ;;
+            *) false ;;
+        esac
+        ;;
+    text)
+        [ "\$password" = test ] || exit 1
+        printf '%s\n' 120 crtext "CR_TEXT:R,E:Enter the code" >"\$auth_pending_file"
+        exit 2
+        ;;
+esac
+CHECK
+    chmod +x "$work/code.sh"
+    : >"$work/codes"
+}
+# How often the server was sent this code.
+sent() { grep -cx "$1" "$work/codes"; }
+# Sign in with lines for the password, and then what is asked for.
+sign_in() { # PROFILE LINE...
+    local profile="$1"
+    shift
+    printf '%s\n' "$@" | client timeout 60 "$bin/vpnctl" connect "$profile" -u test --password-stdin
+}
+refused() { ! sign_in "$@" >/dev/null 2>"$work/err"; }
+asked() { [[ "$(ctl --json status | jq -r .challenge.text)" == "Enter the code" ]]; }
+via_server() { [[ "$(web)" == 10.66.* ]]; }
+back_via_server() { [[ "$(state)" == connected ]] && via_server; }
+# A server that ends, and comes back having forgotten its sessions.
+restart_evil() { # NAME
+    pkill -TERM -f "openvpn --config $work/$1.conf"
+    until_true 10 not pgrep -f "openvpn --config $work/$1.conf" >/dev/null
+    ip netns exec ovl-inet openvpn --config "$work/$1.conf" >"$work/$1.log" 2>&1 &
+    evils+=($!)
+}
+no_secret_kept() { # SECRET...
+    local secret command
+    for command in status profiles logs; do
+        ctl --json "$command" >"$work/said.$command" 2>&1 || { echo "cannot read $command"; return 1; }
+    done
+    grep -q . "$work/said.logs" || { echo "the logs are empty"; return 1; }
+    for secret in "$@"; do
+        grep -rqF -- "$secret" "$work/daemon.log" "$work"/said.* "$work/state"
+        # 1: searched everything and found nothing.
+        case $? in 1) ;; 0) echo "kept: $secret"; return 1 ;; *) echo "cannot search"; return 1 ;; esac
+    done
+}
+
+# One-time codes: asked for by the profile (static-challenge), by the server as it
+# ends the sign-in (CRV1), and by the server while it waits (CR_TEXT).
+test_codes() {
+    local evils=() mode port=1320
+    write_code_check
+    for mode in static concat dynamic text token; do
+        port=$((port + 1))
+        local lines=('push "redirect-gateway def1"' 'push "dhcp-option DNS 10.8.0.1"'
+            "auth-user-pass-verify \"$work/code.sh ${mode/token/concat}\" via-file")
+        PROFILE_LINES=()
+        case "$mode" in
+            static) PROFILE_LINES=('static-challenge "Enter the code" 1') ;;
+            concat) PROFILE_LINES=('static-challenge "Enter the code" 1 concat') ;;
+            text) lines+=("client-crresponse \"$work/code.sh answer\"" "hand-window 120") ;;
+            # A session token in place of the password, which a restarted server
+            # does not know any more.
+            token) PROFILE_LINES=('static-challenge "Enter the code" 1 concat'); lines+=("auth-gen-token") ;;
+        esac
+        evil "$mode" "$port" "${lines[@]}"
+    done
+    PROFILE_LINES=()
+
+    # The profile asks.
+    check "static challenge: a wrong code is refused" refused static test 999999
+    check "  as a wrong sign-in" grep -q "rejected the username or password" "$work/err"
+    check "  leaving the network alone" clean
+    check "  the right one connects" sign_in static test 100001
+    check "    through the tunnel" via_server
+    check "    DNS too" equal "$(lookup)" 10.8.0.1
+    check "    no leaks" ctl leak-check
+    ctl pause >/dev/null
+    check "    pause goes direct" equal "$(web)" 10.80.1.2
+    check "    resume asks for no new code" ctl resume
+    check "    back in the tunnel" until_true 5 via_server
+    check "    the code was sent once" equal "$(sent 100001)" 1
+    # Without a session token, OpenVPN signs in again with the same code. The
+    # server refuses it, and that must be the end: blocked, not open.
+    watch_direct
+    restart_evil static
+    check "  a restarted server refuses the used code: blocked" until_true 40 is state blocked
+    sleep 3
+    check "    nothing was sent past the tunnel" unwatch_direct
+    echo "      the used code was sent $(sent 100001) times"
+    check "    the code was tried once more at most" test "$(sent 100001)" -le 2
+    check "    nothing leaks" equal "$(web)" ""
+    watch_direct
+    check "  a wrong code from blocked" refused static test 999999
+    check "    the server got it" equal "$(sent 999999)" 2
+    check "    stays blocked" equal "$(state)" blocked
+    check "  a new code connects from blocked" sign_in static test 100002
+    check "    through the tunnel" via_server
+    check "    with nothing sent directly" unwatch_direct
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+    check "a connect that is to be retried is not, with a code" bash -c "
+        ! printf 'test\n999996\n' | ip netns exec ovl-client timeout 60 '$bin/vpnctl' connect static -u test --password-stdin --retry >/dev/null 2>&1"
+    sleep 4
+    check "  the server got the code once" equal "$(sent 999996)" 1
+    check "  and nothing goes on" equal "$(state)" disconnected
+
+    # The code as part of the password.
+    check "concat: connects" sign_in concat test 100003
+    check "  through the tunnel" via_server
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+
+    # With a session token, the engine must not send the used code again.
+    check "a session token: connects" sign_in token test 100004
+    watch_direct
+    restart_evil token
+    check "  a restarted server refuses the token: blocked" until_true 40 is state blocked
+    sleep 3
+    check "    nothing was sent past the tunnel" unwatch_direct
+    check "    and the used code was not sent again" equal "$(sent 100004)" 1
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+
+    # The server asks, and ends the sign-in over it.
+    check "dynamic challenge: connects with the answer" sign_in dynamic test 100005
+    check "  the question was shown" bash -c "ip netns exec ovl-client '$bin/vpnctl' logs | grep -q 'asks for more'"
+    check "  through the tunnel" via_server
+    check "  no leaks" ctl leak-check
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+    check "  a wrong answer is refused" refused dynamic test 999998
+    check "    by the server" equal "$(sent 999998)" 1
+    check "    leaving the network alone" clean
+    ctl connect dynamic -u test --password-stdin --no-wait <<<test >/dev/null
+    check "  without an answer the question stays" until_true 15 asked
+    check "    nothing is protected yet" equal "$(web)" 10.80.1.2
+    check "    and nothing changed" until_true 5 clean
+    ctl disconnect >/dev/null
+    connect full
+    watch_direct
+    ctl connect dynamic -u test --password-stdin --no-wait <<<test >/dev/null
+    check "  asked while switching from a connected VPN" until_true 20 asked
+    check "    traffic is held while the user is asked" equal "$(web)" ""
+    check "    state blocked" until_true 5 is state blocked
+    check "    the answer connects" sign_in dynamic test 100006
+    check "    through the tunnel" via_server
+    check "    with nothing sent directly" unwatch_direct
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+
+    # The server asks while it waits.
+    ctl connect text -u test --password-stdin --no-wait <<<test >/dev/null
+    check "question during sign-in: shown" until_true 15 asked
+    check "  nothing is protected yet" equal "$(web)" 10.80.1.2
+    check "  vpnctl respond answers it" bash -c "echo 100007 | ip netns exec ovl-client '$bin/vpnctl' respond --password-stdin"
+    check "  and connects" until_true 20 back_via_server
+    check "  no leaks" ctl leak-check
+    check "  the question is gone" equal "$(ctl --json status | jq -r .challenge)" null
+    check "  respond is refused without one" bash -c "! echo 1 | ip netns exec ovl-client '$bin/vpnctl' respond --password-stdin 2>/dev/null"
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+    check "  a wrong answer is refused" refused text test 999997
+    check "    by the server" equal "$(sent 999997)" 1
+    check "    leaving the network alone" clean
+    connect full
+    crash_engine
+    watch_direct
+    ctl connect text -u test --password-stdin --no-wait <<<test >/dev/null
+    check "asked from blocked: shown" until_true 15 asked
+    check "  traffic stays blocked" equal "$(web)" ""
+    check "  the answer connects" bash -c "echo 100008 | ip netns exec ovl-client '$bin/vpnctl' respond --password-stdin"
+    check "  through the tunnel" until_true 20 back_via_server
+    check "  with nothing sent directly" unwatch_direct
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+
+    # Codes of six digits, long enough not to appear by chance.
+    check "no code in logs, status or files" no_secret_kept 100001 100002 100003 100004 100005 100006 100007 100008 \
+        999996 999997 999998 999999
+    pkill -TERM -f "openvpn --config $work/"
+}
+
+# Profiles whose certificate and key come in a PKCS#12 bundle.
+bundle() { # NAME PASSPHRASE [openssl pkcs12 arguments]
+    local name="$1" pass="$2"
+    shift 2
+    openssl pkcs12 -export -out "$work/$name.p12" -passout "pass:$pass" "$@"
+}
+# The full tunnel with a bundle in place of cert and key, and of ca unless kept.
+bundle_profile() { # NAME KEEP_CA [BUNDLE]
+    {
+        if [[ $2 == keep-ca ]]; then
+            sed '/^<cert>$/,/^<\/cert>$/d; /^<key>$/,/^<\/key>$/d' "$lab_dir/profiles/full.ovpn"
+        else
+            sed '/^<ca>$/,/^<\/ca>$/d; /^<cert>$/,/^<\/cert>$/d; /^<key>$/,/^<\/key>$/d' "$lab_dir/profiles/full.ovpn"
+        fi
+        echo "pkcs12 ${3:-$1}.p12"
+    } >"$work/$1.ovpn"
+    ctl import "$work/$1.ovpn" >/dev/null
+}
+wrong_bundle_passphrase() { grep -q "passphrase of the PKCS#12 bundle is wrong" "$work/err"; }
+
+test_pkcs12() {
+    local pki="$lab_dir/pki" pass="bundle passphrase 7b1f" name
+    local parts=(-inkey "$pki/client.key" -in "$pki/client.crt" -certfile "$pki/ca.crt")
+    bundle modern "$pass" "${parts[@]}"
+    bundle rc2 "$pass" "${parts[@]}" -legacy
+    bundle empty "" "${parts[@]}"
+    for name in modern rc2 empty; do bundle_profile "$name" no-ca; done
+
+    check "the passphrase is asked for" equal "$(ctl --json profiles | jq -r '.[] | select(.name == "modern").needs_key_passphrase')" true
+    check "a wrong passphrase is refused" refused modern test wrong-passphrase
+    check "  and said" wrong_bundle_passphrase
+    check "  leaving the network alone" clean
+    check "  also when it is to be retried" bash -c "
+        ! printf 'test\nwrong\n' | ip netns exec ovl-client timeout 60 '$bin/vpnctl' connect modern -u test --password-stdin --retry >/dev/null 2>'$work/err'"
+    check "    for the passphrase" wrong_bundle_passphrase
+    sleep 3
+    check "    which it is not" equal "$(state)" disconnected
+    for name in modern rc2 empty; do
+        local phrase="$pass"
+        [[ $name != empty ]] || phrase=""
+        check "$name bundle, with its CA: connects" sign_in "$name" test "$phrase"
+        check "  through the tunnel" in_tunnel
+        check "  DNS too" equal "$(lookup)" 10.8.0.1
+        check "  no leaks" ctl leak-check
+        check "  the engine runs without privileges" unprivileged ovpn3-engine
+        ctl disconnect >/dev/null
+        check "  disconnect restores everything" clean
+    done
+
+    # The bundle is read again for nothing: a new session is not needed.
+    sign_in modern test "$pass" >/dev/null 2>&1
+    ctl pause >/dev/null
+    check "pause goes direct" equal "$(web)" 10.80.1.2
+    check "  resume needs no passphrase" ctl resume
+    check "  back in the tunnel" until_true 5 in_tunnel
+    watch_direct
+    "$lab" restart-server full >/dev/null 2>&1
+    check "a restarted server is signed in to again" until_true 40 session_moved
+    check "  with nothing sent directly" unwatch_direct
+    pkill -KILL -P "$daemon" -x ovpn3-engine
+    until_true 5 is state blocked
+    watch_direct
+    check "a wrong passphrase from blocked" refused modern test wrong-passphrase
+    check "  and said" wrong_bundle_passphrase
+    check "  stays blocked" equal "$(state)" blocked
+    check "  the right one connects" sign_in modern test "$pass"
+    check "  through the tunnel" in_tunnel
+    check "  with nothing sent directly" unwatch_direct
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+
+    # A certificate from an authority in between, which the server does not
+    # know: only the bundle can show it.
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$work/mid.key" \
+        -out "$work/mid.csr" -subj /CN=ovl-lab-between 2>/dev/null
+    openssl x509 -req -in "$work/mid.csr" -CA "$pki/ca.crt" -CAkey "$pki/ca.key" -set_serial 11 -days 2 \
+        -extfile <(printf '%s\n' "basicConstraints=critical,CA:TRUE" "keyUsage=critical,keyCertSign") -out "$work/mid.crt" 2>/dev/null
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$work/leaf.key" \
+        -out "$work/leaf.csr" -subj /CN=ovl-lab-client 2>/dev/null
+    openssl x509 -req -in "$work/leaf.csr" -CA "$work/mid.crt" -CAkey "$work/mid.key" -set_serial 12 -days 2 \
+        -extfile <(echo "extendedKeyUsage=clientAuth") -out "$work/leaf.crt" 2>/dev/null
+    bundle chain "$pass" -inkey "$work/leaf.key" -in "$work/leaf.crt" -certfile "$work/mid.crt"
+    bundle alone "$pass" -inkey "$work/leaf.key" -in "$work/leaf.crt"
+    bundle_profile chain keep-ca
+    bundle_profile alone keep-ca
+    check "without the authority in between, the server refuses" refused alone test "$pass"
+    check "  the certificate" grep -q "VERIFY ERROR.*CN=ovl-lab-client" "$lab_dir/logs/server-full.log"
+    ctl disconnect >/dev/null
+    check "  leaving nothing" clean
+    check "with it in the bundle, beside the profile's CA: connects" sign_in chain test "$pass"
+    check "  through the tunnel" in_tunnel
+    ctl disconnect >/dev/null
+    # The same, where the profile has certificates of its own to send along.
+    (cat "$work/chain.ovpn"; echo "<extra-certs>"; cat "$pki/ca.crt"; echo "</extra-certs>") >"$work/both.ovpn"
+    ctl import "$work/both.ovpn" >/dev/null
+    check "  also where the profile has extra-certs" sign_in both test "$pass"
+    check "    through the tunnel" in_tunnel
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+
+    openssl rand -out "$work/damaged.p12" 600
+    printf '\x30\x82\x02\x54' | dd of="$work/damaged.p12" conv=notrunc status=none
+    bundle_profile damaged no-ca
+    check "a damaged bundle is refused" refused damaged test "$pass"
+    check "  with the reason" grep -q "PKCS#12 bundle cannot be read" "$work/err"
+    check "  leaving the network alone" clean
+    check "no passphrase or key in logs, status or files" no_secret_kept "$pass" wrong-passphrase "BEGIN PRIVATE KEY-----
+$(sed -n 2p "$work/leaf.key")"
 }
 
 lan_ping() { client ping -c1 -W1 "$@" >/dev/null 2>&1; } # ADDRESS [ping options]
