@@ -114,6 +114,18 @@ check "  and the ruleset requires it by its name" jq -e \
     'any(.rules[].parameters.required_status_checks[]?; .context == "CI passed")' \
     "$root/.github/rulesets/protect-main.json"
 
+# The rulesets that the owner imports, and the owners of what is built and published.
+ruleset() { jq -e "$2" "$root/.github/rulesets/$1.json"; }
+check "release tags cannot be moved or deleted, by anybody" ruleset protect-tags \
+    '.enforcement == "active" and .bypass_actors == [] and .conditions.ref_name.include == ["refs/tags/v*"] and
+     ([.rules[].type] | contains(["deletion", "non_fast_forward", "update"]))'
+check "  and only an admin creates one" ruleset protect-tag-creation \
+    '.enforcement == "active" and .conditions.ref_name.include == ["refs/tags/v*"] and [.rules[].type] == ["creation"]'
+check "the review rule is there, and off while there is one maintainer" ruleset protect-review \
+    '.enforcement == "disabled" and .rules[0].parameters.require_code_owner_review'
+owned() { for dir in .github engine packaging scripts; do grep -qE "^/$dir/ +@" "$root/.github/CODEOWNERS" || return; done; }
+check "  with an owner for what builds and publishes" owned
+
 # Releases build everything from scratch: every cache of the package is behind
 # inputs.cache, and the release does not ask for it.
 caches_are_optional() {

@@ -163,6 +163,13 @@ nightlies.
    `protect-main.json` requires two checks: `CI passed`, which succeeds only if every job of `ci.yml` did, and
    `Open-source scanners`. A ruleset imported earlier does not change with the file: edit or import it again, and do so
    only once `CI passed` is on `main`, or open pull requests wait for a check that never comes.
+   Import two more in the same way:
+   - `protect-tag-creation.json`: only somebody with the admin role can create a `v*` tag, and so start a release. It is
+     a ruleset of its own, so that this role cannot also move or delete one.
+   - `protect-review.json`: changes to `.github/`, `engine/`, `packaging/` and `scripts/` need the review of their owner
+     in `.github/CODEOWNERS`. It is imported **disabled**. Enable it only once a second person with write access is named
+     there: nobody can approve their own pull request, so with one maintainer it would block every merge.
 3. **Settings → Advanced Security → Dependabot alerts**, to hear of vulnerable crates between the weekly runs.
+4. **Your account → Settings → Password and authentication:** two-factor authentication with a hardware security key.
 
 Not done yet: an APT repository, so that installed copies update by themselves, and a signing key for it.

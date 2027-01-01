@@ -1,0 +1,7 @@
+# Who has to review changes to what is built, signed off and published. GitHub asks
+# for that review only while a ruleset requires it: .github/rulesets/protect-review.json,
+# which stays disabled while there is one maintainer (docs/RELEASING.md).
+/.github/    @TuanBC
+/engine/     @TuanBC
+/packaging/  @TuanBC
+/scripts/    @TuanBC
