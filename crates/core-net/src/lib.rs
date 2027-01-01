@@ -33,7 +33,7 @@ pub use linux::LinuxBackend as SystemBackend;
 pub use windows::WindowsBackend as SystemBackend;
 
 pub use journal::{ProcessRef, write_atomic};
-pub use manager::{Intrusion, NetManager, NetworkChange};
+pub use manager::{Access, Intrusion, NetManager, NetworkChange};
 
 use anyhow::Result;
 pub use ipnet::IpNet;

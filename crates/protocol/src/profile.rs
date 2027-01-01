@@ -721,6 +721,29 @@ impl Profile {
         out
     }
 
+    /// The servers (`host:port`, in no particular order), and a text that
+    /// changes with them and with what the server's certificate is checked
+    /// against: whom a password of this profile is given to.
+    pub fn sign_in_destination(&self) -> (Vec<String>, String) {
+        let remotes = self.remotes();
+        let servers: BTreeSet<String> =
+            remotes.iter().map(|r| proxy_address(&r.host.to_ascii_lowercase(), &r.port)).collect();
+        let checks = ["peer-fingerprint", "remote-cert-eku", "remote-cert-ku", "remote-cert-tls", "tls-remote"];
+        let trust: BTreeSet<String> = self
+            .items
+            .iter()
+            .filter(|item| match item {
+                Item::Directive(t) => checks.contains(&t[0].as_str()) || t[0] == "verify-x509-name",
+                Item::Inline { tag, .. } => matches!(tag.as_str(), "ca" | "peer-fingerprint" | "pkcs12"),
+                Item::Connection(_) => false,
+            })
+            .map(|item| render_items(std::slice::from_ref(item)))
+            .collect();
+        let servers: Vec<String> = servers.into_iter().collect();
+        let text = format!("{}\n{}", servers.join("\n"), trust.into_iter().collect::<String>());
+        (servers, text)
+    }
+
     /// The HTTP proxy that the connection goes through, if there is one.
     pub fn proxy(&self) -> Option<(String, u16)> {
         let tokens = self.directives().filter(|t| t[0] == "http-proxy").last()?;
@@ -1091,6 +1114,27 @@ mod tests {
         let (p, w) = parse("<http-proxy-user-pass>\nalice\nhunter2\n</http-proxy-user-pass>\n");
         assert_eq!(w, ["ignored: http-proxy-user-pass"]);
         assert!(!p.render().contains("hunter2"));
+    }
+
+    #[test]
+    fn the_destination_of_a_sign_in_follows_the_servers_and_the_checks() {
+        let of = |text: &str| Profile::parse(text).unwrap().0.sign_in_destination();
+        let ca = |data: &str| format!("<ca>\n-----BEGIN CERTIFICATE-----\n{data}\n-----END CERTIFICATE-----\n</ca>\n");
+        let base = format!("client\nremote a.example 443\nremote b.example 1194\n{}", ca("AAAA"));
+        let (servers, first) = of(&base);
+        assert_eq!(servers, ["a.example:443", "b.example:1194"]);
+        // The order and settings that name nobody change nothing.
+        let same = format!("client\nmssfix 1400\nremote B.example 1194\nremote a.example 443\n{}", ca("AAAA"));
+        assert_eq!(of(&same).1, first);
+        for other in [
+            base.replace("a.example", "c.example"),
+            base.replace("443", "444"),
+            base.replace("AAAA", "BBBB"),
+            format!("{base}remote c.example 1194\n"),
+            format!("{base}verify-x509-name a.example name\n"),
+        ] {
+            assert_ne!(of(&other).1, first, "{other}");
+        }
     }
 
     #[test]

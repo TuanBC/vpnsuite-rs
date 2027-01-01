@@ -708,6 +708,12 @@ impl<B: Backend> Controller<B> {
     /// The next attempt of a connect that is retried.
     fn try_again(&mut self) {
         let Some(mut retry) = self.retry.take() else { return };
+        if let Err(e) = self.same_proxy(&retry.profile) {
+            let message = format!("Cannot connect to \"{}\": {e:#}", retry.profile.name);
+            self.log(Severity::Error, &message);
+            self.last_error = Some(message);
+            return;
+        }
         let error = self.last_error.take();
         let loaded = self.prepare(&retry.profile.id, &retry.credentials);
         let credentials = retry.credentials.clone();
@@ -754,6 +760,17 @@ impl<B: Backend> Controller<B> {
         Ok((info, profile))
     }
 
+    /// A password that is kept for a later attempt was given for the proxy
+    /// that `asked` named, and is not for another one. (A replaced file, which
+    /// changes the servers, ends such attempts by itself.)
+    fn same_proxy(&self, asked: &ProfileInfo) -> Result<()> {
+        let now = self.store.info(&asked.id).and_then(|info| info.sign_in_proxy.as_ref());
+        if now.is_some() && now != asked.sign_in_proxy.as_ref() {
+            bail!("the HTTP proxy has changed; sign in again");
+        }
+        Ok(())
+    }
+
     /// End the session and then connect `next`. Whatever was protected stays
     /// so: traffic is held from here on, and if the new connection does not
     /// come up, the state is Blocked.
@@ -793,7 +810,7 @@ impl<B: Backend> Controller<B> {
     /// The connection that waited for the previous session to end.
     fn connect_next(&mut self, next: Next) {
         let Next { profile, credentials, retry } = next;
-        let loaded = self.prepare(&profile.id, &credentials);
+        let loaded = self.same_proxy(&profile).and_then(|()| self.prepare(&profile.id, &credentials));
         let started = loaded.and_then(|(info, loaded)| self.start_and_retry(info, loaded, credentials, retry));
         if let Err(e) = started {
             let message = format!("Cannot connect to \"{}\": {e:#}", profile.name);
@@ -847,12 +864,17 @@ impl<B: Backend> Controller<B> {
             openvpn.use_addresses(&self.look_up(&servers));
         }
         let ports = servers.iter().map(|(_, port, tcp)| (*port, *tcp)).collect();
+        let before = self.net.access();
         self.net.set_server_access(self.tunnels.helper(&profile), ports);
-        self.net.set_local_access(!info.options.block_local_network);
+        // Held traffic: the new tunnel may open the local network, not the
+        // attempt to set one up. Until then the stricter setting holds.
+        let local = !info.options.block_local_network && (held.is_none() || before.allows_local());
+        self.net.set_local_access(local);
         let literals = servers.iter().filter_map(|(host, ..)| host.parse().ok()).collect();
         let backend = match self.tunnels.start(profile, &credentials, events) {
             Ok(backend) => backend,
             Err(e) => {
+                self.net.restore_access(before);
                 self.blocked = held;
                 return Err(e);
             }
@@ -1117,10 +1139,21 @@ impl<B: Backend> Controller<B> {
                     self.answer(id, Err(e));
                     return;
                 }
+                // The tunnel is here: from now on, its profile's setting.
+                let before = self.net.access();
+                self.net.set_local_access(!s.profile.options.block_local_network);
                 let result = match s.pause {
                     Some(_) => self.net.configure_interface(&config),
                     None => self.net.activate(&config),
                 };
+                if result.is_err() && s.held && !before.allows_local() {
+                    self.net.restore_access(before);
+                    // What was refused before the tunnel is refused again.
+                    // If this fails, the end of the session tries again and says so.
+                    if s.pause.is_none() {
+                        let _ = self.net.hold();
+                    }
+                }
                 let warned = !s.details.warnings.is_empty();
                 // One that is too long is not shown either; it is kept, so
                 // that a resume fails and blocks.
@@ -1408,6 +1441,14 @@ impl<B: Backend> Controller<B> {
     /// The refusing routes and the filter must outlast whatever else changes
     /// the network settings.
     fn check_blocked(&mut self) {
+        // With no session, no server needs its way out. One that did not close
+        // when the session ended is tried again.
+        if self.session.is_none()
+            && self.net.has_pins()
+            && let Err(e) = self.net.keep_protected(&[])
+        {
+            self.log(Severity::Error, &format!("Cannot close the server's exception: {e:#}"));
+        }
         if let Err(e) = self.net.check_blocked() {
             self.log(Severity::Error, &format!("Cannot keep traffic blocked: {e:#}"));
         }

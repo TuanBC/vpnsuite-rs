@@ -171,7 +171,9 @@ The journal contains the addresses of VPN servers and your DNS settings. Remove 
 "The password could not be saved in the system keychain": on Linux a Secret Service must be running and unlockable, such as
 GNOME Keyring, KWallet or KeePassXC with that integration on. Without one the app simply asks every time.
 
-The app uses a saved sign-in without asking; where the profile wants a one-time code, it still asks for that. To forget
+The app uses a saved sign-in without asking; where the profile wants a one-time code, it still asks for that. It asks for
+the password again where the profile's servers, certificate authority or HTTP proxy are not those it was typed for, and
+once for a sign-in that was saved before this was recorded. To forget
 it, or to sign in as somebody else, use the **…** button of the profile, or remove its entry yourself. There is one per profile: "VPN Suite sign-in" (Linux), or
 in Windows Credential Manager a generic credential named after the profile's identifier and ending in `.vpnsuite`.
 

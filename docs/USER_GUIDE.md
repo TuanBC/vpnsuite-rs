@@ -128,8 +128,8 @@ certificate. The profile is still used.
 
 When you are sent a new configuration, choose **Replace from file** under the profile's **…** button, or run
 `vpnctl replace NAME FILE`. The profile keeps its name, its settings and the sign-in saved in the keychain. Disconnect
-first. The saved sign-in is then used with the server that the new file names, so replace only with a file you trust, as
-when importing.
+first. If the new file names other servers, or checks the server against another certificate, the app asks for the
+password again and shows the server it would go to. Replace only with a file you trust, as when importing.
 
 **WireGuard:** the server's owner needs this computer's public key. `vpnctl profiles` shows it, and so do the profile's
 **Settings** in the app, where **Copy the public key**
@@ -197,7 +197,10 @@ An attempt that had not protected anything yet is simply replaced. A server that
 be switched to this way, as its page cannot be reached while traffic is held: disconnect first.
 
 In the app you can tick **Remember in the system keychain** when signing in. It is off by default. The password is stored
-only once the server has accepted it. A one-time code is never remembered. A sign-in is also forgotten when the app sees its
+only once the server has accepted it. A one-time code is never remembered. With it the app stores what it was typed for:
+the profile's servers and certificate authority, and the HTTP proxy for the proxy's password. If those are not the same
+any more, for example because somebody else who may use the VPN service changed the profile, the password is not sent
+before you have typed it again. A sign-in is also forgotten when the app sees its
 profile deleted; if a profile is deleted with `vpnctl` while the app is closed, its keychain entry stays.
 
 ### One-time codes

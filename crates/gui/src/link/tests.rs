@@ -97,7 +97,7 @@ impl Link {
 
 async fn saved(id: &str) -> Option<String> {
     tokio::time::sleep(Duration::from_millis(100)).await;
-    keychain::load(id).await.unwrap().map(|c| c.password.0.clone())
+    keychain::load(id).await.unwrap().map(|c| c.credentials.password.0.clone())
 }
 
 #[tokio::test]
@@ -136,7 +136,7 @@ async fn sign_in_as_offers_only_the_name_and_forget_removes_it() {
     let (mut link, listener) = Link::start();
     let a = profile("link-forget", "a");
     let credentials = Credentials { username: "me".into(), password: Secret("p".into()), ..Default::default() };
-    keychain::save(&a.id, &credentials).await.unwrap();
+    keychain::save(&a.id, &credentials, &Destination::of(&a)).await.unwrap();
     let _service = Service::accept(&listener, vec![a.clone()]).await;
 
     let _ = link.tx.send(ToLink::SignInAs(a.clone()));
@@ -261,4 +261,90 @@ fn a_remembered_sign_in_is_not_sent_where_more_is_needed_than_it_holds() {
     assert!(enough(&asks, &Credentials { proxy_username: "x".into(), ..saved.clone() }));
     asks.sign_in_proxy = None;
     assert!(!enough(&asks, &Credentials::default()));
+}
+
+/// A profile whose sign-in goes to the server with this fingerprint.
+fn leads_to(id: &str, fingerprint: &str, proxy: Option<&str>) -> ProfileInfo {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "name": "work", "server": "h:1", "transport": "UDP",
+        "needs_credentials": true, "needs_key_passphrase": false,
+        "sign_in_to": {"servers": format!("{fingerprint}.example:1194"), "fingerprint": fingerprint},
+        "sign_in_proxy": proxy,
+    }))
+    .unwrap()
+}
+
+/// Sign in to `profile` with a password, which the server accepts.
+async fn remembered(link: &Link, service: &mut Service, profile: &ProfileInfo) {
+    let credentials = Credentials {
+        username: "me".into(),
+        password: Secret("p".into()),
+        proxy_username: "you".into(),
+        proxy_password: Secret("q".into()),
+        ..Default::default()
+    };
+    let _ = link.tx.send(ToLink::SignIn { profile: profile.clone(), credentials, remember: true });
+    let request = service.request().await;
+    service.reply(request.id, Reply::Ok).await;
+    service.status(State::Connecting, &profile.id, false).await;
+    service.status(State::Connected, &profile.id, false).await;
+    assert_eq!(saved(&profile.id).await.as_deref(), Some("p"));
+}
+
+/// Connect, and what the user is asked instead of it being sent.
+async fn asked(link: &mut Link, profile: &ProfileInfo) -> (Credentials, String) {
+    let _ = link.tx.send(ToLink::Connect(profile.clone(), true));
+    loop {
+        if let ToUi::AskCredentials { known, notice, .. } = link.next().await {
+            return (*known, notice.unwrap_or_default());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_saved_password_is_not_sent_to_another_server_or_proxy() {
+    let (mut link, listener) = Link::start();
+    let a = leads_to("link-moved", "old", Some("proxy.example:3128"));
+    let mut service = Service::accept(&listener, vec![a.clone()]).await;
+    remembered(&link, &mut service, &a).await;
+
+    // Unchanged, it is sent without asking.
+    let _ = link.tx.send(ToLink::Connect(a.clone(), false));
+    let Command::Connect { credentials, .. } = service.request().await.command else { panic!("no connect") };
+    assert_eq!((credentials.password.0.as_str(), credentials.proxy_password.0.as_str()), ("p", "q"));
+
+    // Another file: another server.
+    let replaced = leads_to(&a.id, "new", Some("proxy.example:3128"));
+    let (known, notice) = asked(&mut link, &replaced).await;
+    assert_eq!((known.username.as_str(), known.password.0.as_str()), ("me", ""));
+    assert!(notice.contains("new.example:1194"), "{notice}");
+
+    // Another proxy, same server.
+    let proxied = leads_to(&a.id, "old", Some("other.example:3128"));
+    let (known, notice) = asked(&mut link, &proxied).await;
+    assert_eq!((known.proxy_username.as_str(), known.proxy_password.0.as_str()), ("you", ""));
+    assert!(notice.contains("other.example:3128"), "{notice}");
+
+    // The same when the server asks something and the dialog is filled in.
+    let question = Challenge { text: "code".into(), echo: false };
+    let _ = link.tx.send(ToLink::Ask { profile: replaced, question });
+    loop {
+        if let ToUi::AskCredentials { known, notice, .. } = link.next().await {
+            assert!(known.password.0.is_empty() && notice.is_some());
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_password_saved_without_a_destination_is_asked_for_again() {
+    let (mut link, listener) = Link::start();
+    let a = leads_to("link-unrecorded", "server", None);
+    let credentials = Credentials { username: "me".into(), password: Secret("p".into()), ..Default::default() };
+    // As an earlier version saved it.
+    keychain::save_unrecorded(&a.id, &credentials).await.unwrap();
+    let _service = Service::accept(&listener, vec![a.clone()]).await;
+    let (known, notice) = asked(&mut link, &a).await;
+    assert_eq!((known.username.as_str(), known.password.0.as_str()), ("me", ""));
+    assert!(notice.contains("server.example:1194"), "{notice}");
 }

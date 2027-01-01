@@ -3,15 +3,14 @@ use crate::device::{Device, Options};
 use anyhow::{Context, Result, anyhow};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{Mutex, PoisonError},
 };
 use vpnsuite_backend::Severity;
 use vpnsuite_backend::{BackendEvent, EventSink, Progress, Stats, TunnelSession};
@@ -45,21 +44,48 @@ pub struct WireGuard {
 struct Shared {
     events: EventSink,
     ended: AtomicBool,
+    /// Held while the session changes anything; see [`Shared::touch`].
+    changing: Mutex<()>,
     #[cfg(unix)]
     helper: Mutex<Option<Child>>,
 }
 
+/// How long the end waits for a change of the device that is under way. One
+/// that hangs must not hang the daemon, which kills the session for that.
+const STUCK: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5000 });
+
 impl Shared {
     /// Report the end once, whoever notices it first.
     fn end(&self, reason: Option<String>) {
+        // First, so that a change that waits for the helper returns.
+        self.kill_helper();
+        // From here on no change begins.
+        let first = !self.ended.swap(true, Ordering::SeqCst);
+        let give_up = Instant::now() + STUCK;
+        while matches!(self.changing.try_lock(), Err(TryLockError::WouldBlock)) && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.kill_helper(); // one that was started in the meantime
+        if first {
+            (self.events)(BackendEvent::Exit(reason));
+        }
+    }
+
+    fn kill_helper(&self) {
         #[cfg(unix)]
         if let Some(mut helper) = self.helper.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let _ = helper.kill();
             let _ = helper.wait();
         }
-        if !self.ended.swap(true, Ordering::SeqCst) {
-            (self.events)(BackendEvent::Exit(reason));
-        }
+    }
+
+    /// Change the device, unless the session has ended. The thread may have
+    /// been stuck while it was killed, and the interface of that name may be
+    /// the next session's by now. No change begins once the session has ended,
+    /// and the end is reported after the one under way, unless that one hangs.
+    fn touch<T>(&self, change: impl FnOnce() -> T) -> Result<T, Stopped> {
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.ended.load(Ordering::SeqCst) { Err(Stopped) } else { Ok(change()) }
     }
 
     fn emit(&self, event: BackendEvent) {
@@ -75,6 +101,7 @@ impl WireGuard {
         let shared = Arc::new(Shared {
             events,
             ended: AtomicBool::new(false),
+            changing: Mutex::new(()),
             #[cfg(unix)]
             helper: Mutex::new(None),
         });
@@ -245,7 +272,7 @@ impl Session {
 
         self.progress(Progress::SettingUp);
         let device = self.create_device()?;
-        device.configure(&self.config).context("cannot configure WireGuard")?;
+        self.shared.touch(|| device.configure(&self.config))?.context("cannot configure WireGuard")?;
         self.device = Some(device);
         self.recreate_peers()?;
         let tunnel = self.config.tunnel(&self.options.dev);
@@ -255,7 +282,7 @@ impl Session {
         }
 
         if let Some(device) = &self.device {
-            device.start(&self.config, &self.addresses)?;
+            self.shared.touch(|| device.start(&self.config, &self.addresses))??;
         }
 
         self.progress(Progress::Securing);
@@ -288,7 +315,8 @@ impl Session {
             link = match link {
                 Link::Dormant => Link::Dormant,
                 Link::Waiting(_) if stats.last_handshake_secs.is_some() => {
-                    self.device.as_ref().context(NO_DEVICE)?.set_keepalive(&self.config)?;
+                    let device = self.device.as_ref().context(NO_DEVICE)?;
+                    self.shared.touch(|| device.set_keepalive(&self.config))??;
                     if !announced {
                         announced = true;
                         let cipher = Some("ChaCha20-Poly1305".to_owned());
@@ -362,7 +390,12 @@ impl Session {
         let endpoints: Vec<([u8; 32], Endpoint)> =
             self.config.peers.iter().filter_map(|p| Some((p.public_key, p.endpoint.clone()?))).collect();
         for (peer, endpoint) in endpoints {
-            let found = match self.look_up(&endpoint)? {
+            let answer = self.look_up(&endpoint)?;
+            // The system's lookup can outlast a kill.
+            if self.shared.ended.load(Ordering::SeqCst) {
+                return Err(Stopped);
+            }
+            let found = match answer {
                 Ok(addresses) => addresses,
                 Err(e) => {
                     self.log(Severity::Warning, format!("Cannot look up {}: {e}", endpoint.host));
@@ -395,19 +428,23 @@ impl Session {
         }
         self.log(Severity::Info, "Using WireGuard in user space");
         let socket = PathBuf::from("/var/run/wireguard").join(format!("{}.sock", self.options.dev));
-        let _ = std::fs::remove_file(&socket); // left by a crash
+        self.shared.touch(|| std::fs::remove_file(&socket).ok())?; // left by a crash
         let program = &self.options.helper;
-        let helper = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .arg(&self.options.dev)
             .arg(self.options.account.uid.to_string())
             .arg(self.options.account.gid.to_string())
             .args(crate::device::privileged_port(&self.config).map(|port| port.to_string()))
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()
-            .with_context(|| format!("cannot start {}", program.display()))?;
-        let pid = helper.id();
-        *self.shared.helper.lock().unwrap_or_else(PoisonError::into_inner) = Some(helper);
+            .stdout(Stdio::null());
+        let pid = self.shared.touch(|| -> std::io::Result<u32> {
+            let helper = command.spawn()?;
+            let pid = helper.id();
+            *self.shared.helper.lock().unwrap_or_else(PoisonError::into_inner) = Some(helper);
+            Ok(pid)
+        })?;
+        let pid = pid.with_context(|| format!("cannot start {}", program.display()))?;
         if let Some(process) = ProcessRef::of(pid) {
             self.shared.emit(BackendEvent::Process(process));
         }
@@ -426,7 +463,7 @@ impl Session {
     /// The adapter exists for as long as the returned value.
     #[cfg(windows)]
     fn create_device(&mut self) -> Result<Device, End> {
-        Ok(Device::create(&self.options)?)
+        Ok(self.shared.touch(|| Device::create(&self.options))??)
     }
 
     /// Recreated peers count from zero.
@@ -436,15 +473,19 @@ impl Session {
     }
 
     /// Forget all sessions and shake hands again.
-    fn recreate_peers(&mut self) -> Result<()> {
+    fn recreate_peers(&mut self) -> Result<(), End> {
         self.count_and_reset();
-        let device = self.device.as_ref().context(NO_DEVICE)?;
-        device.recreate_peers(&self.config, &self.addresses)
+        self.shared.touch(|| {
+            let device = self.device.as_ref().context(NO_DEVICE)?;
+            device.recreate_peers(&self.config, &self.addresses)
+        })??;
+        Ok(())
     }
 
-    fn remove_peers(&mut self) -> Result<()> {
+    fn remove_peers(&mut self) -> Result<(), End> {
         self.count_and_reset();
-        self.device.as_ref().context(NO_DEVICE)?.remove_peers()
+        self.shared.touch(|| self.device.as_ref().context(NO_DEVICE)?.remove_peers())??;
+        Ok(())
     }
 
     fn poll(&mut self) -> Result<Stats> {
@@ -483,5 +524,81 @@ mod tests {
             assert!(found.iter().all(|a| a.ip().is_loopback() && a.port() == 5) && !found.is_empty());
         }
         assert!(addresses(Some(Vec::new()), "nowhere.invalid", 5).is_err());
+    }
+
+    #[cfg(unix)]
+    fn session(config: Config) -> Session {
+        let account = vpnsuite_backend::Account { uid: 990, gid: 990 };
+        let options = Options { driver: Driver::Auto, helper: "wg-userspace".into(), dev: "tun".into(), account };
+        let events: EventSink = Arc::new(|_| {});
+        let shared = Arc::new(Shared {
+            events,
+            ended: AtomicBool::new(false),
+            changing: Mutex::new(()),
+            helper: Mutex::new(None),
+        });
+        Session {
+            config,
+            options,
+            device: None,
+            inbox: channel().1,
+            shared,
+            next_id: 1,
+            pending: VecDeque::new(),
+            addresses: HashMap::new(),
+            earlier: (0, 0),
+            current: (0, 0),
+        }
+    }
+
+    /// A session that was killed while its thread was busy, as that thread sees
+    /// it: the daemon has been told of the end, and may have begun another.
+    #[cfg(unix)]
+    fn killed() -> Session {
+        // Keys of all ones and all twos: 32 bytes each.
+        let (one, two) = (format!("{}E=", "AQEB".repeat(10) + "AQ"), format!("{}I=", "AgIC".repeat(10) + "Ag"));
+        let text = format!(
+            "[Interface]\nPrivateKey = {one}\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = {two}\n\
+             AllowedIPs = 10.0.0.0/24\nEndpoint = 192.0.2.1:51820\n"
+        );
+        let mut session = session(Config::parse(&text).unwrap().0);
+        for peer in &session.config.peers {
+            session.addresses.insert(peer.public_key, "192.0.2.1:51820".parse().unwrap());
+        }
+        session.shared.end(None);
+        session
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_change_that_hangs_does_not_hang_the_end() {
+        let shared = session(killed().config.clone()).shared;
+        let (begun, wait) = (channel(), channel::<()>());
+        let busy = shared.clone();
+        let change = std::thread::spawn(move || {
+            busy.touch(|| {
+                begun.0.send(()).unwrap();
+                // Released only after the end, or by the test giving up.
+                wait.1.recv_timeout(Duration::from_secs(30)).is_ok()
+            })
+        });
+        begun.1.recv().unwrap();
+        shared.end(None);
+        wait.0.send(()).unwrap();
+        assert!(matches!(change.join().unwrap(), Ok(true)), "the end waited for the change");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_killed_session_does_not_go_on_after_a_lookup() {
+        assert!(killed().resolve(true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_killed_session_leaves_the_device_alone() {
+        // Without a device, an attempt to write to one is an error of its own.
+        assert!(matches!(killed().recreate_peers(), Err(End::Stopped)));
+        assert!(matches!(killed().remove_peers(), Err(End::Stopped)));
     }
 }

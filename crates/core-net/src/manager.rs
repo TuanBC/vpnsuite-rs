@@ -52,6 +52,20 @@ const MAX_LOCAL_ROUTED: usize = 32;
 /// addresses, multicast and broadcast.
 const LINK: [&str; 5] = ["169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32", "fe80::/10", "ff00::/8"];
 
+/// See [`NetManager::access`].
+pub struct Access {
+    helper: Helper,
+    ports: Vec<(u16, bool)>,
+    local: bool,
+}
+
+impl Access {
+    /// Whether the local network was reachable.
+    pub fn allows_local(&self) -> bool {
+        self.local
+    }
+}
+
 pub struct NetManager<B: Backend> {
     backend: B,
     journal: Journal,
@@ -64,6 +78,8 @@ pub struct NetManager<B: Backend> {
     installed: Option<Firewall>,
     /// At the last look there was no way to any server.
     offline: bool,
+    /// The network moved, and the caller has not been told yet.
+    moved: bool,
     /// The name servers in use before the tunnel changed them.
     resolvers: Vec<IpAddr>,
     /// The search domains of that time.
@@ -89,6 +105,7 @@ impl<B: Backend> NetManager<B> {
             installed: None,
             resolvers: Vec::new(),
             offline: false,
+            moved: false,
             search: Vec::new(),
             lookups: Vec::new(),
             asked_only: HashSet::new(),
@@ -109,6 +126,21 @@ impl<B: Backend> NetManager<B> {
     /// applies from the next change to routes or filter.
     pub fn set_local_access(&mut self, allow: bool) {
         self.allow_local = allow;
+    }
+
+    /// What was last set with [`Self::set_server_access`] and
+    /// [`Self::set_local_access`], to go back to if a new session does not start.
+    pub fn access(&self) -> Access {
+        Access { helper: self.helper.clone(), ports: self.ports.clone(), local: self.allow_local }
+    }
+
+    pub fn restore_access(&mut self, access: Access) {
+        (self.helper, self.ports, self.allow_local) = (access.helper, access.ports, access.local);
+    }
+
+    /// Whether some server still has its way past the tunnel.
+    pub fn has_pins(&self) -> bool {
+        !self.journal.entries.pins.is_empty()
     }
 
     /// The networks on local links to refuse; none if they are allowed.
@@ -141,6 +173,16 @@ impl<B: Backend> NetManager<B> {
         Ok(nets)
     }
 
+    /// Those of `links` where a route that refuses a router is not kept. Where
+    /// the local network is allowed, only private ones: public addresses that a
+    /// link claims stay refused.
+    fn yielding(&self, mut links: Vec<IpNet>) -> Vec<IpNet> {
+        if self.allow_local {
+            links.retain(is_local);
+        }
+        links
+    }
+
     /// The routers that other routes go through. They must keep a route that
     /// leads to them, or the system rejects those routes.
     fn next_hops(&self) -> Result<Vec<IpAddr>> {
@@ -159,11 +201,11 @@ impl<B: Backend> NetManager<B> {
     fn open_next_hops(&mut self) -> Result<()> {
         // Also where the local network is allowed: the VPN's name servers and
         // subnet may have routes in it, which a router of another network now
-        // needs out of the way. Only private ones; refused public ones stay.
-        let mut local = self.link_nets()?;
-        if self.allow_local {
-            local.retain(is_local);
-        }
+        // needs out of the way.
+        let links = self.link_nets();
+        // Refusing them needs to know them; allowing them does not.
+        let links = if self.allow_local { links.unwrap_or_default() } else { links? };
+        let local = self.yielding(links);
         if local.is_empty() {
             return Ok(());
         }
@@ -309,6 +351,8 @@ impl<B: Backend> NetManager<B> {
             self.backend.kill(&engine).context("cannot stop the previous VPN process")?;
         }
         self.journal.entries.engine = None;
+        // A move that was still due concerned the session that is gone.
+        self.moved = false;
         let mut errors = Vec::new();
         self.remove_interface(&mut errors);
         self.finish(errors)?;
@@ -611,7 +655,6 @@ impl<B: Backend> NetManager<B> {
         let local = if self.allow_local { &[][..] } else { &links[..] };
         let hops = if links.is_empty() { Vec::new() } else { self.next_hops()? };
         let subnets = config.addresses.iter().filter(|a| a.prefix_len() < a.max_prefix_len());
-        let in_local = |dest: &IpNet| local.iter().any(|net| net.contains(dest));
         // The VPN's name servers where the local network has the same addresses,
         // whether it is allowed or not: a system without a resolver per link
         // would ask the local network for them, which a full tunnel refuses.
@@ -702,10 +745,13 @@ impl<B: Backend> NetManager<B> {
         // tunnel disappears for any reason, the system falls back to that one and
         // not to the normal network. They go in first.
         let guarded = |r: &&Route| matches!(&r.target, Target::Dev { dev, .. } if *dev == config.dev);
-        // Except over a router in a refused local network: `open_next_hops` takes
-        // such a route away again at every look. The filter refuses it there.
+        // Except over a router on the local link: `open_next_hops` takes such a
+        // route away again at every look. Where that network is refused, the
+        // filter refuses the router's addresses all the same.
+        let yielding = self.yielding(links.clone());
         let leads_home = |r: &&Route| {
-            !((in_local(&r.dest) || taken.contains(&r.dest)) && hops.iter().any(|hop| r.dest.contains(hop)))
+            let yields = yielding.iter().any(|net| net.contains(&r.dest)) || taken.contains(&r.dest);
+            !(yields && hops.iter().any(|hop| r.dest.contains(hop)))
         };
         let guards = unique.iter().filter(guarded).filter(leads_home);
         let guards = guards.map(|r| Route { dest: r.dest, target: Target::Unreachable });
@@ -781,6 +827,7 @@ impl<B: Backend> NetManager<B> {
         let pins = std::mem::take(&mut self.journal.entries.pins);
         self.journal.entries.pins = self.delete_all(pins, &mut errors);
         self.offline = false;
+        self.moved = false;
         self.journal.entries.engine = None;
         self.finish(errors)
     }
@@ -804,8 +851,10 @@ impl<B: Backend> NetManager<B> {
     }
 
     /// Notice Wi-Fi/LAN switches and repair what the system removed.
+    ///
+    /// A move that is noticed stays due until it has been returned, also if
+    /// applying the tunnel again fails now.
     pub fn check_network(&mut self) -> Result<NetworkChange> {
-        let mut change = NetworkChange::None;
         let (mut pins, mut unreachable) = (0, 0);
         self.open_next_hops()?;
         for pin in self.journal.entries.pins.clone() {
@@ -817,11 +866,10 @@ impl<B: Backend> NetManager<B> {
                 continue; // keep holding traffic until a network returns
             };
             let present = routes.iter().any(|r| r.ours && r.dest == pin.dest);
+            // Before the journal takes the new route, after which it is not news.
+            self.moved |= now != pin;
             if now != pin || !present {
                 self.put_pin(now.clone())?;
-            }
-            if now != pin {
-                change = NetworkChange::Moved;
             }
         }
         // Another network can look just like the one before, with the same
@@ -831,17 +879,23 @@ impl<B: Backend> NetManager<B> {
         if pins > 0 && unreachable == pins {
             self.offline = true;
         } else if std::mem::take(&mut self.offline) {
-            change = NetworkChange::Moved;
+            self.moved = true;
         }
         if let Some(config) = self.active.clone() {
             let dns_lost = self.journal.entries.dns.as_ref().is_some_and(|b| !self.backend.dns_intact(b));
-            if change == NetworkChange::Moved || dns_lost || !self.routes_present()? || self.plan_changed(&config)? {
-                self.try_activate(&config)?;
+            if self.moved || dns_lost || !self.routes_present()? || self.plan_changed(&config)? {
+                if let Err(error) = self.try_activate(&config) {
+                    // The filter is not to wait for the rest to work again.
+                    return Err(match self.sync_firewall() {
+                        Ok(()) => error,
+                        Err(e) => error.context(format!("{e:#}")),
+                    });
+                }
             } else {
                 self.sync_firewall()?;
             }
         }
-        Ok(change)
+        Ok(if std::mem::take(&mut self.moved) { NetworkChange::Moved } else { NetworkChange::None })
     }
 
     /// Whether the network now calls for other routes, as when an interface with
@@ -1373,6 +1427,26 @@ mod tests {
         assert!(!ours.iter().any(|r| r.starts_with("10.0.0.") && r != "10.0.0.1/32 tun"), "the rest stays: {ours:?}");
         m.teardown().unwrap();
         assert!(s.ours().is_empty());
+    }
+
+    #[test]
+    fn a_route_over_the_router_of_an_allowed_local_network_is_not_undone_at_every_look() {
+        let s = Setup::new();
+        {
+            let mut w = s.fake.0.lock().unwrap();
+            w.routes.push(KernelRoute { gateway: None, ..kernel("10.0.0.0/24", "eth0", "10.0.0.1", 0) });
+            w.routes.push(kernel("0.0.0.0/0", "eth0", "10.0.0.1", 100));
+        }
+        let mut m = s.manager();
+        m.protect(ip("5.5.5.5")).unwrap();
+        let mut config = full();
+        // The VPN's side has the same network as the local one.
+        config.routes.push("10.0.0.0/24".parse().unwrap());
+        m.activate(&config).unwrap();
+        // What `open_next_hops` takes away must not be in the plan.
+        let wanted = m.plan(&config).unwrap();
+        m.open_next_hops().unwrap();
+        assert!(!m.plan_changed(&config).unwrap(), "{wanted:?}\n{:?}", s.ours());
     }
 
     #[test]
