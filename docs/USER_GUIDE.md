@@ -132,7 +132,8 @@ first. The saved sign-in is then used with the server that the new file names, s
 when importing.
 
 **WireGuard:** the server's owner needs this computer's public key. `vpnctl profiles` shows it, and so do the profile's
-**Settings** in the app.
+**Settings** in the app, where **Copy the public key**
+puts it on the clipboard.
 
 ### Settings of a profile
 

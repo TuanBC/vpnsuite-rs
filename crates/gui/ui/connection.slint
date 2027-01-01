@@ -322,7 +322,7 @@ component ProfileCard inherits Card {
             ActionButton {
                 text: "Replace from file";
                 height: 34px;
-                clicked => { root.mode = 0; AppState.replace(root.profile); }
+                clicked => { root.close(); AppState.replace(root.profile); }
             }
             ActionButton {
                 text: "Rename";

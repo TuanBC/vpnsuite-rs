@@ -585,7 +585,12 @@ impl Ui {
             // The question is shown instead of an error.
             _ if status.challenge.is_some() => {}
             (Some(error), Some(profile)) if ended && status.auth_failed => {
-                let known = Credentials { username: state.get_username().into(), ..Default::default() };
+                // The names stay; only what is secret is typed again.
+                let known = Credentials {
+                    username: state.get_username().into(),
+                    proxy_username: state.get_proxy_username().into(),
+                    ..Default::default()
+                };
                 let question = profile.static_challenge.clone();
                 self.ask(&profile, known, error, Asking::SignIn, question);
             }
