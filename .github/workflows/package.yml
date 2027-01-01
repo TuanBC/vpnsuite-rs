@@ -86,11 +86,14 @@ jobs:
         with:
           cache-on-failure: true # the libraries are fine even if our code is not
       # An engine built earlier from the same sources with the same tools. No
-      # restore-keys: anything else is built again.
+      # restore-keys: anything else is built again. This file is in the keys of all
+      # engines, because how they are built is partly spelled out here.
       - name: Name the tools that build the engine
         id: tools
         if: inputs.cache
-        run: echo "id=$(scripts/engine-toolchain.sh linux)" >>"$GITHUB_OUTPUT"
+        run: |
+          id="$(scripts/engine-toolchain.sh linux)" # on its own, so that a failure stops the step
+          echo "id=$id" >>"$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: engine
         if: inputs.cache
@@ -98,7 +101,7 @@ jobs:
           path: |
             engine/build/engine/ovpn3-engine
             engine/build/engine/compile_commands.json
-          key: engine-linux-${{ steps.tools.outputs.id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/cpp/**', 'scripts/fetch-openvpn3-core.sh', 'scripts/package.sh') }}
+          key: engine-linux-${{ steps.tools.outputs.id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/cpp/**', 'scripts/fetch-openvpn3-core.sh', 'scripts/package.sh', 'scripts/security-scan.sh', '.github/workflows/package.yml') }}
       - name: Build the package
         run: |
           scripts/fetch-openvpn3-core.sh
@@ -188,19 +191,21 @@ jobs:
       - name: Name the tools that build the engine
         id: tools
         if: inputs.cache
-        run: echo "id=$(scripts/engine-toolchain.sh mingw)" >>"$GITHUB_OUTPUT"
+        run: |
+          id="$(scripts/engine-toolchain.sh mingw)" # on its own, so that a failure stops the step
+          echo "id=$id" >>"$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: engine
         if: inputs.cache
         with:
           path: engine/build/windows/ovpn3-engine.exe
-          key: engine-mingw-${{ steps.tools.outputs.id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/cpp/**', 'engine/cmake/mingw-w64.cmake', 'scripts/fetch-openvpn3-core.sh', 'scripts/build-engine-windows.sh') }}
+          key: engine-mingw-${{ steps.tools.outputs.id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/cpp/**', 'engine/cmake/mingw-w64.cmake', 'scripts/fetch-openvpn3-core.sh', 'scripts/build-engine-windows.sh', '.github/workflows/package.yml') }}
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: libraries
         if: inputs.cache && steps.engine.outputs.cache-hit != 'true'
         with:
           path: engine/third_party/windows
-          key: mingw-${{ hashFiles('scripts/build-engine-windows.sh', 'scripts/fetch-openvpn3-core.sh', 'engine/cmake/mingw-w64.cmake') }}
+          key: mingw-${{ steps.tools.outputs.id }}-${{ hashFiles('scripts/build-engine-windows.sh', 'scripts/fetch-openvpn3-core.sh', 'engine/cmake/mingw-w64.cmake') }}
       - name: Build the engine with MinGW
         if: steps.engine.outputs.cache-hit != 'true'
         run: |
@@ -276,11 +281,13 @@ jobs:
         with:
           cache-on-failure: true # the libraries are fine even if our code is not
       # The engine, and what its libraries say about themselves for the notices and
-      # the bill of materials. package.yml is in the key: the build is spelled out here.
+      # the bill of materials.
       - name: Name the tools that build the engine
         id: tools
         if: inputs.cache
-        run: echo "id=$(scripts/engine-toolchain.sh msvc)" >>"$GITHUB_OUTPUT"
+        run: |
+          id="$(scripts/engine-toolchain.sh msvc)" # on its own, so that a failure stops the step
+          echo "id=$id" >>"$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: engine
         if: inputs.cache
