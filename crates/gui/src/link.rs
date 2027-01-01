@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
+use vpnsuite_fetch::Downloaded;
 use vpnsuite_protocol::profile::inline_external_files;
 use vpnsuite_protocol::transport::{self, Client};
 use vpnsuite_protocol::{
@@ -49,6 +50,12 @@ pub enum ToLink {
     },
     /// Import files; with none, let the user choose.
     Import(Vec<PathBuf>),
+    /// Download a profile from an `https` address, to be looked at.
+    Download {
+        /// Tells the answers apart: one that is no longer wanted is dropped.
+        number: u32,
+        url: String,
+    },
     /// Ask for a file to take this profile's configuration from.
     Replace(String),
     Replacement {
@@ -100,6 +107,8 @@ pub enum ToUi {
         notice: Option<String>,
     },
     Leak(Result<LeakReport, String>),
+    /// The answer to [`ToLink::Download`].
+    Downloaded(u32, Result<Box<Downloaded>, String>),
     /// The answer to [`ToLink::SetOptions`].
     OptionsSaved(Result<(), String>),
     /// Whether the desktop shows tray icons.
@@ -211,6 +220,8 @@ async fn run(
                     None => return,
                     Some(ToLink::Retry) => break,
                     Some(ToLink::ExportLogs(text)) => export(text, deliver.clone()),
+                    // Needs no service.
+                    Some(ToLink::Download { number, url }) => download(number, url, deliver.clone()),
                     Some(ToLink::SaveDiagnostics) => diagnostics(deliver.clone()),
                     Some(ToLink::Notify(note)) => notify(note),
                     // Given on the command line, or to a second copy.
@@ -469,6 +480,7 @@ async fn session(
                         });
                     }
                     ToLink::Import(files) => import(files, tx.clone(), deliver.clone()),
+                    ToLink::Download { number, url } => download(number, url, deliver.clone()),
                     ToLink::Replace(profile_id) => replace(profile_id, tx.clone(), deliver.clone()),
                     ToLink::Replacement { profile_id, config } => {
                         let command = Command::ReplaceProfile { profile_id, config };
@@ -489,6 +501,9 @@ async fn session(
     }
 }
 
+const OLDER_SERVICE: &str = "Not saved: the running VPN service is older than this program and does not know one of \
+    these settings. Restart the service or the computer.";
+
 async fn answered(
     state: &mut Session,
     client: &mut Client,
@@ -505,6 +520,11 @@ async fn answered(
             if state.replacing == Some(id) {
                 state.replacing = None;
                 deliver(ToUi::Message(Kind::Error, capitalize(&e)));
+            } else if id == 0 && state.options.is_some() {
+                // The service could not read the request, as an older one
+                // cannot read a setting that it does not know.
+                state.options = None;
+                deliver(ToUi::OptionsSaved(Err(OLDER_SERVICE.into())));
             } else if state.options == Some(id) {
                 state.options = None;
                 deliver(ToUi::OptionsSaved(Err(capitalize(&e))));
@@ -595,6 +615,16 @@ pub fn moved_notice(profile: &ProfileInfo) -> String {
     }
     text.push_str(" Check this before you sign in.");
     text
+}
+
+fn download(number: u32, url: String, deliver: Deliver) {
+    tokio::spawn(async move {
+        let result = match tokio::task::spawn_blocking(move || vpnsuite_fetch::download(&url)).await {
+            Ok(result) => result.map(Box::new).map_err(|e| capitalize(&e.to_string())),
+            Err(_) => Err("The download failed".into()),
+        };
+        deliver(ToUi::Downloaded(number, result));
+    });
 }
 
 fn replace(profile_id: String, tx: Sender, deliver: Deliver) {

@@ -11,6 +11,9 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   in. Graphical program `vpn-gui` and command line `vpnctl`.
 - The app's window can be used at its smallest size: it scrolls where the content is longer, and Rename, Delete and
   the sign-in work from the keyboard. Looked at on a virtual X display on Linux only.
+- Import a profile from an `https://` address, in the app (**Import from a link**) and with `vpnctl import URL`. The
+  app or `vpnctl` downloads it, never the service; the host that sent it and the VPN servers are shown before it is saved.
+  Tested against a test server on Linux; on Windows it is built only.
 - One-time codes: asked for by the profile (`static-challenge`), or by the server while signing in. `vpnctl respond`
   answers a waiting server. Checked by hand on Linux only.
 - Sign-in with a browser (`WEB_AUTH`, `OPEN_URL`, pending authentication): the app shows the server's page and opens it
@@ -18,6 +21,10 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   not with a real identity provider; on Windows it is built only.
 - Settings per profile, in the app (**…** → **Settings**) and with `vpnctl options`: own DNS servers and MTU; for OpenVPN also UDP or
   TCP, one of the profile's servers, TLS 1.3 or newer, an HTTP proxy, and not giving up a first connection.
+- Lists of networks per profile, in the app's settings of a profile and with `vpnctl options --outside` or `--only`:
+  keep networks outside the VPN, or send only these through it. IPv4 and IPv6, held by routes and the packet filter,
+  with warnings where the profile is offered and in the status. Tested on Linux with OpenVPN; not with WireGuard, and
+  on Windows it is built only.
 - A setting per profile to block the local network while connected (`vpnctl options NAME --local-network block`).
   DHCP and IPv6 neighbor discovery keep working; by default the local network stays reachable, as before. The VPN's
   own subnet and name servers are reached through the tunnel, also where the local network has the same addresses.

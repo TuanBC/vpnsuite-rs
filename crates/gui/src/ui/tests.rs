@@ -1,6 +1,7 @@
 use super::*;
 use crate::settings::Settings;
 use i_slint_backend_testing::ElementHandle;
+use slint::Model;
 use slint::platform::{Key, WindowEvent};
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -736,4 +737,87 @@ fn a_new_message_is_scrolled_into_view() {
     update(ToUi::Message(Kind::Error, "something failed".into()));
     settle();
     assert!(in_reach(&window, "Dismiss"));
+}
+
+#[test]
+fn a_profile_from_a_link_is_saved_only_after_it_was_shown() {
+    let (window, mut rx) = lab(Settings::default());
+    window.window().set_size(slint::LogicalSize::new(400., 2000.));
+    snapshot(vec![], Status::default());
+    let state = window.global::<AppState>();
+    state.set_service_available(true);
+    settle();
+    sent(&mut rx);
+    assert!(labelled(&window, "Import from a link"));
+    let downloaded = || {
+        Box::new(vpnsuite_fetch::Downloaded {
+            from: "files.example".into(),
+            servers: vec!["vpn.example:1194".into()],
+            weaknesses: vec![],
+            name: "office".into(),
+            config: vpnsuite_protocol::Secret("remote vpn.example".into()),
+        })
+    };
+    state.invoke_open_link();
+    state.set_link_url("https://files.example/office.ovpn".into());
+    state.invoke_download_link();
+    let requests = sent(&mut rx);
+    let [ToLink::Download { number, url }] = &requests[..] else { panic!("no download") };
+    assert_eq!(url, "https://files.example/office.ovpn");
+
+    // The answer to a download that was given up is dropped.
+    state.invoke_close_link();
+    update(ToUi::Downloaded(*number, Ok(downloaded())));
+    state.invoke_import_link();
+    assert!(!state.get_linking() && state.get_link_found().is_empty() && sent(&mut rx).is_empty());
+
+    state.invoke_open_link();
+    state.set_link_url("https://files.example/office.ovpn".into());
+    state.invoke_download_link();
+    let requests = sent(&mut rx);
+    let [ToLink::Download { number, .. }] = &requests[..] else { panic!("no download") };
+    update(ToUi::Downloaded(*number, Ok(downloaded())));
+    settle();
+    assert!(state.get_link_found().contains("vpn.example:1194") && labelled(&window, "Import"));
+    assert!(sent(&mut rx).is_empty(), "nothing is saved yet");
+    state.invoke_import_link();
+    let requests = sent(&mut rx);
+    assert!(matches!(&requests[..], [ToLink::Command(Command::ImportProfile { name, .. })] if name == "office"));
+    assert!(!state.get_linking());
+}
+
+#[test]
+fn listed_networks_are_entered_checked_and_warned_about() {
+    let (window, mut rx) = lab(Settings::default());
+    window.window().set_size(slint::LogicalSize::new(400., 2000.));
+    let state = window.global::<AppState>();
+    snapshot(vec![profile("a", "work", false)], Status::default());
+    settle();
+    sent(&mut rx);
+    state.invoke_edit_options("a".into());
+    settle();
+    assert!(labelled(&window, "Networks outside the VPN") && labelled(&window, "Only these networks in the VPN"));
+
+    for (outside, only) in [("printer", ""), ("0.0.0.0/0", ""), ("10.0.0.0/8", "192.168.0.0/16"), ("", "::/0")] {
+        state.set_option_outside(outside.into());
+        state.set_option_only(only.into());
+        state.invoke_save_options();
+        assert!(!state.get_option_error().is_empty() && sent(&mut rx).is_empty(), "{outside} {only}");
+    }
+    state.set_option_only("".into());
+    state.set_option_outside("192.0.2.7, 2001:db8::/32".into());
+    state.invoke_save_options();
+    let requests = sent(&mut rx);
+    let [ToLink::SetOptions { options, .. }] = &requests[..] else { panic!("not sent") };
+    let listed: Vec<_> = options.outside_vpn.iter().map(ToString::to_string).collect();
+    assert_eq!(listed, ["192.0.2.7/32", "2001:db8::/32"]);
+
+    // Said wherever the profile is offered, and shown when editing again.
+    let mut a = profile("a", "work", false);
+    a.options = options.clone();
+    update(ToUi::Event(Event::Profiles(vec![a])));
+    update(ToUi::OptionsSaved(Ok(())));
+    assert!(state.get_profiles().row_data(0).unwrap().weakness.contains("outside this VPN"));
+    state.invoke_edit_options("a".into());
+    assert_eq!(state.get_option_outside(), "192.0.2.7/32, 2001:db8::/32");
 }

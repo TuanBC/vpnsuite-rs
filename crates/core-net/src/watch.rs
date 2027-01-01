@@ -160,6 +160,32 @@ mod linux {
             assert!(drain_files(&inotify, &names));
         }
 
+        /// Listening needs no privilege, and neither does replacing the file.
+        #[test]
+        fn a_watcher_calls_back_when_resolv_conf_is_replaced() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("resolv.conf");
+            std::fs::write(&path, "nameserver 10.0.0.1\n").unwrap();
+            let (tx, rx) = mpsc::channel();
+            watch(&path, move || {
+                let _ = tx.send(());
+            })
+            .unwrap();
+            // The system may announce changes of its own, before and after.
+            while rx.try_recv().is_ok() {}
+            std::fs::write(dir.path().join("new"), "nameserver 10.0.0.2\n").unwrap();
+            std::fs::rename(dir.path().join("new"), &path).unwrap();
+            rx.recv_timeout(SOON).expect("the replaced file was not noticed");
+        }
+
+        #[test]
+        fn a_missing_directory_leaves_only_the_routes_watched() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("gone").join("resolv.conf");
+            assert!(file_watch(&path).is_err());
+            watch(&path, || {}).unwrap();
+        }
+
         /// Changes addresses, so only in a network namespace of its own:
         /// `unshare -n cargo test -p vpnsuite-core-net -- --ignored`
         #[test]

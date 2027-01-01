@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use vpnsuite_protocol::crash;
+use vpnsuite_protocol::options::{IpNet, parse_network};
 use vpnsuite_protocol::profile::inline_external_files;
 use vpnsuite_protocol::time::{human_duration, iso8601};
 use vpnsuite_protocol::transport::{self, Client};
@@ -32,12 +33,18 @@ enum Action {
     Status,
     /// List imported profiles
     Profiles,
-    /// Import an .ovpn or WireGuard .conf file, including the files it refers to
+    /// Import an .ovpn or WireGuard .conf file, including the files it refers
+    /// to, or download one from an https:// address
     Import {
+        /// A file, or an https:// address. One that is downloaded must have its
+        /// keys and certificates inside it
         file: PathBuf,
         /// Defaults to the file name
         #[arg(long)]
         name: Option<String>,
+        /// Do not ask before saving a downloaded profile
+        #[arg(long, short)]
+        yes: bool,
     },
     /// Take a profile's configuration from another file. Its name, settings and
     /// the sign-in that the app saved stay
@@ -179,6 +186,26 @@ struct Changes {
     /// DHCP and IPv6 neighbor discovery work either way
     #[arg(long, value_name = "allow|block", value_parser = parse_local)]
     local_network: Option<Local>,
+    /// Keep these networks outside the VPN, unprotected: addresses such as
+    /// 192.0.2.0/24 or 2001:db8::/32, separated by commas, or "none"
+    #[arg(long, value_name = "NETWORKS", value_delimiter = ',', value_parser = parse_listed)]
+    outside: Vec<Listed>,
+    /// Send only these networks through the VPN; everything else stays
+    /// outside, unprotected. As for --outside, or "none"
+    #[arg(long, value_name = "NETWORKS", value_delimiter = ',', value_parser = parse_listed)]
+    only: Vec<Listed>,
+}
+
+/// One entry of `--outside` or `--only`; `None` for "none".
+#[derive(Clone, Copy)]
+struct Listed(Option<IpNet>);
+
+fn parse_listed(text: &str) -> Result<Listed, String> {
+    if text.trim() == "none" {
+        return Ok(Listed(None));
+    }
+    let net = parse_network(text).ok_or_else(|| format!("\"{text}\" is not a network such as 192.0.2.0/24"))?;
+    Ok(Listed(Some(net)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -217,6 +244,14 @@ impl Changes {
         new.tls13 |= self.tls13;
         new.proxy_sign_in |= self.proxy_sign_in;
         new.keep_trying |= self.keep_trying;
+        // Given, a list takes the place of the old one.
+        let replace = |old: &mut Vec<IpNet>, given: Vec<Listed>| {
+            if !given.is_empty() {
+                *old = given.into_iter().filter_map(|listed| listed.0).collect();
+            }
+        };
+        replace(&mut new.outside_vpn, self.outside);
+        replace(&mut new.only_inside, self.only);
         if let Some(local) = self.local_network {
             new.block_local_network = local == Local::Block;
         }
@@ -244,6 +279,11 @@ fn print_options(o: &ProfileOptions) {
     show("Proxy sign-in", o.proxy_sign_in.then(|| "yes".into()));
     show("Retry", o.keep_trying.then(|| "keep trying".into()));
     show("Local net", o.block_local_network.then(|| "blocked".into()));
+    let nets = |list: &[IpNet]| {
+        (!list.is_empty()).then(|| list.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))
+    };
+    show("Outside VPN", nets(&o.outside_vpn));
+    show("Only in VPN", nets(&o.only_inside));
 }
 
 fn parse_duration(text: &str) -> Result<u64> {
@@ -287,6 +327,17 @@ async fn call(client: &mut Client, command: Command) -> Result<Reply> {
     }
 }
 
+/// The service could not read a request with a setting that it does not know.
+fn unread(error: anyhow::Error) -> anyhow::Error {
+    if error.to_string() != "malformed request" {
+        return error;
+    }
+    anyhow::anyhow!(
+        "not saved: the running VPN service is older than this program and does not know one of these settings; \
+         restart the service or the computer"
+    )
+}
+
 fn find<'a>(profiles: &'a [ProfileInfo], wanted: &str) -> Result<&'a ProfileInfo> {
     profiles
         .iter()
@@ -310,6 +361,42 @@ fn read_config(file: &std::path::Path) -> Result<String> {
         ProfileKind::OpenVpn => inline_external_files(&text, base)?,
         ProfileKind::WireGuard => text,
     })
+}
+
+/// Download a profile, show where it leads, and ask whether to keep it.
+/// Returns its name and text.
+async fn download(url: String, name: Option<String>, yes: bool) -> Result<(String, String)> {
+    let mut found = tokio::task::spawn_blocking(move || vpnsuite_fetch::download(&url)).await??;
+    let name = name.unwrap_or(std::mem::take(&mut found.name));
+    // On standard error, so that `--json` output stays as it is.
+    eprintln!("{}", describe_download(&found, &name));
+    if !yes && !confirmed()? {
+        bail!("not imported");
+    }
+    Ok((name, std::mem::take(&mut found.config.0)))
+}
+
+fn describe_download(found: &vpnsuite_fetch::Downloaded, name: &str) -> String {
+    let mut text = format!(
+        "Downloaded from: {}\nVPN server:      {}\nName:            {}",
+        found.from,
+        found.servers.join(", "),
+        printable(name)
+    );
+    if !found.weaknesses.is_empty() {
+        text += &format!("\nWeak security: this profile {}", found.weaknesses.join("; it "));
+    }
+    text
+}
+
+fn confirmed() -> Result<bool> {
+    if !std::io::stdin().is_terminal() {
+        bail!("not imported: add --yes to save a downloaded profile without being asked");
+    }
+    eprint!("Import it? [y/N] ");
+    std::io::stderr().flush()?;
+    let answer = read_line(&mut std::io::stdin().lock())?.unwrap_or_default();
+    Ok(matches!(answer.0.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
 /// One line without its end, or `None` at the end of the input.
@@ -667,9 +754,15 @@ async fn run(cli: Cli) -> Result<()> {
     let reply = match cli.action {
         Action::Status => call(&mut client, Command::Status).await?,
         Action::Profiles => call(&mut client, Command::ListProfiles).await?,
-        Action::Import { file, name } => {
-            let config = read_config(&file)?;
-            let name = name.or_else(|| Some(file.file_stem()?.to_string_lossy().into_owned())).unwrap_or_default();
+        Action::Import { file, name, yes } => {
+            let (name, config) = match file.to_str().filter(|f| vpnsuite_fetch::is_url(f)) {
+                Some(url) => download(url.to_owned(), name, yes).await?,
+                None => {
+                    let config = read_config(&file)?;
+                    let name = name.or_else(|| Some(file.file_stem()?.to_string_lossy().into_owned()));
+                    (name.unwrap_or_default(), config)
+                }
+            };
             call(&mut client, Command::ImportProfile { name, config }).await?
         }
         Action::Replace { profile, file } => {
@@ -691,7 +784,7 @@ async fn run(cli: Cli) -> Result<()> {
             match changes.apply(&profile.options) {
                 Some(options) => {
                     let profile_id = profile.id.clone();
-                    call(&mut client, Command::SetProfileOptions { profile_id, options }).await?
+                    call(&mut client, Command::SetProfileOptions { profile_id, options }).await.map_err(unread)?
                 }
                 None => {
                     if cli.json {

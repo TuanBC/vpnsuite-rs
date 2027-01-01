@@ -81,6 +81,10 @@ passes against an OpenVPN 2.6 server with a stand-in for the page; no real ident
 button was not clicked in a running window. Settings per profile and HTTP proxies are **done** on Linux (group `options`,
 with a lab proxy). The app's page for these settings is **built**: tested on the testing backend of Slint.
 
+Importing a profile from an `https` address is **built**: unit tests against a server in the test process; no public
+server was tried, and the app's dialog was not used in a running window. Lists of networks kept outside the VPN, or alone
+inside it, are **done** on Linux (group `routing`, IPv6 in a virtual machine); **open:** WireGuard and Windows.
+
 One-time codes (`static-challenge`, the dynamic challenge `CRV1`, and `CR_TEXT` questions during sign-in) are **built**. On
 2026-12-31 the daemon, `vpnctl` and the engine passed a session of each kind with an OpenVPN 2.6 server, run by hand on
 Linux, and the app's dialogs were checked against a stand-in for the daemon. With `static-challenge ... concat` the code is
@@ -110,11 +114,12 @@ warning (unit tests). Old PKIs that need it have to name the server with `verify
 
 ### Security checks
 
-`scripts/security-scan.sh` runs the same checks locally and in CI, on every push and weekly: Semgrep (public rules plus
-`.semgrep/rules.yml` for this project's own), Trivy, cargo-deny, gitleaks, zizmor, cppcheck, ShellCheck, and searches for
-binaries, invisible characters and unsafe downloads. Clang's static analyzer checks the engine. All of them are free and
-open source, and `scripts/ci.sh` runs the Linux checks without GitHub. Actions are pinned to commits, scanners to
-checksums. Every check was tried against a planted problem.
+`scripts/security-scan.sh` runs the same checks locally and in CI, on every push and weekly: Semgrep (the public rules of
+one commit of `semgrep/semgrep-rules`, plus `.semgrep/rules.yml` for this project's own), Trivy, cargo-deny, gitleaks,
+zizmor, actionlint, cppcheck, ShellCheck, and searches for binaries, invisible characters and unsafe downloads. Clang's
+static analyzer checks the engine. All of them are free and open source, and `scripts/ci.sh` runs the Linux checks without
+GitHub. Actions and Semgrep's rules are pinned to commits, scanners to checksums. Every check was tried against a planted
+problem.
 
 The C libraries and drivers that ship are in no lock file, so releases and nightlies scan their SBOMs with grype, and the
 programs are built with `cargo auditable`, so that scanners can read their crates. CI fuzzes what reads hostile input

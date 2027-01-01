@@ -12,6 +12,7 @@ name = "vpnsuite_protocol"
 
 [dependencies]
 base64.workspace = true
+ipnet.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

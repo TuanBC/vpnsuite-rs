@@ -163,6 +163,10 @@ The journal contains the addresses of VPN servers and your DNS settings. Remove 
 | `unknown setting "..."` / `unknown section` | The WireGuard file has something VPN Suite does not know |
 | `a profile named "..." already exists` | Delete the old one, or use `vpnctl import FILE --name OTHER` |
 
+**Import from a link** fails with `no secure connection` if the server's certificate is not one your system trusts, and
+with `not a usable profile` if the address leads to a web page (often a sign-in page) or to a profile that names separate
+files. Download the file with your browser then, and import it.
+
 **"ignored: ..."** after an import is a warning: that setting was left out. If a connection then fails, this may be why
 (for example `ignored: keysize`).
 

@@ -124,6 +124,29 @@ Commands in profiles (`up`, `PostUp`, plugins) are never run.
 The import also says when a profile weakens security, for example by turning encryption off or by not requiring a server
 certificate. The profile is still used.
 
+### Import from a link
+
+A provider or administrator may hand out an `https://` address instead of a file. In the app choose **Import from a
+link**, or:
+
+```bash
+vpnctl import https://vpn.example.com/office.ovpn --name office
+```
+
+The file is downloaded, then you are shown the host that sent it and the VPN servers it names, and it is saved only after
+you say so. Check them: whoever writes a profile decides where your traffic goes. In a script, `--yes` saves without
+asking; without it and without a terminal, nothing is saved.
+
+- Only `https` is downloaded, with the server's certificate checked against those your system trusts. Redirects are
+  followed, to `https` addresses only. An address with a name and password in it is refused.
+- The download gives up after 20 seconds or 256 KiB.
+- The file has to carry its certificates and keys inside it: nothing it names is read from your computer.
+- The app or `vpnctl` downloads it, as you, never the VPN service. An `HTTPS_PROXY` environment variable is used. A web
+  page that asks you to sign in before it gives the file is not supported: download it with your browser and import the
+  file.
+- A link can hold a secret of its own. It is not logged or saved by VPN Suite, but your shell keeps commands in its
+  history.
+
 ### A new file for a profile
 
 When you are sent a new configuration, choose **Replace from file** under the profile's **…** button, or run
@@ -149,6 +172,8 @@ vpnctl options office --server backup.example.com:443   # one of the profile's s
 vpnctl options office --proxy proxy.example.com:3128    # HTTP proxy, TCP only
 vpnctl options office --keep-trying                     # no one-minute limit for the first connection
 vpnctl options office --local-network block             # refuse printers and other local devices; "allow" undoes it
+vpnctl options office --outside 192.0.2.0/24,2001:db8::/32   # keep these outside the VPN
+vpnctl options office --only 10.20.0.0/16               # or send only these through it
 vpnctl options office --reset                           # remove them all
 ```
 
@@ -164,7 +189,34 @@ vpnctl options office --reset                           # remove them all
   or name server has the same addresses as the local network, they are reached through the VPN. In a split tunnel, a
   name server of the local network is refused as well, so names may not resolve. Pause or disconnect to reach local
   devices.
+- **`--outside`** and **`--only`** choose what the VPN carries; see [below](#networks-outside-or-inside-the-vpn).
 - **`--proto`** uses this protocol for every server of the profile, on the same ports. The server has to offer it.
+
+### Networks outside or inside the VPN
+
+Each profile can have **one** of two lists, in its settings in the app or with `vpnctl options`. Entries are networks such
+as `192.0.2.0/24` or `2001:db8::/32`, or single addresses, up to 64; names of hosts are not accepted. A list given again
+replaces the old one, and `none` empties it.
+
+- **Outside the VPN** (`--outside`): these are reached over your normal connection, **unprotected**, also where the server
+  routes them into the tunnel. They stay reachable that way while the connection is down and other traffic is blocked.
+- **Only these inside** (`--only`): the VPN carries these, its own subnet and its name servers, and **everything else is
+  unprotected**, whatever the server asks for, IPv6 included. If the connection drops, the listed networks are blocked.
+
+Either way, the VPN's name servers stay inside the tunnel. A profile with a list says so where it is offered, and the
+status warns while connected. Things to know:
+
+- The lists go by address, not by name or program. A web site can have many addresses that change.
+- With `--outside`, name lookups still go to the VPN's name servers; in a full tunnel, other name servers are refused
+  also when they are in a listed network.
+- With `--only`, what happens to name lookups is what happens in any split tunnel: without systemd-resolved on Linux,
+  all of them go to the VPN's name servers; otherwise many go to your usual ones.
+- The network your computer is on stays directly reachable, also where it lies within a network listed with `--only`.
+  `--local-network block` refuses it, also when it is listed with `--outside`.
+- A VPN only carries what its server (for WireGuard, `AllowedIPs`) accepts. Listing something else with `--only` blocks
+  or loses that traffic rather than sending it outside; the status says so.
+- A network listed with `--outside` for which your computer has no route (IPv6 on an IPv4-only connection) is not opened.
+- Networks outside the VPN are at least /8 (IPv6: /16), and inside it at least /3.
 
 ### HTTP proxies
 

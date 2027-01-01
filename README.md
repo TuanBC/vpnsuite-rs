@@ -12,6 +12,7 @@ signed in, so resuming takes milliseconds and never asks for your password. Paus
   passphrase empty if it has none.
 - Settings per profile (in the app or with `vpnctl options`): own DNS servers, MTU, UDP or TCP, one of several servers, TLS 1.3, and an
   HTTP proxy, with or without a user name and password (also from the profile's `http-proxy`).
+- Per profile, networks to keep outside the VPN, or the only ones to send through it.
 - Live speed graph, session details, log viewer, tray icon, light and dark theme.
 - Full tunnels cover DNS, and block IPv6 when the VPN cannot carry it. `vpnctl leak-check` shows where traffic goes.
 - A packet filter holds traffic that does not follow the routes. In a full tunnel, name servers in the local network are
@@ -56,7 +57,7 @@ Whoever installs it with `sudo` may control the VPN. To let another account: `su
 Or from a terminal:
 
 ```bash
-vpnctl import office.ovpn            # or a WireGuard .conf file
+vpnctl import office.ovpn            # or a WireGuard .conf file, or an https:// address of one
 vpnctl connect office -u alice
 vpnctl pause 15m
 vpnctl resume

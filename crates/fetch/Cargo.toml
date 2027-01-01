@@ -1,0 +1,22 @@
+[package]
+name = "vpnsuite-fetch"
+description = "Downloads a profile over HTTPS, for the unprivileged clients only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+vpnsuite-protocol.workspace = true
+anyhow.workspace = true
+# Without its default TLS: ring, as elsewhere here, and the certificates that the system trusts.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+rustls-pki-types = "1"
+
+[lints]
+workspace = true

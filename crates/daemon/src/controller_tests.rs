@@ -1438,6 +1438,66 @@ fn nothing_is_connected_once_the_service_is_stopping() {
     assert!(lab.open() && lab.state() == State::Disconnected);
 }
 
+fn nets(list: &[&str]) -> Vec<IpNet> {
+    list.iter().map(|n| n.parse().unwrap()).collect()
+}
+
+#[test]
+fn networks_outside_the_vpn_leave_it_but_not_its_name_servers() {
+    let mut offered = full();
+    offered.routes = nets(&["10.20.5.0/24", "172.16.0.0/12"]);
+    offered.dns.servers = vec!["10.20.0.53".parse().unwrap()];
+    let options = ProfileOptions { outside_vpn: nets(&["10.20.0.0/16"]), ..Default::default() };
+    let mut config = offered.clone();
+    adjust(&mut config, &options).unwrap();
+    assert!(config.full_ipv4);
+    // The server's more specific route would have won.
+    assert_eq!(config.routes, nets(&["172.16.0.0/12", "10.20.0.53/32"]));
+    assert!(config.excluded.contains(&"10.20.0.0/16".parse().unwrap()));
+    let warnings = routing_warnings(&offered, &options);
+    assert!(warnings.len() == 1 && warnings[0].contains("10.20.0.0/16") && warnings[0].contains("not protected"));
+
+    // Listed exactly, the name server stays inside all the same.
+    let options = ProfileOptions { outside_vpn: nets(&["10.20.0.53/32"]), ..Default::default() };
+    let mut config = offered.clone();
+    adjust(&mut config, &options).unwrap();
+    assert!(config.routes.contains(&"10.20.0.53/32".parse().unwrap()));
+    assert!(!config.excluded.contains(&"10.20.0.53/32".parse().unwrap()));
+}
+
+#[test]
+fn only_the_listed_networks_go_into_the_tunnel() {
+    let mut offered = full();
+    offered.full_ipv6 = true;
+    offered.routes = nets(&["172.16.0.0/12"]);
+    offered.excluded = nets(&["198.51.100.0/24"]);
+    offered.dns.servers = vec!["10.8.0.1".parse().unwrap()];
+    let options = ProfileOptions { only_inside: nets(&["198.51.0.0/16", "2001:db8::/32"]), ..Default::default() };
+    let mut config = offered.clone();
+    adjust(&mut config, &options).unwrap();
+    assert!(!config.full_ipv4 && !config.full_ipv6 && !config.blocks_ipv6());
+    // Nothing of what the server excluded is taken out of them.
+    assert!(config.excluded.is_empty());
+    assert_eq!(config.routes, nets(&["198.51.0.0/16", "2001:db8::/32", "10.8.0.1/32"]));
+    // This session has no IPv6 address, which is said.
+    let warnings = routing_warnings(&offered, &options);
+    assert!(warnings[0].contains("only 198.51.0.0/16, 2001:db8::/32"), "{warnings:?}");
+    assert!(warnings[1].contains("no way to 2001:db8::/32"), "{warnings:?}");
+}
+
+#[test]
+fn the_listed_networks_are_routed_filtered_and_warned_about() {
+    let mut lab = Lab::new();
+    let options = ProfileOptions { outside_vpn: nets(&["203.0.113.0/24"]), ..Default::default() };
+    lab.c.store.set_options(&lab.profile, options).unwrap();
+    lab.connect().unwrap();
+    lab.come_up();
+    let warnings = lab.c.status().session.unwrap().warnings;
+    assert!(warnings.iter().any(|w| w.starts_with(ROUTING) && w.contains("203.0.113.0/24")), "{warnings:?}");
+    let direct = filter_local(&lab).1;
+    assert!(direct.iter().any(|d| d.contains("203.0.113.0/24")), "{direct:?}");
+}
+
 /// What the held filter refuses of the local network, and what it lets past.
 fn filter_local(lab: &Lab) -> (Vec<String>, Vec<String>) {
     let firewall = lab.net.world().firewall.clone().expect("a filter");
