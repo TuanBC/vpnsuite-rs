@@ -337,9 +337,17 @@ function Stop-Daemon {
     $id
 }
 
+# How often the service has said that it cleaned up after one that died.
+function Get-Recoveries { @(Select-String -Path "$data\daemon.log*" -Pattern 'Recovered from an unclean exit').Count }
+
 function Test-Lifecycle([string] $Id, [string] $File, [string] $TunnelPrefix) {
     $restart = 'restart/1000/restart/1000/restart/1000' # as the service installs itself
+    # A step that was cut off did not get to its end: undo what it may have left.
+    $null = Set-RestartAfterCrash $restart
+    Start-Service vpnsuite -ErrorAction SilentlyContinue
     $null = Invoke-Ctl 'disconnect' 30
+    Check 'the server answers on its VPN ports' { Set-ServerLink 'on' }
+    Remove-NetRoute -DestinationPrefix '10.99.0.0/24' -InterfaceAlias $lan -Confirm:$false -ea SilentlyContinue
     $null = Invoke-Ctl 'remove', $Id 30
     Check 'the profile is imported' { (Invoke-Ctl 'import', (Join-Path $ServerDir $File) 30) -eq 0 }
     Check 'the setting is taken' { (Invoke-Ctl 'options', $Id, '--local-network', 'allow' 30) -eq 0 }
@@ -398,13 +406,15 @@ function Test-Lifecycle([string] $Id, [string] $File, [string] $TunnelPrefix) {
         }
 
         Write-Host "--- $Id, the service is killed and Windows starts it again"
+        # The log keeps what earlier steps did: only a new line counts.
+        $recoveries = Get-Recoveries
         $old = Stop-Daemon
         Check 'a new service process answers' {
             Wait-Until { (Get-Process vpn-daemon).Id -ne $old -and (Get-State) -eq 'Disconnected' } 90
         }
         Check-Restored $settings
         Check '  its log says that it recovered' {
-            Wait-Until { Select-String -Path "$data\daemon.log" -Pattern 'Recovered from an unclean exit' -Quiet } 15
+            Wait-Until { (Get-Recoveries) -gt $recoveries } 15
         }
 
         Write-Host "--- $Id, the service is killed and stays down for a while"
