@@ -5,13 +5,14 @@ See also the [user guide](USER_GUIDE.md).
 ## Blocked: nothing gets through
 
 The state is **Blocked** when a VPN connection that was up ended without you asking: for example a rejected password, a
-wrong certificate, or a crashed engine; also when the VPN ends during a timed pause or cannot resume. Traffic that used the
-VPN is refused on purpose. The status shows the reason.
+wrong certificate, or a crashed engine; also when the VPN ends during a timed pause or cannot resume; and, on Linux,
+after the service was stopped, restarted or killed, or the computer rebooted, while the VPN protected your traffic.
+Traffic that used the VPN is refused on purpose. The status shows the reason.
 
 - **To use the normal network:** choose **Use the normal connection** in the app, or run `vpnctl disconnect`.
 - **To get the VPN back:** choose **Connect again**, or run `vpnctl connect NAME`. Traffic stays blocked until the new
   tunnel is up, and stays blocked if the attempt fails.
-- Stopping or restarting the service, or restarting the computer, also ends the block.
+- Stopping or restarting the service, or restarting the computer, **does not** end the block on Linux. On Windows it does.
 
 With a split tunnel only the networks that went through the VPN are refused. If the log says "All traffic is blocked, not
 only the VPN's networks", the server sent more settings than can be applied.
@@ -21,7 +22,8 @@ another network those may not answer: disconnect, then connect again.
 
 ### The service is gone and the network stays blocked
 
-This can happen if the service was killed and does not start again. On Linux, as root:
+This can happen if the service was stopped, or was killed and does not start again, while the VPN protected your traffic.
+On Linux, start it (`sudo systemctl start vpnsuite`) and disconnect, or, as root:
 
 ```bash
 /usr/libexec/vpnsuite/vpn-daemon --recover   # routes, DNS and filter, from the journal
@@ -56,7 +58,7 @@ the services *Base Filtering Engine* and *DNS Client*.
 
 This happens after an update while the old program or the old service still runs. Close the app (also in the tray) and
 start it again; if the message stays, restart the computer, or on Linux `sudo systemctl restart vpnsuite`. Restarting the
-service ends the connection.
+service ends the connection, and on Linux the state is then Blocked: connect again or disconnect.
 
 ## "No access to the VPN service"
 

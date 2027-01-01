@@ -758,6 +758,10 @@ impl Backend for LinuxBackend {
         if wireguard { self.delete_interface(dev) } else { Ok(()) }
     }
 
+    fn keeps_protection(&self) -> bool {
+        true
+    }
+
     fn dns_orphaned(&self) -> bool {
         has_marker(&self.resolv_conf)
     }

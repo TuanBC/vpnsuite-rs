@@ -1,7 +1,8 @@
 [Unit]
 Description=VPN Suite daemon
 # Early, so that recovery after a crash runs before the network is used.
-After=systemd-resolved.service dbus.service
+# After what loads a rule set of its own at start, which would take ours away.
+After=systemd-resolved.service dbus.service nftables.service firewalld.service
 # However often it crashes: what it protects stays refused until it is back.
 StartLimitIntervalSec=0
 

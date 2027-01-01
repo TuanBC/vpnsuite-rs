@@ -157,6 +157,9 @@ impl Backend for Fake {
         }
         self.change(|w| w.firewall = None)
     }
+    fn keeps_protection(&self) -> bool {
+        true
+    }
     fn has_firewall(&self) -> bool {
         self.0.lock().unwrap().firewall.is_some()
     }

@@ -336,7 +336,7 @@ test_crash() {
     check "SIGKILL while connected: engine dies too" until_true 3 no_engine
     check "  journal survives" jq -e '.pins | length > 0' "$work/state/journal.json" >/dev/null
     start_daemon
-    check "  restart restores everything" clean
+    held_after_start "  after the restart"
     connect full
     ctl pause >/dev/null
     kill -KILL "$daemon"
@@ -356,7 +356,7 @@ test_crash() {
     wait "$daemon" 2>/dev/null
     check "SIGKILL while blocked: still blocked" equal "$(web)" ""
     start_daemon
-    check "  restart restores everything" clean
+    held_after_start "  after the restart"
     # Without the service: what the documentation says, and what removing does.
     connect full
     check "recovery leaves a running service alone" not client "$bin/vpn-daemon" --recover --state-dir "$work/state"
@@ -367,6 +367,7 @@ test_crash() {
     check "  vpn-daemon --recover works without the service" client "$bin/vpn-daemon" --recover --state-dir "$work/state"
     check "  and restores everything, DNS included" clean
     start_daemon
+    check "  and the service does not block again" equal "$(state)" disconnected
 
     # A journal that cannot be used: garbage, or written by a newer version.
     local journal="$work/state/journal.json"
@@ -377,7 +378,7 @@ test_crash() {
     check "    and keeps the damaged file" equal "$(cat "$journal.damaged")" garbage
     start_daemon
     dead_while_blocked
-    sed -i 's/"version": 1,/"version": 99,/' "$journal" "$journal.bak"
+    sed -i 's/"version": 2,/"version": 99,/' "$journal" "$journal.bak"
     check "  the journal now claims a newer version" grep -q '"version": 99,' "$journal"
     check "  --recover with a newer journal" recover_alone
     check "    restores everything, DNS included" clean
@@ -397,8 +398,11 @@ test_crash() {
     dead_while_blocked
     echo garbage >"$journal"
     start_daemon
-    check "  the service starts with a damaged journal and restores everything" clean
+    check "  the service starts with a damaged journal and stays blocked" until_true 5 is state blocked
+    check "    nothing leaks" equal "$(web)" ""
     check "    and says so" grep -q "journal .* is damaged" <(ctl logs)
+    check "    disconnect restores everything" ctl disconnect
+    check "      exactly" clean
     check "    and connects again" connect full
     ctl disconnect >/dev/null
 
@@ -432,7 +436,62 @@ test_crash() {
     check "  and does not disturb the session" in_tunnel
     kill -TERM "$daemon"
     wait "$daemon" 2>/dev/null
-    check "SIGTERM restores everything" clean
+    check "SIGTERM while connected: still blocked" equal "$(web)" ""
+    check "  the engine has ended" no_engine
+    start_daemon
+    held_after_start "  after the start"
+
+    connect full
+    crash_engine
+    kill -TERM "$daemon"
+    wait "$daemon" 2>/dev/null
+    check "SIGTERM while blocked: still blocked" equal "$(web)" ""
+    check "  --recover gets out without the service" recover_alone
+    check "    exactly" clean
+
+    start_daemon
+    connect full
+    ctl pause >/dev/null
+    kill -TERM "$daemon"
+    wait "$daemon" 2>/dev/null
+    check "SIGTERM while paused restores everything" clean
+
+    start_daemon
+    connect full
+    ctl pause 10m >/dev/null
+    check "a timed pause is open" equal "$(web)" 10.80.1.2
+    kill -TERM "$daemon"
+    wait "$daemon" 2>/dev/null
+    check "  stopping the service ends it in protection" equal "$(web)" ""
+    start_daemon
+    held_after_start "  after the start"
+
+    connect full
+    ctl pause 10m >/dev/null
+    kill -KILL "$daemon"
+    wait "$daemon" 2>/dev/null
+    start_daemon
+    held_after_start "SIGKILL in a timed pause, after the start"
+
+    # A reboot: only files are left. The server is known by name, and the
+    # system's lookups lead nowhere, so the name servers of before are needed.
+    echo "vpn.test 198.51.100.10" >"$lab_dir/records"
+    sed "s/^remote [^ ]*/remote vpn.test/" "$lab_dir/profiles/full.ovpn" >"$work/named.ovpn"
+    ctl import "$work/named.ovpn" >/dev/null
+    check "connects to a server by name" connect named
+    kill -KILL "$daemon" "$(pgrep -P "$daemon" -x ovpn3-engine)"
+    wait "$daemon" 2>/dev/null
+    power_off
+    check "after a reboot, before the service: direct" equal "$(web)" 10.80.1.2
+    start_daemon
+    check "  the service blocks again" until_true 5 is state blocked
+    check "  nothing leaks" equal "$(web)" ""
+    check "  and names the profile" equal "$(ctl --json status | jq -r .profile_name)" named
+    check "  leak check agrees" ctl leak-check
+    check "  connects again from there" connect named
+    check "    through the tunnel" in_tunnel
+    ctl disconnect >/dev/null
+    check "    and disconnect restores everything" clean
 }
 
 # Leave behind what a service leaves that dies while it holds traffic.
@@ -467,6 +526,24 @@ unwatch_direct() {
     kill "$watcher"
     wait "$watcher" 2>/dev/null
     grep -q got "$work/seen" && ! grep -F "got 10.80." "$work/seen"
+}
+
+# A service that starts after one that held traffic holds it too, until told.
+held_after_start() { # NAME
+    check "$1: blocked" until_true 5 is state blocked
+    check "  nothing leaks" equal "$(web)" ""
+    check "  the filter is there" filtered
+    check "  no VPN process is left" no_engine
+    check "  disconnect restores everything" ctl disconnect
+    check "    exactly" clean
+}
+# What a reboot takes away: everything that is not a file.
+power_off() {
+    client nft delete table inet vpnsuite
+    client ip route flush proto 157
+    [[ -e /proc/net/if_inet6 ]] && client ip -6 route flush proto 157
+    client ip link del vpnsuite0 2>/dev/null
+    true
 }
 
 waiting_to_retry() { [[ "$(ctl --json status | jq -r '"\(.state) \(.detail)"')" == "connecting Waiting to try again" ]]; }
@@ -835,7 +912,7 @@ test_filter() {
     check "after the service is killed the firewall remains" filtered
     check "  and nothing leaks" equal "$(bound_web)" ""
     start_daemon
-    check "  until it starts again and restores everything" until_true 5 clean
+    held_after_start "  after the start"
 
     # What the documentation says to do if it never starts again.
     connect full
@@ -848,7 +925,7 @@ test_filter() {
     check "  and the routes" client sh -c "ip route flush proto 157 && ip -6 route flush proto 157"
     check "  which opens the network" equal "$(web)" 10.80.1.2
     start_daemon
-    check "  and the service restores the rest" until_true 5 clean
+    held_after_start "  but the service, which was not told, blocks again"
 }
 
 # A server that somebody hostile runs: evil NAME PORT CONFIG-LINE...
@@ -1026,7 +1103,10 @@ test_ipv6() {
     kill -KILL "$daemon"
     wait "$daemon" 2>/dev/null
     start_daemon
-    check "  SIGKILL and restart restore everything" clean
+    check "  SIGKILL and restart keep IPv4 blocked" until_true 5 is state blocked
+    check "    and IPv6" equal "$(web)$(web6)" ""
+    check "    disconnect restores everything" ctl disconnect
+    check "      exactly" clean
 
     connect split
     check "split tunnel leaves IPv6 alone" equal "$(web6)" fd80:1::2
@@ -1447,7 +1527,11 @@ test_wireguard() {
     kill -KILL "$daemon"
     wait "$daemon" 2>/dev/null
     start_daemon
-    check "SIGKILL and restart leave no interface, route or DNS change" clean
+    check "SIGKILL and restart leave traffic blocked" until_true 5 is state blocked
+    check "  nothing leaks" equal "$(web)" ""
+    check "  and no interface" not client ip link show vpnsuite0
+    check "  disconnect restores everything" ctl disconnect
+    check "    exactly" clean
     check "no key in logs, status or profiles" bash -c "
         for key in \$(cat $lab_dir/wg/client.key $lab_dir/wg/psk); do
             ! { cat $work/daemon.log; for c in status profiles logs; do ip netns exec ovl-client '$bin/vpnctl' --json \$c; done; } |

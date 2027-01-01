@@ -130,14 +130,37 @@ vpnctl disconnect >/dev/null
 check "WireGuard connects" bash -c 'vpnctl import /run/ovpn-lab/profiles/wg.conf 2>/dev/null && vpnctl connect wg'
 check "  traffic uses the tunnel" sees 10.8.4.2
 check "  DNS uses the tunnel" resolves 10.8.0.1
+blocked() {
+    for _ in {1..100}; do vpnctl status 2>/dev/null | grep -q ^Blocked && break; sleep 0.1; done
+    vpnctl status | grep -q ^Blocked && [[ -z $(web) ]] && nft list table inet vpnsuite >/dev/null
+}
+restored() {
+    [[ -z $(ip route show proto 157; ip -6 route show proto 157) ]] && ! nft list table inet vpnsuite >/dev/null 2>&1 &&
+        ! ip link show vpnsuite0 >/dev/null 2>&1
+}
 systemctl kill -s KILL vpnsuite 2>/dev/null
-check "SIGKILL: systemd restarts the service" bash -c 'for i in {1..50}; do sleep 0.1; vpnctl status 2>/dev/null | grep -q Disconnected && exit; done; exit 1'
-check "  direct access again" sees 10.90.9.2
-check "  direct DNS again" resolves 203.0.113.53
+sleep 2
+check "SIGKILL: systemd restarts the service, which blocks" blocked
 check "  the interface is gone" bash -c '! ip link show vpnsuite0'
-check "  none of our routes are left" bash -c '[[ -z $(ip route show proto 157; ip -6 route show proto 157) ]]'
-check "  nor the packet filter" bash -c '! nft list table inet vpnsuite'
 check "  profiles are kept" bash -c 'vpnctl profiles | grep -q full'
+check "  restarting the service stays blocked" systemctl restart vpnsuite
+check "    nothing gets out" blocked
+check "  stopping it too" systemctl stop vpnsuite
+check "    nothing gets out" bash -c '[[ -z $(curl -s -m 2 http://203.0.113.80/) ]]'
+check "    starting it again" systemctl start vpnsuite
+check "    still blocked" blocked
+check "  vpnctl disconnect gets out" vpnctl disconnect
+check "    direct access" sees 10.90.9.2
+check "    direct DNS" resolves 203.0.113.53
+check "    nothing of ours is left" restored
+check "connects before a stop" vpnctl connect wg
+check "  the service stops" systemctl stop vpnsuite
+check "  vpn-daemon --recover gets out without it" /usr/libexec/vpnsuite/vpn-daemon --recover
+check "    direct access" sees 10.90.9.2
+check "    direct DNS" resolves 203.0.113.53
+check "    nothing of ours is left" restored
+check "    and starting the service does not block" bash -c \
+    'systemctl start vpnsuite && for _ in {1..50}; do vpnctl status 2>/dev/null | grep -q ^Disconnected && exit; sleep 0.1; done; exit 1'
 check "graphical program starts" bash -c 'xvfb-run -a env SLINT_BACKEND=winit-software timeout 6 vpn-gui; [[ $? == 124 ]]'
 
 check "WireGuard connects again" vpnctl connect wg
@@ -147,10 +170,18 @@ check "  programs are gone" bash -c '! command -v vpnctl && [[ ! -e /usr/libexec
 check "  the network is as before" sees 10.90.9.2
 check "  and DNS" resolves 203.0.113.53
 check "  the interface is gone" bash -c '! ip link show vpnsuite0'
+check "  nothing of ours is left" restored
 check "  profiles are kept" test -d /var/lib/vpnsuite
 check "install again" dpkg -i "$new"
 check "  the profiles are still there" bash -c 'for i in {1..50}; do vpnctl profiles 2>/dev/null | grep -q kept && exit; sleep 0.1; done; exit 1'
+check "  and it does not block by itself" sees 10.90.9.2
+# Removed while a stopped service still holds the traffic.
+check "connects once more" bash -c 'for i in {1..50}; do vpnctl connect wg 2>/dev/null && exit; sleep 0.1; done; exit 1'
+check "  the service stops, and traffic stays held" bash -c 'systemctl stop vpnsuite && [[ -z $(curl -s -m 2 http://203.0.113.80/) ]]'
 check "purge" dpkg --purge vpnsuite
+check "  the network is as before" sees 10.90.9.2
+check "  and DNS" resolves 203.0.113.53
+check "  nothing of ours is left" restored
 check "  nothing is left installed" bash -c '[[ -z $(dpkg-query -W -f="\${Status}" vpnsuite 2>/dev/null | grep -v "not-installed") ]]'
 check "  service is gone" bash -c '! systemctl is-active vpnsuite'
 check "  state is gone" test ! -e /var/lib/vpnsuite

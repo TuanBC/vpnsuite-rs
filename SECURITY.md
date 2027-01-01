@@ -52,12 +52,16 @@ A server can push more than can be applied. At a first connection, that connecti
 Where traffic has to be held instead, as when a timed pause ends, all traffic off the local network is refused, also in a
 split tunnel.
 
-While the service runs, only Pause and Disconnect remove the protection. **Stopping the service removes it too**, and so
-do shutting down and restarting after a crash: the service puts the network back as it was. A package upgrade on Linux
-therefore does not restart a service that is protecting traffic; the new version starts after the next
+On Linux, only Pause and Disconnect open direct access again. The service keeps on disk that traffic is to be
+protected: when it is stopped, restarted, killed or the computer is rebooted while the VPN protects traffic (connected,
+reconnecting, blocked, switching or in a timed pause), the routes and the filter stay, or are put back when the service
+starts, and the state is **Blocked**. Connect again, or disconnect. Nothing is blocked after a Disconnect or during a
+pause without a time, and nothing before the service has started: **a computer that boots is on the normal network until
+then**. A package upgrade does not restart a service that is protecting traffic; the new version starts after the next
 `systemctl restart vpnsuite` or reboot.
 
-If the service is gone and the network stays blocked, as root:
+To get out: `vpnctl disconnect`, or **Use the normal connection** in the app. If the service is stopped or cannot start
+and the network stays blocked, as root:
 
 ```bash
 /usr/libexec/vpnsuite/vpn-daemon --recover   # routes, DNS and filter, from the journal
@@ -66,7 +70,8 @@ If the service is gone and the network stays blocked, as root:
 It also works if the journal is damaged or was written by a newer version, as after a downgrade: it then uses the copy in
 `journal.json.bak` and removes the packet filter and every route of the program. The original DNS settings are only known
 from the journal or its copy; if both are lost, it says so and you restart the network manager or edit
-`/etc/resolv.conf`. The service does the same when it starts.
+`/etc/resolv.conf`. The service, when it starts with such a journal, holds traffic if what is left of it, or of the
+program's routes, says that it was protected.
 
 If the program is gone too, this opens the network, but leaves DNS as the VPN set it (the original is in
 `/var/lib/vpnsuite/journal.json`):
@@ -77,12 +82,14 @@ ip route flush proto 157
 ip -6 route flush proto 157
 ```
 
-Removing the package does both. On Windows, restarting the service removes the filters, and so does restarting the
-computer.
+Removing the package restores the network. On Windows the protection does not outlast the service: stopping or
+restarting it, or restarting the computer, puts the normal network back and removes the filters.
 
 ## Known limits
 
 - While paused, traffic is not protected, which is the purpose of pausing.
+- Nothing is blocked while the computer starts, until the service runs. A service that is disabled blocks nothing after a
+  reboot.
 - A network that uses private addresses is trusted as local: whoever runs it sees what you send to those addresses. That
   includes a private range that it routes to make you believe a public service is local (by DNS, for example).
 - Anybody who can run a program as root, or as the VPN's own user, can pass the filter.

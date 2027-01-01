@@ -114,6 +114,9 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - The Windows **portable** version is the exception: there the OpenVPN engine keeps administrator rights, so a flaw in
   it that a server can use would give the server those rights. Use the installer if you can.
 - A connection that is lost holds traffic back instead of leaking it, also while connecting again.
+- Linux: traffic that the VPN protected stays blocked when the service is stopped, restarted or killed, and after a
+  reboot once the service runs, until you connect again, disconnect or run `vpn-daemon --recover`. Removing the package
+  restores the network. Windows restores the network when the service ends, as before.
 - A saved password is sent only to the servers, certificate authority and HTTP proxy that it was typed for. When
   another user of the VPN service replaces a shared profile or changes its proxy, the app asks again and shows where the
   password would go. A sign-in saved before this is asked for once.

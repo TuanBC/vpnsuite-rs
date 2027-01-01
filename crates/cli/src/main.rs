@@ -314,7 +314,9 @@ fn unreachable_advice(kind: std::io::ErrorKind, address: &str, error: &std::io::
          why it failed."
     } else {
         "the VPN service is not running. Check it with `systemctl status vpnsuite`, start it with \
-         `sudo systemctl start vpnsuite`, and see `journalctl -u vpnsuite` if it fails."
+         `sudo systemctl start vpnsuite`, and see `journalctl -u vpnsuite` if it fails. Traffic that the VPN \
+         protected stays blocked meanwhile: `vpnctl disconnect` ends that once the service runs, and if it does not, \
+         `sudo /usr/libexec/vpnsuite/vpn-daemon --recover`."
     };
     format!("cannot reach the VPN service: {advice}\n(address {address}: {error})")
 }

@@ -298,6 +298,12 @@ pub trait Backend: Send {
     fn firewall_intact(&self) -> bool;
     /// Succeeds when there is none.
     fn remove_firewall(&mut self) -> Result<()>;
+    /// Whether routes and the filter stay when the service ends, and are to be
+    /// put back when it starts again. Without this, a stop or a crash restores
+    /// the normal network.
+    fn keeps_protection(&self) -> bool {
+        false
+    }
     /// Whether a packet filter of ours is there, whoever installed it.
     fn has_firewall(&self) -> bool {
         false

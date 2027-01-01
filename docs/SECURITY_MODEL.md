@@ -21,23 +21,24 @@ normal network.
 | Blocked | Refused | See below | Full tunnel: refused. Split tunnel: untouched | `network`, `crash`, `blocked`, `filter`, `attacks` |
 | Switching to another profile, from connected or paused | **Held** from the command on, until the new tunnel is up; Blocked if it does not come up | As while Blocked | As while Blocked | `blocked` |
 | Connecting again from Blocked | **Still refused** until the new tunnel is up | As while Blocked; the service itself looks up the server, see below | As while Blocked | `blocked`, `wireguard` |
-| Service stopped, or the computer shut down | **Normal network** | Restored | Normal | `crash` |
-| Service killed while Blocked | Still refused, until the service is back and restores the normal network | See below | As while Blocked | `crash` |
-| Service killed while Connected or Reconnecting: OpenVPN, or WireGuard in user space | Refused until the service is back, which then restores the normal network | See below | As while Connected | `filter` (OpenVPN); **not tested** for WireGuard in user space |
-| Service killed while Connected or Reconnecting: WireGuard in the kernel | **Still into the VPN**: the interface, routes and filter stay until the service is back | Still set to the VPN's | As while Connected | only that a restart restores (`wireguard`) |
-| Service killed while Disconnected, Paused, or connecting for the first time | Normal network | Normal | Normal | only that a restart after Paused restores (`crash`) |
-| After a reboot | Normal network; nothing connects by itself | Restored from the journal if needed | Normal | `leaks`, by taking away what a reboot would; no real reboot |
+| Service stopped or restarted while traffic was protected (Linux) | Refused; **Blocked** once it is back | As while Blocked | As while Blocked | `crash`, `filter`, `leaks` |
+| Service killed while Blocked, Connected or Reconnecting: OpenVPN, or WireGuard in user space | Refused; **Blocked** once it is back | As while Blocked; systemd-resolved drops the VPN's servers with the tunnel | As while Blocked | `crash`, `filter`, `leaks` (OpenVPN); **not tested** for WireGuard in user space |
+| Service killed while Connected or Reconnecting: WireGuard in the kernel | **Still into the VPN** until the service is back; then Blocked | Still set to the VPN's | As while Connected | `wireguard`, `leaks` |
+| Service stopped or killed while Disconnected, in a pause without a time, or connecting for the first time | Normal network | Normal | Normal | `crash`, `leaks` |
+| Service stopped or killed during a timed pause | Normal network until the service is back, then Blocked (a stop blocks at once) | Normal, until Blocked | As while Blocked | unit tests |
+| Service stopped while traffic was protected (Windows) | **Normal network** | Restored | Normal | unit tests |
+| After a reboot, until the service runs | **Normal network** | Normal | Normal | `leaks` |
+| After a reboot, traffic was protected before it (Linux) | Refused; **Blocked** | As while Blocked | As while Blocked | `leaks`, by taking away what a reboot would; no real reboot |
 
 The group `leaks` captures every packet that leaves the client, on both of its uplinks, through these changes of state, and
 fails on one that the step does not allow. Where traffic is held, the allow list is the VPN server's address and port, what
 the link itself needs (ARP, DHCP, IPv6 neighbor discovery) and, unless the profile blocks it, the local network, though
 no name lookups there. It also
 plants leaks of its own and fails if it does not catch them. It records these as known to be open today, and fails when one of them no longer
-is: connecting for the first time and between the attempts of it, after a reboot, and after the service was stopped or
-started again.
+is: connecting for the first time and between the attempts of it, and after a reboot before the service runs.
 
 The service manager starts a killed service again within seconds (on Linux systemd does, on Windows the service's recovery
-settings ask for it), and it then restores the normal network.
+settings ask for it). On Linux it then blocks what was protected; on Windows it restores the normal network.
 
 Only Linux has end-to-end tests of all these states, with OpenVPN and WireGuard servers in network namespaces. On Windows,
 `crates/core-net/tests/windows_live.rs` (run by CI, except the full-tunnel test) checks routes, the filters that follow them,
@@ -48,6 +49,9 @@ checked by itself; those for name lookups have unit tests only and have never ru
 
 Details that matter:
 
+- **What the service keeps on disk** (`journal.json`, root only) besides its changes: that traffic is to be protected,
+  the profile, whether the local network was open, what is refused, and the name servers and search domains from before
+  the VPN. Disconnect, a pause without a time and `vpn-daemon --recover` clear it. Removing the package does too.
 - **Blocked** happens when a session that had protected traffic ends without the user asking. So does a session that ends
   during a timed pause, a pause that cannot resume, and a new attempt from Blocked that fails. A first connection that fails
   before it is up, and a session that ends during an open-ended pause, end Disconnected. A connection that is to be
@@ -144,8 +148,10 @@ keeps a route, so that what goes through it works, but the filter refuses traffi
 
 ## Known limits
 
-- Stopping the service, shutting down, and the restart of a service that was killed put the normal network back. Nothing
-  keeps traffic blocked across a restart.
+- A computer that boots is on the normal network until the service runs, also if traffic was blocked before: this is not
+  a kill switch from boot. On Windows, stopping or restarting the service also puts the normal network back.
+- A stop during a system shutdown leaves traffic blocked for the rest of it, so what needs the network then cannot reach
+  it.
 - A network that uses private addresses is trusted as local: whoever runs it sees what you send to those addresses.
 - Anybody who can run a program as root (on Windows: as an administrator), or as the VPN's own account, can get past the
   filter.

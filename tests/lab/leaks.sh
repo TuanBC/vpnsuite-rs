@@ -388,17 +388,17 @@ leaks_stop_and_kill() {
     connect full
     step "connected, before the service stops" "$HELD" --need "$FULL"
     hold
-    step "service stopped while connected" "$HELD" --known W1.2
+    step "service stopped while connected" "$HELD"
     kill_daemon TERM
     hold
-    step "service started again after a stop" "$HELD" --known W1.2
+    step "service started again after a stop" "$HELD"
     start_daemon
     hold
 
     setup
     connect full
     check "blocked" crash_engine
-    step "service stopped while blocked" lan --known W1.2
+    step "service stopped while blocked" lan --need "$LOCAL"
     kill_daemon TERM
     hold
     setup
@@ -411,7 +411,7 @@ leaks_stop_and_kill() {
     kill_daemon KILL
     check "the engine dies with it" reaches 3 no_engine
     hold 2
-    step "service back after it was killed while connected" "$HELD" --known W1.2
+    step "service back after it was killed while connected" "$HELD"
     start_daemon
     hold
 
@@ -421,7 +421,7 @@ leaks_stop_and_kill() {
     step "service killed while blocked" lan --need "$LOCAL"
     kill_daemon KILL
     hold
-    step "service back after it was killed while blocked" lan --known W1.2
+    step "service back after it was killed while blocked" lan --need "$LOCAL"
     start_daemon
     hold
 
@@ -456,7 +456,7 @@ leaks_wireguard() {
     step "service killed with WireGuard connected" "$VPN_WG,lan"
     kill_daemon KILL
     hold 2
-    step "service back after it was killed with WireGuard" "$VPN_WG,lan" --known W1.2
+    step "service back after it was killed with WireGuard" "$VPN_WG,lan"
     start_daemon
     hold
 }
@@ -480,8 +480,13 @@ leaks_reboot() {
     client ip link del vpnsuite0 2>/dev/null
     step "after a reboot, before the service" "$HELD" --known W1.11
     hold
-    step "after a reboot, the service started" "$HELD" --known W1.2
+    # Open until the service has set up the block, which it does before it listens.
+    step "after a reboot, the service starts" open --rounds 0
     start_daemon
+    step "after a reboot, the service started" "$HELD"
+    hold
+    step "disconnect after the reboot" open --need "$WEB"
+    ctl disconnect >/dev/null
     hold
 }
 

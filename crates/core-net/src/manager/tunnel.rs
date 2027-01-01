@@ -71,6 +71,7 @@ impl<B: Backend> NetManager<B> {
         let listed: HashSet<&Route> = routes.iter().collect();
         self.journal.entries.tunnel = routes.clone();
         self.journal.entries.tunnel.extend(previous.into_iter().filter(|r| !listed.contains(r)));
+        self.note_protection();
         self.journal.save()?;
         self.backend.put_routes(&routes)
     }
@@ -130,6 +131,7 @@ impl<B: Backend> NetManager<B> {
         let listed: HashSet<&Route> = wanted.iter().collect();
         both.extend(previous.iter().filter(|r| !listed.contains(r)).cloned());
         self.journal.entries.tunnel = both;
+        self.note_protection();
         self.journal.save()?;
         self.backend.put_routes(&wanted)?;
         // While DNS is untouched: these can still be asked when the tunnel is
@@ -147,6 +149,7 @@ impl<B: Backend> NetManager<B> {
         let stale: Vec<Route> = previous.iter().filter(|old| !kept.contains(&kind(old))).cloned().collect();
         self.backend.del_routes(&stale)?;
         self.journal.entries.tunnel = wanted;
+        self.note_protection();
         self.journal.save()?;
         self.sync_firewall()?;
         self.active = Some(config.clone());

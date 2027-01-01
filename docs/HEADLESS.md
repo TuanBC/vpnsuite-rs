@@ -40,6 +40,11 @@ If a connection ends by itself, traffic stays blocked. `vpnctl reconnect` connec
 OTHER` does the same while a connection is up or paused: it ends that one, and if the new one fails, traffic stays
 blocked.
 
+The block also outlasts a restart or stop of the service and a reboot: the service comes back **Blocked**. This matters on
+a computer that you only reach over the network: if the VPN protected a full tunnel, and the local network is blocked for
+that profile, you cannot log in over it until someone connects or disconnects. By default the local network stays open.
+`vpnctl disconnect` opens the network, and `sudo /usr/libexec/vpnsuite/vpn-daemon --recover` does without the service.
+
 ## Connecting when the computer starts
 
 [`vpnsuite-connect@.service`](../packaging/linux/examples/vpnsuite-connect@.service) is an example of a systemd unit; the
@@ -68,7 +73,8 @@ Know what this does and does not do:
   the service tries again after 2, 4, 8 and then at most 60 seconds, and the unit stays `activating`. `sudo vpnctl
   disconnect` ends that; `systemctl stop` of the unit alone does not. A rejected password is not tried again.
 - **Nothing is blocked before the tunnel is up**: programs that start earlier, or while it is trying, use the normal
-  network. This is not a kill switch.
+  network. This is not a kill switch. After a reboot of a computer that was protected, traffic is blocked once the
+  service runs, and the unit connects from there.
 - One-time codes cannot come from a file.
 
 ## Shell completion and manual pages

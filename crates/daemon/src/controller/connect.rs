@@ -222,6 +222,9 @@ impl<B: Backend> Controller<B> {
         if held.is_some() {
             self.log(Severity::Info, "Traffic stays blocked until the new connection is up");
         }
+        if let Err(e) = self.net.protect_for(&info.id) {
+            self.log(Severity::Error, &format!("{e:#}"));
+        }
         let now = Instant::now();
         self.next_tick = now;
         self.session = Some(Session {

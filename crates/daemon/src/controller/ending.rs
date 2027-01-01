@@ -20,6 +20,27 @@ impl<B: Backend> Controller<B> {
         Ok(())
     }
 
+    /// End the session as the service stops. Traffic that is protected stays
+    /// so, if the system keeps routes and the filter without the service.
+    pub(super) fn shut_down(&mut self) {
+        self.shutting_down = true;
+        self.question = None;
+        self.next = None;
+        self.retry = None;
+        if !self.net.keeps_protection() {
+            if let Err(e) = self.disconnect() {
+                self.log(Severity::Error, &format!("{e:#}"));
+            }
+        } else if self.session.is_some() {
+            self.stop();
+        } else if self.blocked.is_none()
+            && self.net.needs_recovery()
+            && let Err(e) = self.net.recover()
+        {
+            self.log(Severity::Error, &format!("Cannot restore network settings: {e:#}"));
+        }
+    }
+
     /// End an attempt that has not come up. Only Pause and Disconnect open
     /// direct access, so one that holds traffic ends Blocked.
     pub(super) fn cancel(&mut self) -> Result<()> {
@@ -95,9 +116,16 @@ impl<B: Backend> Controller<B> {
                 Some(Pause { until: None, .. }) => false,
                 // A timed pause ends in protection, which this session can no longer give.
                 Some(_) => true,
-                None => s.held || s.connected.is_some() && self.net.is_protecting(),
+                // A service that stops keeps whatever is protected already.
+                None => s.held || (s.connected.is_some() || self.shutting_down) && self.net.is_protecting(),
             };
         if keep_blocked {
+            // On record before anything changes, for a crash and for a restart.
+            if let Err(e) =
+                self.net.protect_for(&s.profile.id).and_then(|()| self.net.keep_protection(s.tunnel.as_ref()))
+            {
+                self.log(Severity::Error, &format!("{e:#}"));
+            }
             if s.pause.is_some() {
                 self.log(Severity::Error, "The VPN ended during a timed pause: traffic is blocked from now on");
             }

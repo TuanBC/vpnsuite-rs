@@ -17,8 +17,9 @@ signed in, so resuming takes milliseconds and never asks for your password. Paus
 - Full tunnels cover DNS, and block IPv6 when the VPN cannot carry it. `vpnctl leak-check` shows where traffic goes.
 - A packet filter holds traffic that does not follow the routes. In a full tunnel, name servers in the local network are
   refused; if the VPN sends no name server, the app says so, and a `dhcp-option DNS` line in the profile adds one.
-- After a crash or `kill -9`, routes, DNS and the filter are restored when the service restarts.
-  [SECURITY.md](SECURITY.md) says how to remove them by hand.
+- On Linux, traffic that the VPN protected stays blocked when the service crashes, is restarted or stopped, and after a
+  reboot once it runs, until you connect again or disconnect. [SECURITY.md](SECURITY.md) says how to get out without
+  the service.
 
 **Status:** Linux works. On Windows, the CI connects the installed version to OpenVPN and WireGuard test servers with split
 tunnels over IPv4. A full tunnel, IPv6, a server across the internet, the portable version with a server and anybody's own
@@ -70,8 +71,8 @@ Scripts and unattended use: [docs/HEADLESS.md](docs/HEADLESS.md).
 While paused your traffic is **not** protected. If the connection drops by itself, traffic is held back instead, until the
 VPN is back or you pause or disconnect. Connecting again from that state keeps traffic held until the new tunnel is up, and
 so does a timed pause that ends when the VPN is gone. Choosing another profile while connected or paused switches to it
-the same way. Stopping the service or shutting down the computer removes the
-protection.
+the same way. On Linux, stopping or restarting the service or the computer leaves protected traffic blocked; on
+Windows it removes the protection.
 
 The Linux service needs `nftables`, which the package depends on. Without a working packet filter it does not connect.
 

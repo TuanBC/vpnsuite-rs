@@ -376,7 +376,7 @@ pub struct SignInTo {
     pub fingerprint: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProfileInfo {
     pub id: String,
     pub name: String,

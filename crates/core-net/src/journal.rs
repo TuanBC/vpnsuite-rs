@@ -1,9 +1,10 @@
-use crate::{DnsBackup, Route};
+use crate::{DnsBackup, IpNet, Route};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 /// Identifies a process across daemon restarts. The start time guards against
@@ -17,7 +18,26 @@ pub struct ProcessRef {
 /// The format of the journal that this version writes. Raise it with every
 /// change to what is stored, and add a fixture of the old one to `testdata`.
 /// Version 0 is the journal from before it had a version.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
+
+/// The user's wish that traffic stays off the normal network, kept so that it
+/// outlasts this process, a restart of the service and a reboot. With it go the
+/// things needed to hold traffic again that cannot be read from the system then.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Protection {
+    /// The identifier of the profile, to connect again.
+    pub profile: String,
+    /// Whether the local network stays reachable.
+    pub local: bool,
+    /// What is refused, for when no refusing route is listed, as during a timed
+    /// pause. Empty: everything.
+    pub refused: Vec<IpNet>,
+    /// The name servers and search domains from before the VPN, to look up the
+    /// server's name with.
+    pub resolvers: Vec<IpAddr>,
+    pub search: Vec<String>,
+}
 
 /// Changes that are, or may be, in effect.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -32,6 +52,10 @@ pub struct Entries {
     pub dns: Option<DnsBackup>,
     /// The packet filter is, or may be, installed.
     pub firewall: bool,
+    /// Traffic is to stay protected. Only Disconnect, Pause and recovery that
+    /// the user asks for take this away.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protect: Option<Protection>,
     /// An earlier journal could not be used, so there may be more than what is
     /// listed here: everything that is marked as ours has to go.
     #[serde(skip_serializing_if = "std::ops::Not::not")]

@@ -41,8 +41,9 @@ password, wrong certificate, crashed engine) after it had protected traffic, the
 refused until the user connects again or disconnects. Behind every tunnel route stands a second one that refuses the
 traffic, so there is no gap even when the tunnel disappears suddenly. Connecting again from Blocked stays blocked until the
 new tunnel is up, and a timed pause that cannot end in protection ends in Blocked. A session that ends during an open-ended
-pause ends Disconnected, because the user had opened the traffic. Apart from Pause and Disconnect, only stopping the service,
-or its restart after a crash, puts the normal network back. [SECURITY_MODEL.md](SECURITY_MODEL.md) has every state.
+pause ends Disconnected, because the user had opened the traffic. On Linux only Pause and Disconnect open the network
+again: that traffic is protected is kept in the journal, so a stopped, restarted or killed service, and a rebooted
+computer, come back Blocked. Windows does not have this yet. [SECURITY_MODEL.md](SECURITY_MODEL.md) has every state.
 
 ### What routes cannot hold
 
@@ -50,13 +51,13 @@ A network can hand out more specific routes, and a program can bind to a network
 filters) stands next to the routes for that: the server is reachable only by the VPN's programs on the profile's ports
 (with WireGuard on Windows by any program: a driver has no program to name), name lookups pass only through a full tunnel,
 and only private and link-local networks count as local. The filter is journaled like a route, installed only while traffic
-is protected, and removed by Pause and Disconnect, and by stopping the service. On Linux it leaves containers, virtual
+is protected, and removed by Pause and Disconnect (on Windows also by stopping the service). On Linux it leaves containers, virtual
 machines and other tunnels' private networks reachable. A package upgrade does not restart a service that is protecting
 traffic. Linux needs `nftables`; without a filter, connecting fails. See [SECURITY.md](../SECURITY.md) for the limits.
 
 While traffic is held, the system's lookups lead nowhere, so the daemon reads the hosts file and asks the name servers
-from before the VPN for the server's address. **Open:** keeping traffic blocked across a restart of the service; today
-the service restores the network when it stops. **Open:** OpenVPN 3 Core keeps the addresses of a session, so a server
+from before the VPN for the server's address. **Open:** blocking from boot until the service runs, and across a restart
+on Windows. **Open:** OpenVPN 3 Core keeps the addresses of a session, so a server
 that moves while connected needs a new connection.
 
 ## Part A: OpenVPN
@@ -68,7 +69,7 @@ that moves while connected needs a new connection.
 | **M3** Slint UI: four views, tray, `AboutSlint` | **done** on Linux. The file dialogs (import, export) are not tested: they need a desktop portal |
 | **M4** Packages, soak tests | `.deb` **done**, tested as a sandboxed service under systemd. Wi-Fi/LAN switch, forced kill and 200 pause/resume cycles pass. `.deb` for arm64 and `.rpm` for Fedora are built, installed and tested by CI jobs (experimental: not used on a real desktop); the `.deb` builds the same twice on one machine; line coverage and property tests. **Open:** a soak test over days, more distributions (Debian, AUR, Nix) |
 | VPN Gate | Tested against SoftEther, the server software VPN Gate runs, with an original VPN Gate client certificate. All 97 profiles listed on 2026-12-31 import. **Open:** a session with a public server; the cloud container only lets web traffic out |
-| Leak protection (packet filter, DNS, server exception) | **done** on Linux, groups `blocked` and `filter` in `tests/integration.sh`, and `leaks`, which captures the wire and names what is still open (first connect, reboot, service stop and restart); containers and another VPN only with stand-ins |
+| Leak protection (packet filter, DNS, server exception) | **done** on Linux, groups `blocked` and `filter` in `tests/integration.sh`, and `leaks`, which captures the wire and names what is still open (first connect, and boot until the service runs); containers and another VPN only with stand-ins |
 | Windows: routes, DNS, IPv6 guard, firewall filters | **done** for what CI runs on a real Windows (`windows_live`): routes, firewall filters, DNS rules, crash recovery. Not run there: the full-tunnel test, which needs a spare adapter. The filter rule for the server's address is needed by the end-to-end run with the local network blocked, but not checked by itself. **Built** only, never run on Windows: the filter rules for name lookups, and the lookup past the tunnel (unit tests). Needs Windows 10 2004 or newer |
 | Windows: service, named pipe, OpenVPN 3 engine, WireGuardNT | **done** for split tunnels over IPv4: `tests/windows-e2e.ps1` connects the installed version through the service and named pipe to OpenVPN and WireGuard (WireGuardNT) test servers on a real Windows. **Not tested on Windows:** a full tunnel, IPv6, a server across the internet, the portable version with a server. Under Wine the engine runs a complete session with a real server through a stand-in for `wintun.dll` (`tests/windows-engine/run.sh`) |
 | Windows: installer, CI job | **done** for what CI runs: builds the installer and the portable ZIP, then `tests/windows-package.ps1` installs, uses and removes it, and `tests/windows-portable.ps1` runs the portable one. **Not tested:** the window of `vpn-gui`, a restart of Windows, sleep, and a desktop edition on someone's own computer |
@@ -245,8 +246,9 @@ Wanted perhaps later, not being built now.
 
 ### A kill switch that stays on after a reboot or a service stop (Linux first)
 
-- **Today:** traffic is blocked when a connection drops, and stays blocked if the service crashes while blocking. After
-  a reboot, or when the service is stopped, the network is normal and nothing connects by itself
+- **Today:** traffic is blocked when a connection drops, and on Linux stays blocked when the service is stopped,
+  restarted or killed and after a reboot, once the service runs. Until then the network is normal, and before the first
+  connection nothing is blocked
   ([SECURITY_MODEL.md](SECURITY_MODEL.md)).
 - **Idea:** an opt-in setting, off by default: no traffic outside the VPN from boot on.
 - **Why not now:** it only matters when any traffic outside the VPN is a problem, and it can leave a computer without a

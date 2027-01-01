@@ -12,14 +12,7 @@ impl<B: Backend> NetManager<B> {
         if let Some(engine) = self.journal.entries.engine.clone() {
             self.backend.kill(&engine).context("cannot stop the previous VPN process")?;
         }
-        let mut errors = Vec::new();
-        if let Err(e) = self.teardown() {
-            errors.push(e);
-        }
-        if self.journal.entries.sweep {
-            self.sweep(&mut errors);
-        }
-        report(errors)?;
+        self.teardown()?;
         Ok(true)
     }
 
@@ -29,13 +22,14 @@ impl<B: Backend> NetManager<B> {
         let listed = !self.journal.entries.is_empty();
         let ours = |ipv6| self.backend.routes(ipv6).is_ok_and(|routes| routes.iter().any(|r| r.ours));
         let found = ours(false) || ours(true) || self.backend.has_firewall();
+        self.journal.entries.protect = None;
         self.journal.entries.sweep = true;
         self.recover()?;
         Ok(listed || found)
     }
 
     /// Remove our packet filter, our routes and an interface of ours, by their
-    /// marks and names alone. Only for when nothing else runs.
+    /// marks and names alone. Only for when no session is left.
     fn sweep(&mut self, errors: &mut Vec<anyhow::Error>) {
         let before = errors.len();
         // Recorded first, so that it is done again if it is cut short. Removing
@@ -114,8 +108,24 @@ impl<B: Backend> NetManager<B> {
 
     /// Send traffic over the normal network again, keeping the session usable.
     pub fn deactivate(&mut self) -> Result<()> {
-        self.active = None;
         let mut errors = Vec::new();
+        // First of all: a crash from here on must not bring the protection back.
+        if self.journal.entries.protect.take().is_some()
+            && let Err(e) = self.journal.save()
+        {
+            errors.push(e);
+        }
+        self.open(errors)
+    }
+
+    /// Like [`Self::deactivate`], but the traffic is to be protected again later,
+    /// so after a crash or a restart of the service it is refused.
+    pub fn suspend(&mut self) -> Result<()> {
+        self.open(Vec::new())
+    }
+
+    fn open(&mut self, mut errors: Vec<anyhow::Error>) -> Result<()> {
+        self.active = None;
         if let Err(e) = self.remove_firewall() {
             errors.push(e);
         }
@@ -139,6 +149,10 @@ impl<B: Backend> NetManager<B> {
         self.offline = false;
         self.moved = false;
         self.journal.entries.engine = None;
+        // After a damaged journal, there may be more than what it listed.
+        if self.journal.entries.sweep {
+            self.sweep(&mut errors);
+        }
         self.finish(errors)
     }
 
