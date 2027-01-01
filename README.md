@@ -40,6 +40,8 @@ Uninstalling keeps your imported VPN profiles unless you choose otherwise; unatt
 
 ## Install on Ubuntu 24.04
 
+Packages for 64-bit ARM and for Fedora 43 are experimental: see the notes of a release.
+
 Download the `.deb` and `SHA256SUMS` from the Releases page into one folder, then:
 
 ```bash
@@ -59,6 +61,8 @@ vpnctl connect office -u alice
 vpnctl pause 15m
 vpnctl resume
 ```
+
+Scripts and unattended use: [docs/HEADLESS.md](docs/HEADLESS.md).
 
 While paused your traffic is **not** protected. If the connection drops by itself, traffic is held back instead, until the
 VPN is back or you pause or disconnect. Connecting again from that state keeps traffic held until the new tunnel is up, and

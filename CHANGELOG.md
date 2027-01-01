@@ -56,6 +56,13 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - `vpnctl logs` gives the date and the offset from UTC (ISO 8601, local time), `vpnctl status` gives lengths of time in
   words and says that traffic is unprotected while paused, and a service that cannot be reached is answered with what to
   check and start.
+- `vpnctl reconnect` takes up a connection that ended, keeping traffic blocked until it is up. `vpnctl connect` asks for a
+  missing user name on a terminal, `--json` also gives errors as JSON, and `vpnctl stats` says when nothing is connected.
+  Shell completions and manual pages (Linux package), and an example systemd unit for unattended connections
+  (`docs/HEADLESS.md`).
+- Packages for Ubuntu on 64-bit ARM and for Fedora 43, experimental: built and tested by the CI, not yet used on a real
+  desktop.
+- The Linux packages are built to be reproducible: without build times or paths of the build machine.
 - Third-party licence notices in every package, and a bill of materials (SBOM) for the Linux and Windows files.
 - Uninstalling on Windows keeps the imported profiles unless you say otherwise; unattended, `/PURGE` deletes them.
 

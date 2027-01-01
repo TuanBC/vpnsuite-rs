@@ -368,11 +368,12 @@ impl<B: Backend> NetManager<B> {
 
     /// Create the kernel WireGuard interface. It is deleted by [`Self::teardown`].
     pub fn create_wireguard(&mut self) -> Result<()> {
-        self.journal.entries.interface = Some(self.dev.clone());
+        let before = self.journal.entries.interface.replace(self.dev.clone());
         self.journal.save()?;
         let result = self.backend.create_wireguard(&self.dev);
         if result.is_err() {
-            self.journal.entries.interface = None;
+            // An interface that was recorded already still has to be removed.
+            self.journal.entries.interface = before;
             self.journal.save()?;
         }
         result
@@ -1076,6 +1077,11 @@ mod tests {
             assert!(!s.manager().recover().unwrap(), "journal must be empty");
         }
         assert!(crashes > 20, "the failure point must cover the whole sequence");
+    }
+
+    /// Crash safety for any order of operations.
+    mod properties {
+        include!("manager_properties.rs");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Headless control of the VPN daemon.
 
 mod diagnose;
+mod extras;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -39,14 +40,9 @@ enum Action {
         name: Option<String>,
     },
     /// Give a profile another name
-    Rename {
-        profile: String,
-        name: String,
-    },
+    Rename { profile: String, name: String },
     /// Delete a profile
-    Remove {
-        profile: String,
-    },
+    Remove { profile: String },
     /// Show or change a profile's settings. They apply from the next connect
     Options {
         /// Profile name or id
@@ -58,17 +54,16 @@ enum Action {
     Connect {
         /// Profile name or id
         profile: String,
-        #[arg(long, short)]
-        username: Option<String>,
-        /// Read from standard input, one per line and as needed: the password,
-        /// the one-time code, the key passphrase, and codes the server asks for.
-        /// Ending the input gives no answer
-        #[arg(long)]
-        password_stdin: bool,
-        /// Return immediately
-        #[arg(long)]
-        no_wait: bool,
+        #[command(flatten)]
+        how: SignIn,
     },
+    /// Connect again after a connection ended by itself. Traffic stays blocked
+    /// until the new connection is up
+    Reconnect {
+        #[command(flatten)]
+        how: SignIn,
+    },
+    /// End the connection; traffic is then direct.
     Disconnect,
     /// Answer the server's question, such as for a one-time code, while it
     /// waits
@@ -112,6 +107,25 @@ enum Action {
     Stats,
     /// Check where IPv4, IPv6 and DNS traffic goes; fails if something leaks
     LeakCheck,
+    /// Print a script that completes the commands of vpnctl in a shell
+    Completions { shell: clap_complete::Shell },
+    /// Write the manual pages of vpnctl into a folder
+    ManPages { dir: PathBuf },
+}
+
+#[derive(clap::Args)]
+struct SignIn {
+    /// Asked for on a terminal if the profile needs one and none is given
+    #[arg(long, short)]
+    username: Option<String>,
+    /// Read from standard input, one per line and as needed: the password,
+    /// the one-time code, the key passphrase, and codes the server asks for.
+    /// Ending the input gives no answer
+    #[arg(long)]
+    password_stdin: bool,
+    /// Return immediately
+    #[arg(long)]
+    no_wait: bool,
 }
 
 #[derive(clap::Args, Default)]
@@ -513,17 +527,63 @@ async fn version_mismatch(client: &mut Client) -> Option<String> {
     }
 }
 
+/// Ask for what the profile needs, and connect.
+async fn connect(client: &mut Client, profile: &ProfileInfo, how: SignIn) -> Result<Reply> {
+    let SignIn { username, password_stdin, no_wait } = how;
+    let mut credentials = Credentials::default();
+    if profile.needs_credentials {
+        credentials.username = match username {
+            Some(name) => name,
+            // Standard input holds the secrets then, and only those.
+            None if password_stdin || !std::io::stdin().is_terminal() => bail!("this profile needs --username"),
+            None => prompt("Username", true)?.0.clone(),
+        };
+        credentials.password = if password_stdin {
+            read_secret(&mut std::io::stdin().lock(), "a password")?
+        } else {
+            prompt_secret("Password")?
+        };
+        if let Some(challenge) = &profile.static_challenge {
+            credentials.response = Some(answer(challenge, password_stdin)?);
+        }
+    }
+    if profile.needs_key_passphrase {
+        // Only used on this computer, and it may be empty.
+        credentials.key_passphrase = if password_stdin {
+            read_line(&mut std::io::stdin().lock())?.unwrap_or_default()
+        } else {
+            prompt_secret("Private key passphrase")?
+        };
+    }
+    if no_wait {
+        call(client, Command::Connect { profile_id: profile.id.clone(), credentials }).await
+    } else {
+        let status = connect_and_wait(client, &profile.id, credentials, password_stdin).await?;
+        Ok(Reply::Status(Box::new(status)))
+    }
+}
+
 async fn run(cli: Cli) -> Result<()> {
     // Before anything that needs the service: it may be what is wrong.
     if let Action::Diagnose { output, no_redact } = cli.action {
         return diagnose::run(output, !no_redact).await;
+    }
+    // These need no service.
+    match &cli.action {
+        Action::Completions { shell } => return extras::completions::<Cli>(*shell),
+        Action::ManPages { dir } => return extras::man_pages::<Cli>(dir),
+        _ => {}
     }
     let address = transport::address();
     let mut client =
         Client::connect(&address).await.map_err(|e| anyhow::anyhow!(unreachable_advice(e.kind(), &address, &e)))?;
     // Only a warning: disconnecting must work all the same.
     if let Some(message) = version_mismatch(&mut client).await {
-        eprintln!("vpnctl: warning: {message}");
+        if cli.json {
+            eprintln!("{}", extras::json_warning(&message));
+        } else {
+            eprintln!("vpnctl: warning: {message}");
+        }
     }
     let reply = match cli.action {
         Action::Status => call(&mut client, Command::Status).await?,
@@ -565,35 +625,15 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
-        Action::Connect { profile, username, password_stdin, no_wait } => {
+        Action::Connect { profile, how } => {
             let list = profiles(&mut client).await?;
-            let profile = find(&list, &profile)?;
-            let mut credentials = Credentials::default();
-            if profile.needs_credentials {
-                credentials.username = username.context("this profile needs --username")?;
-                credentials.password = if password_stdin {
-                    read_secret(&mut std::io::stdin().lock(), "a password")?
-                } else {
-                    prompt_secret("Password")?
-                };
-                if let Some(challenge) = &profile.static_challenge {
-                    credentials.response = Some(answer(challenge, password_stdin)?);
-                }
-            }
-            if profile.needs_key_passphrase {
-                // Only used on this computer, and it may be empty.
-                credentials.key_passphrase = if password_stdin {
-                    read_line(&mut std::io::stdin().lock())?.unwrap_or_default()
-                } else {
-                    prompt_secret("Private key passphrase")?
-                };
-            }
-            if no_wait {
-                call(&mut client, Command::Connect { profile_id: profile.id.clone(), credentials }).await?
-            } else {
-                let status = connect_and_wait(&mut client, &profile.id, credentials, password_stdin).await?;
-                Reply::Status(Box::new(status))
-            }
+            connect(&mut client, find(&list, &profile)?, how).await?
+        }
+        Action::Reconnect { how } => {
+            let Reply::Status(status) = call(&mut client, Command::Status).await? else { bail!("unexpected reply") };
+            let id = extras::reconnect_target(&status)?;
+            let list = profiles(&mut client).await?;
+            connect(&mut client, find(&list, &id)?, how).await?
         }
         Action::Respond { password_stdin } => {
             let Reply::Status(status) = call(&mut client, Command::Status).await? else { bail!("unexpected reply") };
@@ -648,9 +688,22 @@ async fn run(cli: Cli) -> Result<()> {
             call(&mut client, Command::Status).await?
         }
         Action::Stats => {
-            call(&mut client, Command::Subscribe).await?;
+            let Reply::Status(status) = call(&mut client, Command::Subscribe).await? else { bail!("unexpected reply") };
+            let mut note = extras::idle_note(status.state);
+            if let Some(text) = note {
+                eprintln!("{text}");
+            }
             loop {
-                if let ServerMsg::Event { event: Event::Telemetry(s) } = client.recv().await? {
+                let event = client.recv().await?;
+                if let ServerMsg::Event { event: Event::Status(status) } = &event {
+                    let now = extras::idle_note(status.state);
+                    if let Some(text) = now.filter(|_| now != note) {
+                        // Below the line of rates, if there is one.
+                        eprintln!("{}{text}", if cli.json || note.is_some() { "" } else { "\n" });
+                    }
+                    note = now;
+                }
+                if let ServerMsg::Event { event: Event::Telemetry(s) } = event {
                     if cli.json {
                         println!("{}", serde_json::to_string(&s)?);
                     } else {
@@ -668,6 +721,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Action::LeakCheck => call(&mut client, Command::LeakCheck).await?,
         Action::Diagnose { .. } => unreachable!("handled above"),
+        Action::Completions { .. } | Action::ManPages { .. } => unreachable!("handled above"),
     };
 
     if cli.json {
@@ -719,10 +773,16 @@ async fn main() -> std::process::ExitCode {
     if let Some(dir) = crash::user_dir() {
         crash::install("vpnctl", dir);
     }
-    match run(Cli::parse()).await {
+    let cli = Cli::parse();
+    let json = cli.json;
+    match run(cli).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("vpnctl: {e:#}");
+            if json {
+                eprintln!("{}", extras::json_error(&format!("{e:#}")));
+            } else {
+                eprintln!("vpnctl: {e:#}");
+            }
             std::process::ExitCode::FAILURE
         }
     }

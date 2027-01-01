@@ -15,6 +15,8 @@ path = "src/main.rs"
 vpnsuite-protocol.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
+clap_mangen.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 
@@ -23,6 +25,9 @@ rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Console"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

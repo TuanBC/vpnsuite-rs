@@ -129,16 +129,22 @@ check_semgrep() {
 }
 
 download_trivy() {
-    download trivy c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 \
-        "$github/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz"
+    local arch=64bit sha256=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+    if [[ "$(uname -m)" == aarch64 ]]; then
+        arch=ARM64 sha256=fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595
+    fi
+    download trivy "$sha256" \
+        "$github/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-$arch.tar.gz"
 }
 
 check_trivy() {
     download_trivy
     local skip=(--skip-dirs target --skip-dirs dist --skip-dirs engine/build --skip-dirs engine/third_party)
     trivy fs --quiet --scanners vuln,misconfig,secret --list-all-pkgs --format json --output "$reports/trivy.json" \
+        --ignorefile .trivyignore.yaml \
         "${skip[@]}" .
-    trivy convert --quiet --format table --exit-code 1 "$reports/trivy.json" || fail "trivy reported findings"
+    trivy convert --quiet --format table --exit-code 1 --ignorefile .trivyignore.yaml "$reports/trivy.json" ||
+        fail "trivy reported findings"
     jq -e '[.Results[]?.Packages[]?] | length > 100' "$reports/trivy.json" >/dev/null ||
         fail "trivy did not find the dependencies"
 }
@@ -258,7 +264,7 @@ check_sbom() {
     if [[ -n "${SBOMS:-}" ]]; then
         read -ra files <<<"$SBOMS"
     else
-        for file in dist/release/*.cdx.json dist/release-windows/*.cdx.json; do
+        for file in dist/release{,-arm64,-fedora,-windows}/*.cdx.json; do
             [[ -f "$file" ]] && files+=("$file")
         done
     fi

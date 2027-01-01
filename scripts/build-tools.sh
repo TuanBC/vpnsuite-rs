@@ -19,8 +19,17 @@ fail() {
 case "$(uname -s)" in
     Linux)
         exe=
-        auditable=(x86_64-unknown-linux-gnu.tar.xz 4c8d3b08c3c34e9f2333367224dbbfb4aab68067698b43de59fe19aded3416dd)
-        about=(x86_64-unknown-linux-musl 9099a59e820c38a68b9d65f300662a567d56562f9a10f6aa4c7e86c17c2566af)
+        case "$(uname -m)" in
+            x86_64)
+                auditable=(x86_64-unknown-linux-gnu.tar.xz 4c8d3b08c3c34e9f2333367224dbbfb4aab68067698b43de59fe19aded3416dd)
+                about=(x86_64-unknown-linux-musl 9099a59e820c38a68b9d65f300662a567d56562f9a10f6aa4c7e86c17c2566af)
+                ;;
+            aarch64)
+                auditable=(aarch64-unknown-linux-gnu.tar.xz bcb2d46002a8dd8e94d0d669cb39d38c9651db2ae5d1f3f1f1bab516ee1e212c)
+                about=(aarch64-unknown-linux-musl af5169282fb6f84e13471493f405437e43ac517744c9ae12fbe2cdf0a6f0e5a8)
+                ;;
+            *) fail "unsupported processor: $(uname -m)" ;;
+        esac
         ;;
     MINGW* | MSYS*)
         exe=.exe

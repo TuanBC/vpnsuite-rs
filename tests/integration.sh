@@ -150,6 +150,14 @@ socket.socket(type=socket.SOCK_DGRAM).sendto(b"x", (sys.argv[1], int(sys.argv[2]
 
 connect() { echo "${2:-test}" | ctl connect "$1" -u "${3:-test}" --password-stdin >/dev/null; }
 
+# The full tunnel again, with its private key encrypted.
+encrypted_key_profile() {
+    sed -n '/^<key>$/,/^<\/key>$/p' "$lab_dir/profiles/full.ovpn" | sed '1d;$d' |
+        openssl pkey -aes256 -passout 'pass:secret phrase' >"$work/locked.key"
+    awk -v key="$work/locked.key" '/^<key>$/ { print; while ((getline line < key) > 0) print line; skip = 1; next }
+        /^<\/key>$/ { skip = 0 } !skip' "$lab_dir/profiles/full.ovpn" >"$work/locked.ovpn"
+}
+
 # A maintainer script of the package, as build-deb.sh writes it.
 maintainer_script() { sed -n "/<<'$1'\$/,/^$1\$/p" "$root/packaging/linux/build-deb.sh" | sed '1d;$d'; }
 
@@ -188,6 +196,15 @@ test_basics() {
     check "  the engine runs without privileges" unprivileged ovpn3-engine
     check "a second connect is refused" bash -c "! echo x | ip netns exec ovl-client '$bin/vpnctl' connect split -u test --password-stdin 2>/dev/null"
     ctl disconnect >/dev/null
+
+    # As a script or a service does it: no terminal, everything on standard input.
+    encrypted_key_profile
+    check "an encrypted key is imported" ctl import "$work/locked.ovpn"
+    check "  a wrong passphrase is refused" bash -c "! printf 'test\nwrong\n' | setsid -w ip netns exec ovl-client '$bin/vpnctl' connect locked -u test --password-stdin 2>/dev/null"
+    check "  password and passphrase connect" bash -c "printf 'test\nsecret phrase\n' | setsid -w ip netns exec ovl-client '$bin/vpnctl' connect locked -u test --password-stdin"
+    check "  traffic uses the tunnel" in_tunnel
+    ctl disconnect >/dev/null
+    ctl remove locked >/dev/null
 
     check "legacy (AES-128-CBC, TCP, like VPN Gate) connects" connect legacy vpn vpn
     check "  traffic uses the tunnel" bash -c "[[ '$(web)' == 10.8.1.* ]]"
@@ -402,6 +419,12 @@ test_blocked() {
     "$lab" start-server full >/dev/null 2>&1
     check "  connects when the server answers" until_true 40 is state connected
     check "  through the tunnel" in_tunnel
+
+    crash_engine
+    check "reconnect takes up the ended connection" bash -c "echo test | ip netns exec ovl-client '$bin/vpnctl' reconnect -u test --password-stdin"
+    check "  through the tunnel" in_tunnel
+    check "  and refuses while it is up" bash -c "! echo test | ip netns exec ovl-client '$bin/vpnctl' reconnect -u test --password-stdin 2>/dev/null"
+    check "  which stays up" in_tunnel
 
     crash_engine
     check "another profile connects from blocked" connect split

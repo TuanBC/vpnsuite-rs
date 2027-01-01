@@ -848,3 +848,7 @@ mod tests {
         assert!(is_placeholder_server(ip("fec0:0:0:ffff::1")) && !is_placeholder_server(ip("fd00::1")));
     }
 }
+
+#[cfg(test)]
+#[path = "windows_logic_properties.rs"]
+mod properties;
