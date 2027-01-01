@@ -159,10 +159,10 @@ function Start-Server {
         "-kernel `"$dir\vmlinuz`" -initrd `"$dir\initrd`" -append `"console=ttyS0 quiet panic=-1 loglevel=3`" " +
         "2>`"$work\qemu-errors.log`""
     Set-Content (Join-Path $work 'server.cmd') $command
-    Start-Process cmd.exe -ArgumentList "/c `"$work\server.cmd`"" -WindowStyle Hidden
+    $shell = Start-Process cmd.exe -ArgumentList "/c `"$work\server.cmd`"" -WindowStyle Hidden -PassThru
 
-    $null = Wait-Until { (Get-Console) -match 'E2E-SERVER-(READY|FAILED)' -or
-            -not (Get-Process qemu-system-x86_64 -ErrorAction SilentlyContinue) } 300
+    # cmd ends when QEMU does. QEMU itself may not be there yet at the first look.
+    $null = Wait-Until { (Get-Console) -match 'E2E-SERVER-(READY|FAILED)' -or $shell.HasExited } 300
     if ((Get-Console) -notmatch 'E2E-SERVER-READY') {
         Get-Content "$work\qemu-errors.log" -ErrorAction SilentlyContinue | Out-Host
         Get-Console | Out-Host
@@ -216,7 +216,13 @@ function Test-Protocol([string] $Id, [string] $File, [string] $TunnelPrefix, [st
             Wait-Until { (Get-Console) -match "query\[A\] $testName from $([regex]::Escape($TunnelPrefix))" } 15
         }
         Check 'other names do not go there' {
-            (Get-Address 'github.com') -and (Get-Console) -notmatch 'query\[\w+\] github\.com from'
+            $found = Get-Address 'github.com'
+            # The log arrives with a delay: once a later question of the VPN's is in
+            # it, one for github.com would be too.
+            $later = New-TestName
+            $null = Get-Address $later
+            $logged = Wait-Until { (Get-Console) -match "query\[A\] $later from" } 15
+            $found -and $logged -and (Get-Console) -notmatch 'query\[\w+\] github\.com from'
         }
         Check 'what is not meant for the VPN still arrives' {
             (Find-NetRoute -RemoteIPAddress 1.1.1.1 | Select-Object -First 1).InterfaceAlias -ne 'vpnsuite0' -and
@@ -299,7 +305,9 @@ function Restore-All {
         # It stops the service, which undoes its changes.
         Try-It 'uninstall' {
             $null = Invoke-Limited $uninstaller.FullName '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/PURGE' 120
-            Start-Sleep 5
+            # It works on from a copy of itself, which removes this file last. What
+            # follows must not get in its way.
+            if (-not (Wait-Until { -not (Test-Path $uninstaller.FullName) } 90)) { Write-Host '  still there' }
         }
     }
     Try-It 'stop what still runs' {
