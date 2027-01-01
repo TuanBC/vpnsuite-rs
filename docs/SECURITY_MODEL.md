@@ -59,6 +59,16 @@ Details that matter:
   the packet filter, which is told by its status (`blocked` in `tests/integration.sh`, and `tests/package.sh` in a virtual
   machine).
 
+## Importing from a link
+
+A link is downloaded by the app or `vpnctl`, with the user's own rights; the service has no code that fetches anything.
+Only `https` is used, with certificate verification that cannot be turned off, also after redirects; size and time are
+limited. The result goes to the service as the text of a file does and is checked the same way, and no file that it names
+is read. The user sees the sender and the VPN servers before it is saved. A valid certificate only says which host sent
+the file, not that the host or the profile is honest. The download takes the way the computer's traffic takes at that
+moment: through the VPN if one is connected, and not at all while traffic is blocked. Tested against a server in the test
+process (`crates/fetch`), not against a public one.
+
 ## What stays outside the tunnel on purpose
 
 - The **VPN server's address**, for the VPN's own programs and the profile's ports only. On Linux they are told apart by

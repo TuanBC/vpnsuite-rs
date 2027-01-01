@@ -482,4 +482,10 @@ export component ConnectionView inherits VerticalLayout {
         enabled: AppState.service-available;
         clicked => { AppState.import(); }
     }
+    if !AppState.session: ActionButton {
+        text: "Import from a link";
+        height: 34px;
+        enabled: AppState.service-available;
+        clicked => { AppState.open-link(); }
+    }
 }

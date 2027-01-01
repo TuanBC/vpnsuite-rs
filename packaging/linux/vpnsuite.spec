@@ -9,6 +9,7 @@ Release:        1%{?dist}
 Summary:        Desktop VPN client for OpenVPN and WireGuard with pause and resume
 License:        GPL-3.0-only WITH additional-permission AND MPL-2.0
 # Libraries the programs link to are found by rpmbuild; these are loaded or run.
+Requires:       ca-certificates
 Requires:       iproute
 Requires:       nftables
 Requires:       systemd

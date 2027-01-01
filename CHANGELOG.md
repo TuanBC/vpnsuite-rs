@@ -11,6 +11,9 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   in. Graphical program `vpn-gui` and command line `vpnctl`.
 - The app's window can be used at its smallest size: it scrolls where the content is longer, and Rename, Delete and
   the sign-in work from the keyboard. Looked at on a virtual X display on Linux only.
+- Import a profile from an `https://` address, in the app (**Import from a link**) and with `vpnctl import URL`. The
+  app or `vpnctl` downloads it, never the service; the host that sent it and the VPN servers are shown before it is saved.
+  Tested against a test server on Linux; on Windows it is built only.
 - One-time codes: asked for by the profile (`static-challenge`), or by the server while signing in. `vpnctl respond`
   answers a waiting server. Checked by hand on Linux only.
 - Sign-in with a browser (`WEB_AUTH`, `OPEN_URL`, pending authentication): the app shows the server's page and opens it

@@ -25,7 +25,9 @@ leave it.
   address** of a network interface. Remove that line before importing if you do not want this.
 - **While paused** the session stays signed in, so keepalives still go to the server. WireGuard can be told to send nothing
   at all ("Send nothing at all while paused", or `vpnctl pause --dormant`).
-- **While not connected,** VPN Suite sends nothing.
+- **Import from a link,** only when you ask for it: the app or `vpnctl` looks up and contacts the host in the address
+  (and those it redirects to) over HTTPS, and asks for that path with `vpnsuite` and its version as the user agent.
+- **While not connected,** VPN Suite sends nothing else.
 
 `vpnctl leak-check` sends no packets: it asks the operating system which way it *would* send traffic.
 

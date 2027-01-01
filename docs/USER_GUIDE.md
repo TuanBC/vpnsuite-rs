@@ -124,6 +124,29 @@ Commands in profiles (`up`, `PostUp`, plugins) are never run.
 The import also says when a profile weakens security, for example by turning encryption off or by not requiring a server
 certificate. The profile is still used.
 
+### Import from a link
+
+A provider or administrator may hand out an `https://` address instead of a file. In the app choose **Import from a
+link**, or:
+
+```bash
+vpnctl import https://vpn.example.com/office.ovpn --name office
+```
+
+The file is downloaded, then you are shown the host that sent it and the VPN servers it names, and it is saved only after
+you say so. Check them: whoever writes a profile decides where your traffic goes. In a script, `--yes` saves without
+asking; without it and without a terminal, nothing is saved.
+
+- Only `https` is downloaded, with the server's certificate checked against those your system trusts. Redirects are
+  followed, to `https` addresses only. An address with a name and password in it is refused.
+- The download gives up after 20 seconds or 256 KiB.
+- The file has to carry its certificates and keys inside it: nothing it names is read from your computer.
+- The app or `vpnctl` downloads it, as you, never the VPN service. An `HTTPS_PROXY` environment variable is used. A web
+  page that asks you to sign in before it gives the file is not supported: download it with your browser and import the
+  file.
+- A link can hold a secret of its own. It is not logged or saved by VPN Suite, but your shell keeps commands in its
+  history.
+
 ### A new file for a profile
 
 When you are sent a new configuration, choose **Replace from file** under the profile's **…** button, or run

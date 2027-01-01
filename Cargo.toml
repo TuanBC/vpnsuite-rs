@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "engine",
     "crates/protocol",
+    "crates/fetch",
     "crates/core-net",
     "crates/backend",
     "crates/backend-openvpn",
@@ -21,6 +22,7 @@ license = "GPL-3.0-only" # with an additional permission, see LICENSE-EXCEPTION.
 [workspace.dependencies]
 ovpn-engine = { path = "engine" }
 vpnsuite-protocol = { path = "crates/protocol" }
+vpnsuite-fetch = { path = "crates/fetch" }
 vpnsuite-core-net = { path = "crates/core-net" }
 vpnsuite-backend = { path = "crates/backend" }
 vpnsuite-backend-openvpn = { path = "crates/backend-openvpn" }

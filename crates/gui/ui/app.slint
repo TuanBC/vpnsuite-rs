@@ -303,6 +303,56 @@ component ProfileSettings inherits Overlay {
     ActionButton { text: "Remove these settings"; height: 34px; enabled: !AppState.option-saving; clicked => { AppState.reset-options(); } }
 }
 
+// A profile from an https address: downloaded, shown, and saved only then.
+component ImportLink inherits Overlay {
+    escape => { AppState.close-link(); }
+    init => { address.focus(); }
+    spacing: 8px;
+
+    Text { text: "Import from a link"; color: Theme.text; font-size: 18px; font-weight: 600; }
+    Note {
+        text: "The https address of an .ovpn or WireGuard .conf file with its keys inside. This program downloads it, not the VPN service.";
+    }
+    address := LineEdit {
+        text <=> AppState.link-url;
+        placeholder-text: "https://";
+        accessible-label: "Address of the profile";
+        edited => { AppState.link-edited(); }
+        accepted => { AppState.download-link(); }
+    }
+    if AppState.link-error != "": HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout { alignment: center; Icon { source: Icons.alert; colorize: Theme.critical; size: 18px; } }
+        Text {
+            horizontal-stretch: 1;
+            text: AppState.link-error;
+            color: Theme.text;
+            font-size: 13px;
+            wrap: word-wrap;
+            accessible-role: text;
+            accessible-label: self.text;
+        }
+    }
+    if AppState.link-found != "": Selectable { text: AppState.link-found; accessible-label: AppState.link-found; }
+    HorizontalLayout {
+        spacing: 10px;
+        ActionButton { text: "Cancel"; horizontal-stretch: 1; clicked => { AppState.close-link(); } }
+        if AppState.link-found == "": ActionButton {
+            text: AppState.link-busy ? "Downloading…" : "Download";
+            primary: true;
+            horizontal-stretch: 1;
+            enabled: !AppState.link-busy && AppState.link-url != "";
+            clicked => { AppState.download-link(); }
+        }
+        if AppState.link-found != "": ActionButton {
+            text: "Import";
+            primary: true;
+            horizontal-stretch: 1;
+            clicked => { AppState.import-link(); }
+        }
+    }
+}
+
 component About inherits Overlay {
     in property <string> version;
     in property <string> service-version;
@@ -326,7 +376,7 @@ export component AppWindow inherits Window {
     in property <string> service-version;
     in-out property <int> view;
     property <bool> about;
-    property <bool> modal: AppState.asking || AppState.editing || root.about;
+    property <bool> modal: AppState.asking || AppState.editing || AppState.linking || root.about;
 
     function show-view(view: int) {
         root.view = view;
@@ -411,6 +461,7 @@ export component AppWindow inherits Window {
     }
 
     if AppState.editing: ProfileSettings { width: 100%; height: 100%; }
+    if AppState.linking: ImportLink { width: 100%; height: 100%; }
     if AppState.asking: SignIn { width: 100%; height: 100%; }
     if root.about: About { width: 100%; height: 100%; version: root.version; service-version: root.service-version; close => { root.about = false; keys.focus(); } }
 }

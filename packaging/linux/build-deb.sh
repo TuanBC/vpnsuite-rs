@@ -114,7 +114,7 @@ Section: net
 Priority: optional
 Architecture: $ARCH
 Maintainer: The vpnsuite authors <root@localhost>
-Depends: $LINKED, iproute2, nftables, systemd, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0
+Depends: $LINKED, ca-certificates, iproute2, nftables, systemd, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0
 Recommends: xdg-desktop-portal, gnome-keyring | kwalletmanager
 Description: desktop VPN client for OpenVPN and WireGuard with pause and resume
  Privileged daemon (vpn-daemon) run by systemd, the ovpn3-engine tunnel

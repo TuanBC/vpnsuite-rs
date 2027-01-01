@@ -32,12 +32,18 @@ enum Action {
     Status,
     /// List imported profiles
     Profiles,
-    /// Import an .ovpn or WireGuard .conf file, including the files it refers to
+    /// Import an .ovpn or WireGuard .conf file, including the files it refers
+    /// to, or download one from an https:// address
     Import {
+        /// A file, or an https:// address. One that is downloaded must have its
+        /// keys and certificates inside it
         file: PathBuf,
         /// Defaults to the file name
         #[arg(long)]
         name: Option<String>,
+        /// Do not ask before saving a downloaded profile
+        #[arg(long, short)]
+        yes: bool,
     },
     /// Take a profile's configuration from another file. Its name, settings and
     /// the sign-in that the app saved stay
@@ -310,6 +316,42 @@ fn read_config(file: &std::path::Path) -> Result<String> {
         ProfileKind::OpenVpn => inline_external_files(&text, base)?,
         ProfileKind::WireGuard => text,
     })
+}
+
+/// Download a profile, show where it leads, and ask whether to keep it.
+/// Returns its name and text.
+async fn download(url: String, name: Option<String>, yes: bool) -> Result<(String, String)> {
+    let mut found = tokio::task::spawn_blocking(move || vpnsuite_fetch::download(&url)).await??;
+    let name = name.unwrap_or(std::mem::take(&mut found.name));
+    // On standard error, so that `--json` output stays as it is.
+    eprintln!("{}", describe_download(&found, &name));
+    if !yes && !confirmed()? {
+        bail!("not imported");
+    }
+    Ok((name, std::mem::take(&mut found.config.0)))
+}
+
+fn describe_download(found: &vpnsuite_fetch::Downloaded, name: &str) -> String {
+    let mut text = format!(
+        "Downloaded from: {}\nVPN server:      {}\nName:            {}",
+        found.from,
+        found.servers.join(", "),
+        printable(name)
+    );
+    if !found.weaknesses.is_empty() {
+        text += &format!("\nWeak security: this profile {}", found.weaknesses.join("; it "));
+    }
+    text
+}
+
+fn confirmed() -> Result<bool> {
+    if !std::io::stdin().is_terminal() {
+        bail!("not imported: add --yes to save a downloaded profile without being asked");
+    }
+    eprint!("Import it? [y/N] ");
+    std::io::stderr().flush()?;
+    let answer = read_line(&mut std::io::stdin().lock())?.unwrap_or_default();
+    Ok(matches!(answer.0.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
 /// One line without its end, or `None` at the end of the input.
@@ -667,9 +709,15 @@ async fn run(cli: Cli) -> Result<()> {
     let reply = match cli.action {
         Action::Status => call(&mut client, Command::Status).await?,
         Action::Profiles => call(&mut client, Command::ListProfiles).await?,
-        Action::Import { file, name } => {
-            let config = read_config(&file)?;
-            let name = name.or_else(|| Some(file.file_stem()?.to_string_lossy().into_owned())).unwrap_or_default();
+        Action::Import { file, name, yes } => {
+            let (name, config) = match file.to_str().filter(|f| vpnsuite_fetch::is_url(f)) {
+                Some(url) => download(url.to_owned(), name, yes).await?,
+                None => {
+                    let config = read_config(&file)?;
+                    let name = name.or_else(|| Some(file.file_stem()?.to_string_lossy().into_owned()));
+                    (name.unwrap_or_default(), config)
+                }
+            };
             call(&mut client, Command::ImportProfile { name, config }).await?
         }
         Action::Replace { profile, file } => {

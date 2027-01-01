@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
+use vpnsuite_fetch::Downloaded;
 use vpnsuite_protocol::redact::Redactor;
 use vpnsuite_protocol::time::{iso8601, time_of_day};
 use vpnsuite_protocol::{
@@ -55,6 +56,10 @@ pub struct Ui {
     /// The error the user has dismissed.
     dismissed: Option<String>,
     asking: Asking,
+    /// What was downloaded from a link and is being looked at.
+    fetched: Option<Box<Downloaded>>,
+    /// Of the download that is wanted.
+    fetch_number: u32,
     /// Where the sign-in that the dialog asks for would go.
     asked_to: Destination,
     profiles: Vec<ProfileInfo>,
@@ -121,6 +126,8 @@ impl Ui {
             status_at: Instant::now(),
             dismissed: None,
             asking: Asking::SignIn,
+            fetched: None,
+            fetch_number: 0,
             asked_to: Destination::default(),
             profiles: vec![],
             samples: VecDeque::new(),
@@ -379,6 +386,7 @@ impl Ui {
                 state.set_leak_report(report.into());
                 state.set_leak_bad(bad);
             }
+            ToUi::Downloaded(number, result) => self.downloaded(number, result),
             ToUi::OptionsSaved(result) => {
                 let state = self.state();
                 state.set_option_saving(false);
@@ -403,6 +411,66 @@ impl Ui {
             }
             ToUi::Answered(_) => self.raise(),
         }
+    }
+
+    /// Open the page for importing from a link, or close it. A download that
+    /// is still running is then no longer wanted.
+    fn show_link(&mut self, open: bool) {
+        self.forget_download();
+        let state = self.state();
+        state.set_link_url(SharedString::new());
+        state.set_linking(open);
+    }
+
+    fn forget_download(&mut self) {
+        self.fetched = None;
+        self.fetch_number = self.fetch_number.wrapping_add(1);
+        let state = self.state();
+        state.set_link_busy(false);
+        state.set_link_found(SharedString::new());
+        state.set_link_error(SharedString::new());
+    }
+
+    fn download_link(&mut self) {
+        let url = self.state().get_link_url().trim().to_owned();
+        if url.is_empty() || self.state().get_link_busy() {
+            return;
+        }
+        self.forget_download();
+        self.state().set_link_busy(true);
+        self.request(ToLink::Download { number: self.fetch_number, url });
+    }
+
+    fn downloaded(&mut self, number: u32, result: Result<Box<Downloaded>, String>) {
+        if number != self.fetch_number || !self.state().get_linking() {
+            return;
+        }
+        let state = self.window.global::<AppState>();
+        state.set_link_busy(false);
+        match result {
+            Ok(found) => {
+                let mut text = format!(
+                    "Downloaded from: {}\nVPN server: {}\nName: {}",
+                    found.from,
+                    found.servers.join(", "),
+                    found.name
+                );
+                if !found.weaknesses.is_empty() {
+                    text += &format!("\nWeak security: this profile {}", found.weaknesses.join("; it "));
+                }
+                state.set_link_found(text.into());
+                self.fetched = Some(found);
+            }
+            Err(e) => state.set_link_error(e.into()),
+        }
+    }
+
+    /// Save what was downloaded, which the user has seen.
+    fn import_link(&mut self) {
+        let Some(mut found) = self.fetched.take() else { return };
+        let (name, config) = (std::mem::take(&mut found.name), std::mem::take(&mut found.config.0));
+        self.send(Command::ImportProfile { name, config });
+        self.show_link(false);
     }
 
     fn ask(
@@ -907,6 +975,11 @@ pub fn wire(window: &AppWindow) {
     state.on_pause_custom(|text| act(|ui| ui.pause_custom(&text)));
     state.on_resume(|| act(|ui| ui.send(Command::Resume)));
     state.on_import(|| act(|ui| ui.request(ToLink::Import(vec![]))));
+    state.on_open_link(|| act(|ui| ui.show_link(true)));
+    state.on_link_edited(|| act(|ui| ui.forget_download()));
+    state.on_download_link(|| act(|ui| ui.download_link()));
+    state.on_import_link(|| act(|ui| ui.import_link()));
+    state.on_close_link(|| act(|ui| ui.show_link(false)));
     state.on_replace(|p| act(|ui| ui.request(ToLink::Replace(p.id.to_string()))));
     // The saved sign-in goes once the service reports the profile gone.
     state.on_remove(|p| act(|ui| ui.send(Command::RemoveProfile { profile_id: p.id.to_string() })));

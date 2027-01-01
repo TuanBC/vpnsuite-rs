@@ -12,6 +12,7 @@ name = "vpn-gui"
 path = "src/main.rs"
 
 [dependencies]
+vpnsuite-fetch.workspace = true
 vpnsuite-protocol.workspace = true
 anyhow.workspace = true
 serde.workspace = true

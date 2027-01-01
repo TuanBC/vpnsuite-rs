@@ -12,6 +12,7 @@ name = "vpnctl"
 path = "src/main.rs"
 
 [dependencies]
+vpnsuite-fetch.workspace = true
 vpnsuite-protocol.workspace = true
 anyhow.workspace = true
 clap.workspace = true

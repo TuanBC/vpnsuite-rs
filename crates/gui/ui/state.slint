@@ -117,6 +117,19 @@ export global AppState {
     // Not needed to answer a question that ended the session
     in property <bool> ask-password: true;
 
+    // Importing a profile from an https address
+    in-out property <bool> linking;
+    in-out property <string> link-url;
+    in property <bool> link-busy;
+    // What was downloaded, for the user to look at; empty until then
+    in property <string> link-found;
+    in property <string> link-error;
+    callback open-link();
+    callback link-edited();
+    callback download-link();
+    callback import-link();
+    callback close-link();
+
     // The page for a profile's own settings
     in-out property <bool> editing;
     in property <ProfileRow> editing-for;

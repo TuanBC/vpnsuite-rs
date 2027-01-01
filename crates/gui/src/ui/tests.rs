@@ -737,3 +737,50 @@ fn a_new_message_is_scrolled_into_view() {
     settle();
     assert!(in_reach(&window, "Dismiss"));
 }
+
+#[test]
+fn a_profile_from_a_link_is_saved_only_after_it_was_shown() {
+    let (window, mut rx) = lab(Settings::default());
+    window.window().set_size(slint::LogicalSize::new(400., 2000.));
+    snapshot(vec![], Status::default());
+    let state = window.global::<AppState>();
+    state.set_service_available(true);
+    settle();
+    sent(&mut rx);
+    assert!(labelled(&window, "Import from a link"));
+    let downloaded = || {
+        Box::new(vpnsuite_fetch::Downloaded {
+            from: "files.example".into(),
+            servers: vec!["vpn.example:1194".into()],
+            weaknesses: vec![],
+            name: "office".into(),
+            config: vpnsuite_protocol::Secret("remote vpn.example".into()),
+        })
+    };
+    state.invoke_open_link();
+    state.set_link_url("https://files.example/office.ovpn".into());
+    state.invoke_download_link();
+    let requests = sent(&mut rx);
+    let [ToLink::Download { number, url }] = &requests[..] else { panic!("no download") };
+    assert_eq!(url, "https://files.example/office.ovpn");
+
+    // The answer to a download that was given up is dropped.
+    state.invoke_close_link();
+    update(ToUi::Downloaded(*number, Ok(downloaded())));
+    state.invoke_import_link();
+    assert!(!state.get_linking() && state.get_link_found().is_empty() && sent(&mut rx).is_empty());
+
+    state.invoke_open_link();
+    state.set_link_url("https://files.example/office.ovpn".into());
+    state.invoke_download_link();
+    let requests = sent(&mut rx);
+    let [ToLink::Download { number, .. }] = &requests[..] else { panic!("no download") };
+    update(ToUi::Downloaded(*number, Ok(downloaded())));
+    settle();
+    assert!(state.get_link_found().contains("vpn.example:1194") && labelled(&window, "Import"));
+    assert!(sent(&mut rx).is_empty(), "nothing is saved yet");
+    state.invoke_import_link();
+    let requests = sent(&mut rx);
+    assert!(matches!(&requests[..], [ToLink::Command(Command::ImportProfile { name, .. })] if name == "office"));
+    assert!(!state.get_linking());
+}

@@ -56,7 +56,7 @@ Whoever installs it with `sudo` may control the VPN. To let another account: `su
 Or from a terminal:
 
 ```bash
-vpnctl import office.ovpn            # or a WireGuard .conf file
+vpnctl import office.ovpn            # or a WireGuard .conf file, or an https:// address of one
 vpnctl connect office -u alice
 vpnctl pause 15m
 vpnctl resume
