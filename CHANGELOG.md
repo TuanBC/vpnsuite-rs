@@ -19,8 +19,9 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - Settings per profile, in the app (**…** → **Settings**) and with `vpnctl options`: own DNS servers and MTU; for OpenVPN also UDP or
   TCP, one of the profile's servers, TLS 1.3 or newer, an HTTP proxy, and not giving up a first connection.
 - A setting per profile to block the local network while connected (`vpnctl options NAME --local-network block`).
-  DHCP and IPv6 neighbor discovery keep working; by default the local network stays reachable, as before. Tested on
-  Linux (IPv4); on Windows it is built only.
+  DHCP and IPv6 neighbor discovery keep working; by default the local network stays reachable, as before. The VPN's
+  own subnet and name servers are reached through the tunnel, also where the local network has the same addresses.
+  Tested on Linux, IPv4 and IPv6; on Windows it is built only.
 - **Replace from file** in the app, and `vpnctl replace NAME FILE`: another configuration for a profile, which keeps its
   name, settings and saved sign-in.
 - The public key of a WireGuard profile is shown, in `vpnctl profiles` and in the app (the profile's Settings, and

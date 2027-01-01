@@ -984,6 +984,44 @@ test_ipv6() {
     ctl disconnect >/dev/null
     check "  disconnect restores everything" clean
 
+    # A local network with public addresses and a router at one of them, as most
+    # IPv6 networks are, and another machine on it.
+    local gateway_if
+    gateway_if="$(ip -n ovl-gw1 -o -4 addr show | awk '$4=="10.80.1.1/24"{print $2}')"
+    ip -n ovl-client -6 addr add 2001:db8:1::2/64 dev eth0 nodad
+    ip -n ovl-gw1 -6 addr add 2001:db8:1::1/64 dev "$gateway_if" nodad
+    ip -n ovl-gw1 -6 addr add 2001:db8:1::50/64 dev "$gateway_if" nodad
+    ip -n ovl-client -6 route replace default via 2001:db8:1::1 dev eth0 metric 100
+    ip -n ovl-inet -6 route add 2001:db8:1::/64 via 2001:db8:90:1::1
+    local profile
+    check "IPv6 through a router with a public address" until_true 10 is web6 2001:db8:1::2
+    check "  where another machine answers" lan_ping 2001:db8:1::50
+    for profile in full six split; do
+        ctl options "$profile" --local-network block >/dev/null
+        check "  $profile, local network blocked, connects" connect "$profile"
+        check "    another machine on it does not answer" not lan_ping 2001:db8:1::50
+        check "    nor to a program that picks the adapter" not lan_ping 2001:db8:1::50 -I eth0
+        check "    nor does the router, to such a program" not lan_ping 2001:db8:1::1 -I eth0
+        check "    nor one with a private address" not lan_ping fd80:1::1 -I eth0
+        case "$profile" in
+            full)
+                check "    IPv6 is blocked" equal "$(web6)" ""
+                check "    a route through the router can still be added" \
+                    client ip -6 route add 2001:db8:80::99/128 via 2001:db8:1::1 dev eth0
+                client ip -6 route del 2001:db8:80::99/128
+                ;;
+            six) check "    IPv6 uses the tunnel" bash -c "[[ '$(web6)' == fd08:3::* ]]" ;;
+            split) check "    IPv6 through the router still works" equal "$(web6)" 2001:db8:1::2 ;;
+        esac
+        ctl disconnect >/dev/null
+        ctl options "$profile" --reset >/dev/null
+    done
+    ip -n ovl-inet -6 route del 2001:db8:1::/64
+    ip -n ovl-gw1 -6 addr del 2001:db8:1::1/64 dev "$gateway_if"
+    ip -n ovl-gw1 -6 addr del 2001:db8:1::50/64 dev "$gateway_if"
+    ip -n ovl-client -6 addr del 2001:db8:1::2/64 dev eth0
+    ip -n ovl-client -6 route replace default via fd80:1::1 dev eth0 metric 100
+
     # IPv6 turned off everywhere and then on again for one interface.
     client sysctl -qw net.ipv6.conf.all.disable_ipv6=1
     client sysctl -qw net.ipv6.conf.eth0.disable_ipv6=0
@@ -1395,6 +1433,55 @@ test_options() {
     check "    not for the adapter either" not lan_ping 10.80.1.50 -I eth0
     ctl disconnect >/dev/null
     ctl remove wider >/dev/null
+
+    # More networks on the link than get routes of their own. A split tunnel,
+    # where nothing else holds them.
+    local i
+    for i in $(seq 1 40); do
+        ip -n ovl-client addr add "172.20.$i.2/24" dev eth0
+        ip -n ovl-gw1 addr add "172.20.$i.50/24" dev "$(ip -n ovl-gw1 -o -4 addr show | awk '$4=="10.80.1.1/24"{print $2}')"
+    done
+    ctl options split --local-network block >/dev/null
+    check "with 40 more local networks, connects" connect split
+    check "  the first is refused" not lan_ping 172.20.1.50
+    check "  and the last" not lan_ping 172.20.40.50
+    check "    for the adapter too" not lan_ping 172.20.40.50 -I eth0
+    ctl disconnect >/dev/null
+    ctl options split --reset >/dev/null
+    for i in $(seq 1 40); do ip -n ovl-client addr del "172.20.$i.2/24" dev eth0; done
+
+    # The VPN's subnet is also a network on the link.
+    ip -n ovl-client addr add 10.8.0.50/24 dev eth0
+    check "with the VPN's subnet on the local link too, connects" connect full
+    check "  its name server answers" equal "$(lookup)" 10.8.0.1
+    ctl disconnect >/dev/null
+    ip -n ovl-client addr del 10.8.0.50/24 dev eth0
+
+    # The VPN's name server has the router's address, then another local one.
+    local server names
+    for server in 10.80.1.1 10.80.1.53; do
+        ip -n ovl-inet addr add "$server/32" dev lo
+        ip netns exec ovl-inet python3 -I "$root/tests/lab/helpers/dns.py" --bind "$server" \
+            --pidfile "$work/names.pid" >"$work/names.log" 2>&1 &
+        names=$!
+        (cat "$lab_dir/profiles/full.ovpn"; echo 'pull-filter ignore "dhcp-option DNS"'
+            echo "dhcp-option DNS $server") >"$work/lanns.ovpn"
+        ctl import "$work/lanns.ovpn" >/dev/null
+        ctl options lanns --local-network block >/dev/null
+        check "a name server of the VPN at $server, in the local network, connects" connect lanns
+        check "  and answers through the tunnel" until_true 5 is lookup "$server"
+        check "  the rest of the local network stays closed" not lan_ping 10.80.1.50
+        "$lab" uplink eth0 down >/dev/null 2>&1
+        check "  after a change of network, connected again" until_true 30 session_moved
+        "$lab" uplink eth0 up >/dev/null 2>&1
+        check "  and back" until_true 30 session_moved
+        check "    with the name server" until_true 5 is lookup "$server"
+        ctl disconnect >/dev/null
+        ctl remove lanns >/dev/null
+        kill "$names"
+        wait "$names" 2>/dev/null
+        ip -n ovl-inet addr del "$server/32" dev lo
+    done
     check "  which can be undone" bash -c "ip netns exec ovl-client '$bin/vpnctl' options full --local-network allow &&
         ip netns exec ovl-client '$bin/vpnctl' options full | grep -q 'No settings'"
 

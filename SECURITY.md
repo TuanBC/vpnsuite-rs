@@ -39,7 +39,8 @@ filters of this program's provider) repeats that for traffic that does not follo
   to them are refused in a full tunnel. The other VPN's own connection to its servers is held like any other traffic, so it
   goes through this tunnel or is refused. This is tested with a stand-in interface, not with Tailscale or another VPN.
 - "Local network" means private and link-local ranges only. A public range that the network declares to be local goes
-  through the tunnel. DHCP and neighbor discovery stay open.
+  through the tunnel. DHCP and neighbor discovery stay open. Where it is refused, the filter refuses every such network;
+  only the first 32 also get refusing routes of their own.
 - To find a server's address while the tunnel is down, the daemon reads the hosts file, then asks the name servers that
   were in use before the VPN, completing a single word with the search domains of that time. For WireGuard, the system is
   asked as a last resort; what it sends is held by the same filter. The answer is not authenticated, as with any first

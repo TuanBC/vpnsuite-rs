@@ -45,8 +45,9 @@ const MAX_PINS: usize = 128;
 const MAX_PUBLIC_LINKS: usize = 32;
 /// Name servers asked for a VPN server's address.
 const MAX_RESOLVERS: usize = 3;
-/// Networks on local links that are refused when the user asks for that.
-const MAX_LOCAL: usize = 32;
+/// Networks on local links that get refusing routes of their own when the user
+/// asks for them to be refused. The filter refuses all of them, however many.
+const MAX_LOCAL_ROUTED: usize = 32;
 /// What belongs to the local link without being one of its networks: link-local
 /// addresses, multicast and broadcast.
 const LINK: [&str; 5] = ["169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32", "fe80::/10", "ff00::/8"];
@@ -135,7 +136,6 @@ impl<B: Backend> NetManager<B> {
         }
         nets.sort();
         nets.dedup();
-        nets.truncate(MAX_LOCAL);
         Ok(nets)
     }
 
@@ -422,7 +422,7 @@ impl<B: Backend> NetManager<B> {
             plan.extend(halves(true).map(refuse));
         }
         let hops = self.next_hops().unwrap_or_default();
-        for net in self.local_nets().unwrap_or_default() {
+        for net in self.local_nets().unwrap_or_default().into_iter().take(MAX_LOCAL_ROUTED) {
             plan.extend(around(net, &hops).into_iter().map(refuse));
         }
         let mut errors: Vec<anyhow::Error> = self.add_routes(plan).err().into_iter().collect();
@@ -598,14 +598,27 @@ impl<B: Backend> NetManager<B> {
         // comes in parts of it. One that the server routes into the tunnel goes
         // there instead. Later entries win.
         let local = self.local_nets()?;
-        if !local.is_empty() {
-            let hops = self.next_hops()?;
-            for net in &local {
-                let tunneled = (ipv6 || net.addr().is_ipv4()) && config.routes.iter().any(|r| r.contains(net));
-                let parts = around(*net, &hops).into_iter();
-                plan.extend(parts.map(|part| if tunneled { into_tunnel(part) } else { refuse(part) }));
+        let hops = if local.is_empty() { Vec::new() } else { self.next_hops()? };
+        let subnets = config.addresses.iter().filter(|a| a.prefix_len() < a.max_prefix_len());
+        let in_local = |dest: &IpNet| local.iter().any(|net| net.contains(dest));
+        // The VPN's name servers where the local network has the same addresses.
+        let servers = config.dns.servers.iter().map(|&ip| IpNet::from(ip)).filter(in_local);
+        // What the VPN's side needs in the tunnel: its routes, its own subnet and those.
+        let theirs: Vec<IpNet> = servers
+            .clone()
+            .chain(subnets.clone().chain(&config.routes).map(IpNet::trunc))
+            .filter(|dest| ipv6 || dest.addr().is_ipv4())
+            .collect();
+        for (i, net) in local.iter().enumerate() {
+            if theirs.iter().any(|t| t.contains(net)) {
+                plan.extend(around(*net, &hops).into_iter().map(into_tunnel));
+            } else if i < MAX_LOCAL_ROUTED {
+                // The filter refuses the rest as well.
+                let parts = around(*net, &hops).into_iter().flat_map(|part| without(part, &theirs));
+                plan.extend(parts.map(refuse));
             }
         }
+        plan.extend(servers.filter(|s| ipv6 || s.addr().is_ipv4()).map(into_tunnel));
         if config.full_ipv4 {
             plan.extend(halves(false).map(into_tunnel));
         }
@@ -633,7 +646,6 @@ impl<B: Backend> NetManager<B> {
             }
         }
         // The interface itself only gets host addresses; see the Linux backend.
-        let subnets = config.addresses.iter().filter(|a| a.prefix_len() < a.max_prefix_len());
         for dest in subnets.chain(&config.routes) {
             if ipv6 || dest.addr().is_ipv4() {
                 plan.push(into_tunnel(dest.trunc()));
@@ -664,7 +676,11 @@ impl<B: Backend> NetManager<B> {
         // tunnel disappears for any reason, the system falls back to that one and
         // not to the normal network. They go in first.
         let guarded = |r: &&Route| matches!(&r.target, Target::Dev { dev, .. } if *dev == config.dev);
-        let guards = unique.iter().filter(guarded).map(|r| Route { dest: r.dest, target: Target::Unreachable });
+        // Except over a router in a refused local network: `open_next_hops` takes
+        // such a route away again at every look. The filter refuses it there.
+        let leads_home = |r: &&Route| !(in_local(&r.dest) && hops.iter().any(|hop| r.dest.contains(hop)));
+        let guards = unique.iter().filter(guarded).filter(leads_home);
+        let guards = guards.map(|r| Route { dest: r.dest, target: Target::Unreachable });
         let mut all: Vec<Route> = guards.collect();
         all.extend(unique);
         Ok(all)
@@ -1324,6 +1340,63 @@ mod tests {
         let open = |address: &str| filter.direct.iter().any(|(net, _)| net.contains(&ip(address)));
         assert!(!open("10.0.0.5") && !open("224.0.0.251") && !open("169.254.1.1"), "{:?}", filter.direct);
         assert!(open("10.0.1.5") && open("10.200.0.1") && open("192.0.2.1"), "{:?}", filter.direct);
+    }
+
+    #[test]
+    fn local_networks_beyond_those_with_routes_are_refused_too() {
+        let s = Setup::new();
+        let lan = |i: u32| format!("10.{i}.0.0/24");
+        let links = (1..=100).map(|i| KernelRoute { gateway: None, ..kernel(&lan(i), "eth0", "10.0.0.1", 100) });
+        s.fake.0.lock().unwrap().routes.extend(links);
+        let mut m = s.manager();
+        m.set_local_access(false);
+        let mut config = full();
+        (config.full_ipv4, config.full_ipv6) = (false, false);
+        m.activate(&config).unwrap();
+
+        let filter = s.fake.0.lock().unwrap().firewall.clone().unwrap();
+        assert!((1..=100).all(|i| filter.local.contains(&lan(i).parse().unwrap())), "{:?}", filter.local);
+        // Also when the session ends, and where all traffic has to be refused.
+        m.block_all().unwrap();
+        let filter = s.fake.0.lock().unwrap().firewall.clone().unwrap();
+        assert!(filter.local.contains(&lan(100).parse().unwrap()));
+    }
+
+    #[test]
+    fn the_vpns_subnet_and_name_servers_stay_in_the_tunnel_where_the_lan_has_their_addresses() {
+        let s = Setup::new();
+        let link = |dest: &str| KernelRoute { gateway: None, ..kernel(dest, "eth0", "10.0.0.1", 100) };
+        let mut by_router = kernel("0.0.0.0/0", "eth0", "192.168.1.1", 100);
+        by_router.gateway = Some(ip("192.168.1.1"));
+        s.fake.0.lock().unwrap().routes.extend([link("10.8.0.0/24"), link("192.168.1.0/24"), by_router]);
+        let mut m = s.manager();
+        m.set_local_access(false);
+        let mut config = full();
+        // Its subnet is 10.8.0.0/24; one name server is another local machine, one the router.
+        config.dns.servers = vec![ip("10.8.0.1"), ip("192.168.1.53"), ip("192.168.1.1")];
+        m.activate(&config).unwrap();
+
+        let ours = s.ours();
+        let routes: Vec<(IpNet, bool)> = ours
+            .iter()
+            .filter_map(|r| r.split_once(' '))
+            .map(|(net, to)| (net.parse().unwrap(), to == "block"))
+            .collect();
+        // Where the longest prefix leads, a route into the tunnel before the guard behind it.
+        let way = |address: &str| {
+            let on = routes.iter().filter(|(net, _)| net.contains(&ip(address)));
+            on.max_by_key(|(net, block)| (net.prefix_len(), !block)).map(|(_, block)| *block)
+        };
+        assert_eq!(way("10.8.0.1"), Some(false), "{ours:?}");
+        assert_eq!(way("10.8.0.200"), Some(false), "{ours:?}");
+        assert_eq!(way("192.168.1.53"), Some(false), "{ours:?}");
+        assert_eq!(way("192.168.1.1"), Some(false), "{ours:?}");
+        assert_eq!(way("192.168.1.54"), Some(true), "{ours:?}");
+        // A look at the network would take such a guard away, and put it back, each time.
+        assert!(!ours.contains(&"192.168.1.1/32 block".to_owned()), "{ours:?}");
+        m.check_network().unwrap();
+        assert_eq!(s.ours(), ours);
+        assert!(!m.plan_changed(&config).unwrap());
     }
 
     #[test]

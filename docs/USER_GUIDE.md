@@ -157,8 +157,10 @@ vpnctl options office --reset                           # remove them all
 - **`--mtu`** is between 1280 and 9000.
 - **`--local-network block`** is for networks you do not trust: while connected, no other machine on the local network,
   the router included, can be reached. That also ends a remote login to this computer from the local network, such as
-  over SSH. The computer still gets its address (DHCP) and IPv6 neighbor discovery works. In a split tunnel, a name
-  server on the local network is refused as well, so names may not resolve. Pause or disconnect to reach local devices.
+  over SSH. The computer still gets its address (DHCP) and IPv6 neighbor discovery works. Where the VPN's own network
+  or name server has the same addresses as the local network, they are reached through the VPN. In a split tunnel, a
+  name server of the local network is refused as well, so names may not resolve. Pause or disconnect to reach local
+  devices.
 - **`--proto`** uses this protocol for every server of the profile, on the same ports. The server has to offer it.
 
 ### HTTP proxies
