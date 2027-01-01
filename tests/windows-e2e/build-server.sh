@@ -103,6 +103,24 @@ cat >"$fs/www/cgi-bin/ip" <<'CGI'
 printf 'Content-Type: text/plain\r\n\r\n%s\n' "$REMOTE_ADDR"
 CGI
 chmod +x "$fs/www/cgi-bin/ip"
+# "off": the server is lost to its VPN clients, as nothing it sends from its VPN
+# ports leaves any more. "on" undoes that. The web server stays, to be told so.
+cat >"$fs/www/cgi-bin/link" <<'CGI'
+#!/bin/busybox sh
+rules() {
+    for port in 1194 51820; do
+        /bin/ip rule "$1" pref 100 ipproto 17 sport "$port" prohibit || return 1
+    done
+}
+while /bin/ip rule del pref 100 2>/dev/null; do :; done
+case "$QUERY_STRING" in
+off) rules add && answer=off || answer=failed ;;
+on) answer=on ;;
+*) answer=unknown ;;
+esac
+printf 'Content-Type: text/plain\r\n\r\n%s\n' "$answer"
+CGI
+chmod +x "$fs/www/cgi-bin/link"
 echo 'root:x:0:0:root:/:/bin/sh' >"$fs/etc/passwd"
 echo 'root:x:0:' >"$fs/etc/group"
 

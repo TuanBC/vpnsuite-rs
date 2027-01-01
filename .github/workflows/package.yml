@@ -599,6 +599,17 @@ jobs:
         timeout-minutes: 10
         shell: pwsh
         run: tests/windows-e2e.ps1 WireGuard -ServerDir dist/e2e-server
+      # Pause and resume, a lost server, a crashed session and a killed service.
+      - name: OpenVPN when things go wrong
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        timeout-minutes: 10
+        shell: pwsh
+        run: tests/windows-e2e.ps1 OpenVpnLifecycle -ServerDir dist/e2e-server
+      - name: WireGuard when things go wrong
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        timeout-minutes: 10
+        shell: pwsh
+        run: tests/windows-e2e.ps1 WireGuardLifecycle -ServerDir dist/e2e-server
       - name: What was going on
         if: ${{ failure() || cancelled() }}
         timeout-minutes: 5
