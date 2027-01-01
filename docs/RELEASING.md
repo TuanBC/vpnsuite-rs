@@ -76,6 +76,28 @@ Windows, into `dist/release-windows`: programs cross-compiled on Linux crashed t
 `tests/windows-package.ps1` and `tests/windows-portable.ps1` there, copy the folder to the Linux computer, scan its SBOM
 with `scripts/security-scan.sh sbom`, and add the files to the draft before you publish it.
 
+## Provenance and SBOM attestations
+
+Off by default. To turn them on, set the repository variable `ATTEST_BUILDS` to `true` (**Settings → Secrets and
+variables → Actions → Variables**). Releases and nightlies then get, after publishing, a signed statement of the
+workflow and commit that built each file, and one that ties each package to its SBOM (`.github/workflows/attest.yml`).
+Consider before you do: it costs nothing, and does nothing in a private repository, but the
+signing is done by the public Sigstore services, and what they record is public and cannot be removed. The rule in
+`CLAUDE.md` that CI uses no attestations then no longer holds and needs changing.
+
+To check a downloaded file with the GitHub CLI (it fetches the statements from GitHub):
+
+```bash
+repo=TuanBC/vpnsuite-rs
+signer=$repo/.github/workflows/attest.yml
+gh attestation verify vpnsuite_0.2.0_amd64.deb --repo "$repo" --signer-workflow "$signer" --source-ref refs/tags/v0.2.0
+gh attestation verify vpnsuite_0.2.0_amd64.deb --repo "$repo" --signer-workflow "$signer" \
+    --predicate-type https://cyclonedx.org/bom
+```
+
+For a nightly, use `--source-ref refs/heads/main`. Files published while the variable was not set have no statements;
+verification of them fails, and `SHA256SUMS` is all there is.
+
 ## Reproducible builds
 
 `scripts/reproduce.sh` builds the last commit twice, in two places, and compares the files byte for byte; the weekly run

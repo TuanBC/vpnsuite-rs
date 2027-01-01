@@ -110,9 +110,19 @@ jobs:
               sort_by(.publishedAt) | reverse | .[$KEEP:][].tagName" |
             while read -r tag; do gh release delete "$tag" --cleanup-tag --yes; done
 
+  # After publishing, so that a failure of the signing services holds nothing back.
+  # Off unless the owner turns it on; see attest.yml.
+  attest:
+    needs: publish
+    if: vars.ATTEST_BUILDS == 'true' && !github.event.repository.private
+    permissions:
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/attest.yml
+
   # A failed night is easy to miss: it becomes an issue.
   alert:
-    needs: [check, security, package, publish]
+    needs: [check, security, package, publish, attest]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
