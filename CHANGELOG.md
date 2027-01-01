@@ -41,7 +41,8 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - A crash of the service, the app or `vpnctl` is recorded in a local file and mentioned at the next start.
 - `vpnctl diagnose`, and **Diagnostics** in the app, save a report about the system, the service and the connection into
   one anonymised file, also when the service does not run. Nothing is sent.
-- **Export** replaces addresses, host, user and profile names and home directories with placeholders.
+- **Export** and **Copy** of the log replace addresses, host, user and profile names and home directories with
+  placeholders.
 - `vpnctl log-detail` records details for a limited time.
 - The app has desktop notifications (lost and restored connection, the end of a pause, a reminder during long pauses),
   which can be turned off; a settings view (theme, length of the Pause button, notifications, start at sign-in, connect

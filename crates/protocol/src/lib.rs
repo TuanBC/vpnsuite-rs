@@ -21,7 +21,7 @@ pub const VERSION: &str = match option_env!("VPNSUITE_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 /// Bumped on incompatible wire changes; reported in [`Status::protocol`].
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Upper bound on one wire message. Profiles with inline keys are the largest.
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 /// Longest time detailed logging stays on (24 h).

@@ -6,6 +6,7 @@
 //! name of a network share in an error message, can still slip through, so the
 //! user should read the file before sharing it.
 
+use crate::ProfileInfo;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -14,6 +15,7 @@ const AFTER: &[(&str, &str, &str)] = &[
     ("session user: ", "", "user"),
     ("username: ", "", "user"),
     ("profile \"", "\"", "profile"),
+    ("settings of \"", "\"", "profile"),
     ("connecting to \"", "\"", "profile"),
     ("cn=", ",/]\"", "name"),
     ("o=", ",/]\"", "name"),
@@ -88,6 +90,18 @@ impl Redactor {
         let host = server.rsplit_once(':').map_or(server, |(host, _)| host).trim_matches(['[', ']']);
         if host.parse::<IpAddr>().is_err() {
             self.know(host, "host");
+        }
+    }
+
+    /// Everything about a listed profile that names somebody.
+    pub fn listed(&mut self, profile: &ProfileInfo) {
+        self.profile(&profile.name, &profile.server);
+        // The user's own settings may name a proxy or another server.
+        for address in [&profile.options.proxy, &profile.options.server].into_iter().flatten() {
+            let host = crate::options::host_port(address).map_or(address.as_str(), |(host, _)| host);
+            if host.parse::<IpAddr>().is_err() {
+                self.know(host, "host");
+            }
         }
     }
 
@@ -374,6 +388,24 @@ mail alice@acme-corp.example from ALICE-PC
         assert_eq!(out.matches("<private-ip-2>").count() + out.matches("<private-ip-1>").count(), 3, "{out}");
         assert!(out.contains("/home/<user-") && out.contains("/vpn/office.ovpn"), "{out}");
         assert_eq!(out.lines().count(), log.lines().count());
+    }
+
+    #[test]
+    fn what_a_profile_and_its_settings_name_is_replaced() {
+        let profile: ProfileInfo = serde_json::from_value(serde_json::json!({
+            "id": "1", "name": "Initech", "server": "gateway:1194", "transport": "TCP",
+            "needs_credentials": false, "needs_key_passphrase": false,
+            "options": { "proxy": "squid:3128", "server": "backup:443" },
+        }))
+        .unwrap();
+        let mut r = Redactor::default();
+        r.listed(&profile);
+        let log = "Changed the settings of \"Old Name\"\n2027-03-01T14:05:09+01:00 via squid, gateway, backup\n";
+        let out = r.redact(log);
+        for secret in ["Old Name", "squid", "gateway", "backup"] {
+            assert!(!out.contains(secret), "{secret} is left in:\n{out}");
+        }
+        assert!(out.contains("2027-03-01T14:05:09+01:00"), "{out}");
     }
 
     #[test]

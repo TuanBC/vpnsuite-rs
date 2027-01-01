@@ -643,7 +643,7 @@ impl Ui {
     fn log_text<'a>(&self, lines: impl Iterator<Item = &'a LogLine>) -> String {
         let mut redactor = Redactor::for_this_computer();
         for p in &self.profiles {
-            redactor.profile(&p.name, &p.server);
+            redactor.listed(p);
         }
         let text: String = lines
             .map(|l| format!("{} {:<7} {}\n", iso8601(l.unix_ms), format!("{:?}", l.severity), l.message))

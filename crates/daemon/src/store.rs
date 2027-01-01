@@ -231,6 +231,7 @@ mod tests {
         let (p, _) = store.import("a", "client\nremote h\n").unwrap();
         let options = ProfileOptions { mtu: Some(1400), tls13: true, ..Default::default() };
         store.set_options(&p.id, options.clone()).unwrap();
+        store.rename(&p.id, "b").unwrap();
         assert_eq!(store.load(&p.id).unwrap().0.options, options);
         assert_eq!(Store::open(dir.path().join("profiles")).unwrap().list()[0].options, options);
         let unsuited = ProfileOptions { proxy: Some("p:1".into()), ..Default::default() };

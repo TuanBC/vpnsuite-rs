@@ -164,6 +164,9 @@ impl Client {
         loop {
             match self.recv_raw().await? {
                 ServerMsg::Reply { id, reply } if id == want => return Ok(reply),
+                // The daemon could not read the request, as an older one cannot
+                // read a newer command: it does not know its id then.
+                ServerMsg::Reply { id: 0, reply: Reply::Error(e) } => return Ok(Reply::Error(e)),
                 ServerMsg::Reply { .. } => {}
                 ServerMsg::Event { event } => self.events.push_back(event),
             }
@@ -179,6 +182,27 @@ mod tests {
     async fn oversized_messages_are_rejected() {
         let big = vec![b'x'; MAX_MESSAGE_BYTES + 10];
         assert!(read_message(&mut BufReader::new(&big[..]), &mut Vec::new()).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_the_daemon_cannot_read_is_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = tokio::io::split(stream);
+            let mut reader = BufReader::new(reader);
+            read_message(&mut reader, &mut Vec::new()).await.unwrap().unwrap();
+            let reply = ServerMsg::Reply { id: 0, reply: Reply::Error("malformed request".into()) };
+            write_message(&mut writer, &reply).await.unwrap();
+            (reader, writer) // open until the client has read
+        });
+        let mut client = Client::connect(path.to_str().unwrap()).await.unwrap();
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), client.call(Command::Status)).await;
+        assert!(matches!(reply, Ok(Ok(Reply::Error(_)))));
+        drop(daemon.await.unwrap());
     }
 
     #[tokio::test]

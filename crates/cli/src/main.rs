@@ -868,7 +868,9 @@ mod tests {
     #[tokio::test]
     async fn a_daemon_of_another_version_is_noticed() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-        for (protocol, expected) in [(1, None), (2, Some("start it again")), (0, Some("Restart the VPN service"))] {
+        use vpnsuite_protocol::PROTOCOL_VERSION;
+        let cases = [(PROTOCOL_VERSION, None), (PROTOCOL_VERSION + 1, Some("start it again")), (1, Some("Restart"))];
+        for (protocol, expected) in cases {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("socket");
             let listener = tokio::net::UnixListener::bind(&path).unwrap();

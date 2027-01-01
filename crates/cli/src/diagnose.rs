@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vpnsuite_protocol::redact::Redactor;
 use vpnsuite_protocol::transport::{self, Client};
-use vpnsuite_protocol::{Command, PROTOCOL_VERSION, Reply, VERSION, crash};
+use vpnsuite_protocol::{Command, PROTOCOL_VERSION, Reply, Status, VERSION, crash};
 
 /// The most that one command or file adds to the report.
 const SECTION_BYTES: usize = 256 * 1024;
@@ -114,7 +114,7 @@ async fn service(report: &mut Report, redactor: &mut Redactor) {
             let lines: Vec<String> = list
                 .iter()
                 .map(|p| {
-                    redactor.profile(&p.name, &p.server);
+                    redactor.listed(p);
                     format!("{}  {}  {} {}", p.name, p.kind.label(), p.server, p.transport)
                 })
                 .collect();
@@ -124,7 +124,7 @@ async fn service(report: &mut Report, redactor: &mut Redactor) {
     }
     for (title, command) in [("Status", Command::Status), ("Leak check", Command::LeakCheck)] {
         let body = match call(&mut client, command).await {
-            Ok(Reply::Status(status)) => serde_json::to_string_pretty(&status).unwrap_or_default(),
+            Ok(Reply::Status(status)) => status_text(*status),
             Ok(Reply::LeakCheck(leaks)) => serde_json::to_string_pretty(&leaks).unwrap_or_default(),
             Ok(_) => "unexpected reply".into(),
             Err(e) => format!("{e:#}"),
@@ -135,6 +135,16 @@ async fn service(report: &mut Report, redactor: &mut Redactor) {
         Ok(lines) => report.add("Service log", &lines.iter().map(log_line).collect::<Vec<_>>().join("\n")),
         Err(e) => report.add("Service log", &format!("{e:#}")),
     }
+}
+
+/// The status as the report shows it. A sign-in page's address can hold a token
+/// that signs somebody in, so it is left out, also of a report that is not
+/// anonymised.
+fn status_text(mut status: Status) -> String {
+    if status.sign_in_url.is_some() {
+        status.sign_in_url = Some("(a sign-in page is waiting; its address is left out)".into());
+    }
+    serde_json::to_string_pretty(&status).unwrap_or_default()
 }
 
 /// The system's side, which is there also when the service is not.
@@ -273,6 +283,13 @@ mod tests {
         let mut report = Report::default();
         report.add("t", &format!("start{}end", "é".repeat(SECTION_BYTES)));
         assert!(report.0.len() <= SECTION_BYTES + 10 && report.0.ends_with("end\n") && !report.0.contains("start"));
+    }
+
+    #[test]
+    fn the_address_of_a_sign_in_page_is_not_reported() {
+        let url = "https://sso.example/login?state=t0ken";
+        let text = status_text(Status { sign_in_url: Some(url.into()), ..Status::default() });
+        assert!(!text.contains("t0ken") && text.contains("left out"), "{text}");
     }
 
     #[cfg(unix)]
