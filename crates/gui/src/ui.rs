@@ -18,7 +18,7 @@ use vpnsuite_protocol::redact::Redactor;
 use vpnsuite_protocol::time::{iso8601, time_of_day};
 use vpnsuite_protocol::{
     Challenge, Command, Credentials, Egress, Event, Ipv6Mode, LeakReport, LogLine, MAX_PAUSE_SECS, ProfileInfo,
-    ProfileOptions, Sample, Secret, Security, State, Status, Transport, web_host,
+    ProfileOptions, Sample, Secret, Security, State, Status, Transport, sign_in_host,
 };
 
 const MAX_LOGS: usize = 5000;
@@ -573,6 +573,7 @@ impl Ui {
         });
         state.set_option_server(o.server.as_deref().unwrap_or_default().into());
         state.set_option_tls13(o.tls13);
+        state.set_option_http_sign_in(o.http_sign_in);
         state.set_option_security(match o.security {
             Security::Standard => 0,
             Security::Strict => 1,
@@ -608,6 +609,7 @@ impl Ui {
             },
             server: text(state.get_option_server()),
             tls13: state.get_option_tls13(),
+            http_sign_in: state.get_option_http_sign_in(),
             security: match state.get_option_security() {
                 1 => Security::Strict,
                 2 => Security::AllowWeak,
@@ -662,7 +664,7 @@ impl Ui {
             status.challenge.is_some() && !matches!(status.state, State::Disconnected | State::Blocked),
         );
         let url = status.sign_in_url.as_deref().unwrap_or_default();
-        let host = web_host(url);
+        let host = sign_in_host(url);
         state.set_sign_in_url(if host.is_some() { url.into() } else { SharedString::new() });
         state.set_sign_in_host(host.unwrap_or_default().into());
         // Somebody has to see it; the program may sit in the tray. Only when a

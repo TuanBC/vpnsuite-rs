@@ -176,6 +176,7 @@ vpnctl options office                                   # show them
 vpnctl options office --dns 10.0.0.53 --mtu 1400        # OpenVPN and WireGuard
 vpnctl options office --proto tcp --tls13               # OpenVPN only
 vpnctl options office --security strict                 # or "standard", or "allow-weak"; OpenVPN only
+vpnctl options office --http-sign-in                    # a sign-in page without https; OpenVPN only
 vpnctl options office --server backup.example.com:443   # one of the profile's servers
 vpnctl options office --proxy proxy.example.com:3128    # HTTP proxy, TCP only
 vpnctl options office --keep-trying                     # no one-minute limit for the first connection
@@ -281,8 +282,11 @@ server only.
 
 Some servers have you sign in on a web page (SAML, OpenID Connect and the like). The app then shows the page's host and
 address and a button, **Open the sign-in page**; `vpnctl connect` prints the address, and `vpnctl status` shows it. Nothing
-is opened by itself. The address comes from the VPN server: check the host before you type a password. Only plain `http` and
-`https` addresses are accepted. The attempt waits for up to five minutes, or as long as the server asks, at most ten.
+is opened by itself. The address comes from the VPN server: check the host before you type a password. Only plain
+`https` addresses of another computer are accepted: not this computer (`localhost`, `127.0.0.1`) and not a link-local
+address. A name is not looked up, so a name that leads to such an address is accepted. For a server whose page is not
+`https`, allow that in the profile's settings (`vpnctl options NAME --http-sign-in`); others on the way can then read and
+change the page. The attempt waits for up to five minutes, or as long as the server asks, at most ten.
 
 The page is reached over your normal network. So this does not work while traffic is **Blocked**: disconnect first, then
 connect again. This was tested with a stand-in for the web page, not with a real identity provider.

@@ -43,7 +43,7 @@ use vpnsuite_core_net::{Backend, Intrusion, IpNet, NetManager, NetworkChange, Tu
 use vpnsuite_protocol::{
     Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_LOG_DETAIL_SECS, MAX_PAUSE_SECS,
     PROTOCOL_VERSION, ProfileInfo, ProfileOptions, Reply, SessionDetails, Severity, State, Status, VERSION, printable,
-    web_host,
+    sign_in_host,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);

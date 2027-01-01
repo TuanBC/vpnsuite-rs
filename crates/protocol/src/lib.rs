@@ -83,6 +83,46 @@ pub fn web_host(url: &str) -> Option<&str> {
     Some(authority)
 }
 
+/// [`web_host`] for the sign-in page that a server names: nor an address of
+/// this computer or of a single link, where a server has no business to send a
+/// browser. A name is not looked up, so one that leads there is not seen.
+pub fn sign_in_host(url: &str) -> Option<&str> {
+    let authority = web_host(url)?;
+    let elsewhere = match authority.strip_prefix('[') {
+        Some(v6) => {
+            let address: std::net::Ipv6Addr = v6.split_once(']')?.0.parse().ok()?;
+            match address.to_ipv4_mapped() {
+                Some(v4) => remote_v4(v4),
+                None => !(address.is_loopback() || address.is_unspecified() || address.is_unicast_link_local()),
+            }
+        }
+        None => remote_name(authority.split(':').next()?),
+    };
+    elsewhere.then_some(authority)
+}
+
+/// Not loopback, link-local, "this network" (which reaches this computer too) or
+/// broadcast.
+fn remote_v4(address: std::net::Ipv4Addr) -> bool {
+    !(address.is_loopback() || address.is_link_local() || address.is_broadcast() || address.octets()[0] == 0)
+}
+
+fn remote_name(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(address) = host.parse() {
+        return remote_v4(address);
+    }
+    let last = host.rsplit('.').next().unwrap_or_default();
+    // A browser reads a host that ends in a number as an IPv4 address, also in
+    // forms such as `127.1` or `0x7f000001`.
+    let number = match last.strip_prefix("0x") {
+        Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => last.bytes().all(|b| b.is_ascii_digit()),
+    };
+    let own = ["localhost", "localhost4", "localhost6", "ip6-localhost", "ip6-loopback"];
+    !number && !own.contains(&last) && host != "localhost.localdomain" && host != "localhost6.localdomain6"
+}
+
 /// A string that is wiped on drop and never shown by `Debug`.
 #[derive(Clone, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop, PartialEq, Eq)]
 #[serde(transparent)]
@@ -575,6 +615,45 @@ mod tests {
             assert_eq!(web_host(url), None, "{url:?}");
         }
         assert_eq!(web_host(&format!("https://h/{}", "a".repeat(3000))), None);
+    }
+
+    #[test]
+    fn a_sign_in_page_is_never_on_this_computer_or_link() {
+        for url in [
+            "https://sso.example/x",
+            "http://10.0.0.1:8080",
+            "https://192.168.1.1/",
+            "https://[2001:db8::1]:443/",
+            "https://[fd00::1]/",
+            "https://localhost.example/",
+            "https://1password.example/",
+        ] {
+            assert!(sign_in_host(url).is_some(), "{url}");
+        }
+        for url in [
+            "https://localhost/",
+            "https://LocalHost.:8443/",
+            "https://a.localhost/",
+            "https://localhost.localdomain/",
+            "https://ip6-localhost/",
+            "https://127.0.0.1/",
+            "https://127.9.9.9./",
+            "https://127.1/",
+            "https://2130706433/",
+            "https://0x7f000001/",
+            "https://017700000001/",
+            "https://0.0.0.0/",
+            "https://0/",
+            "https://169.254.169.254/latest",
+            "https://[::1]/",
+            "https://[::]/",
+            "https://[fe80::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[::ffff:169.254.0.1]/",
+            "file:///etc/passwd",
+        ] {
+            assert_eq!(sign_in_host(url), None, "{url}");
+        }
     }
 
     #[test]

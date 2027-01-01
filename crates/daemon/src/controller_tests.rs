@@ -1156,6 +1156,25 @@ fn a_sign_in_page_that_is_not_a_web_address_ends_the_attempt() {
 }
 
 #[test]
+fn a_sign_in_page_without_https_needs_to_be_allowed() {
+    let mut lab = Lab::new();
+    lab.connect().unwrap();
+    sign_in_page(&mut lab, "http://sso.example/");
+    assert_eq!(lab.c.status().sign_in_url, None);
+    assert_eq!(lab.fakes.get().stopped, 1);
+
+    let mut lab = Lab::new();
+    let options = ProfileOptions { http_sign_in: true, ..Default::default() };
+    lab.c.store.set_options(&lab.profile, options).unwrap();
+    lab.connect().unwrap();
+    sign_in_page(&mut lab, "http://sso.example/");
+    assert_eq!(lab.c.status().sign_in_url.as_deref(), Some("http://sso.example/"));
+    // Allowing it does not allow an address of this computer.
+    sign_in_page(&mut lab, "http://127.0.0.1:8080/");
+    assert_eq!(lab.fakes.get().stopped, 1);
+}
+
+#[test]
 fn a_browser_sign_in_does_not_open_held_traffic() {
     let mut lab = Lab::new();
     lab.blocked();

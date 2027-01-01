@@ -206,10 +206,20 @@ impl<B: Backend> Controller<B> {
     pub(super) fn browser_sign_in(&mut self, url: String) {
         let Some(s) = &mut self.session else { return };
         s.asked_user = true;
-        let Some(host) = web_host(&url) else {
-            self.fail("The server asks for a sign-in on a page whose address is not a plain web address");
+        let Some(host) = sign_in_host(&url) else {
+            self.fail(
+                "The server asks for a sign-in on a page whose address is not a plain web address of another computer",
+            );
             return;
         };
+        let https = url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
+        if !https && !s.profile.options.http_sign_in {
+            self.fail(
+                "The server asks for a sign-in on a page that is not https, which others on the way could read or \
+                 change. If you trust it all the same, allow it in the profile's settings (`--http-sign-in`)",
+            );
+            return;
+        }
         // Held traffic cannot reach the page, and opening it up for that is the
         // user's decision.
         if !s.up && s.pause.is_none() && self.net.is_protecting() {

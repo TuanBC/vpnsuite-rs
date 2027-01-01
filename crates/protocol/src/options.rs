@@ -55,6 +55,9 @@ pub struct ProfileOptions {
     pub server: Option<String>,
     /// OpenVPN: refuse TLS below 1.3.
     pub tls13: bool,
+    /// OpenVPN: offer a sign-in page of the server that is not https.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub http_sign_in: bool,
     /// OpenVPN: see [`Security`].
     #[serde(skip_serializing_if = "Security::is_standard")]
     pub security: Security,
@@ -127,6 +130,7 @@ impl ProfileOptions {
         self.transport.is_some()
             || self.server.is_some()
             || self.tls13
+            || self.http_sign_in
             || self.security != Security::Standard
             || self.proxy.is_some()
             || self.proxy_sign_in

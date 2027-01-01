@@ -172,6 +172,9 @@ struct Changes {
     /// OpenVPN: refuse TLS below 1.3
     #[arg(long)]
     tls13: bool,
+    /// OpenVPN: offer a sign-in page of the server that is not https
+    #[arg(long)]
+    http_sign_in: bool,
     /// OpenVPN: "standard" refuses a profile that turns off encryption,
     /// authentication or the check of certificates; "strict" also asks for
     /// modern settings; "allow-weak" connects with whatever the profile asks
@@ -256,6 +259,7 @@ impl Changes {
         new.server = self.server.or(new.server);
         new.proxy = self.proxy.or(new.proxy);
         new.tls13 |= self.tls13;
+        new.http_sign_in |= self.http_sign_in;
         new.security = self.security.unwrap_or(new.security);
         new.proxy_sign_in |= self.proxy_sign_in;
         new.keep_trying |= self.keep_trying;
@@ -296,6 +300,7 @@ fn print_options(o: &ProfileOptions) {
         Security::AllowWeak => Some("weak settings of the profile allowed"),
     };
     show("Security", security.map(str::to_owned));
+    show("Sign-in page", o.http_sign_in.then(|| "also without https".into()));
     show("Proxy", o.proxy.clone());
     show("Proxy sign-in", o.proxy_sign_in.then(|| "yes".into()));
     show("Retry", o.keep_trying.then(|| "keep trying".into()));
