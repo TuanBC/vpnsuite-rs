@@ -869,10 +869,8 @@ mod tests {
     async fn a_daemon_of_another_version_is_noticed() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         for (protocol, expected) in [(1, None), (2, Some("start it again")), (0, Some("Restart the VPN service"))] {
-            let dir = std::env::temp_dir().join(format!("vpnctl-test-{}-{protocol}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("socket");
-            let _ = std::fs::remove_file(&path);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("socket");
             let listener = tokio::net::UnixListener::bind(&path).unwrap();
             let daemon = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -891,7 +889,6 @@ mod tests {
                 Some(words) => assert!(found.as_ref().is_some_and(|m| m.contains(words) && m.contains("9.9"))),
             }
             drop(daemon.await.unwrap());
-            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 
@@ -901,10 +898,8 @@ mod tests {
     #[tokio::test]
     async fn an_unreadable_status_does_not_stop_the_next_command() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-        let dir = std::env::temp_dir().join(format!("vpnctl-test-{}-unreadable", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("socket");
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let daemon = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -922,7 +917,6 @@ mod tests {
         assert_eq!(version_mismatch(&mut client).await, None);
         assert!(matches!(call(&mut client, Command::Disconnect).await, Ok(Reply::Ok)));
         drop(daemon.await.unwrap());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

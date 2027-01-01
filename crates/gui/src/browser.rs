@@ -15,8 +15,10 @@ pub fn open(url: &str) -> io::Result<()> {
 #[cfg(unix)]
 fn launch(url: &str) -> io::Result<()> {
     use std::process::{Command, Stdio};
-    let mut child =
-        Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    // The app runs as the user; the address was checked and goes as one argument.
+    // nosemgrep: semgrep.programs-start-only-where-reviewed
+    let mut command = Command::new("xdg-open");
+    let mut child = command.arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     // Collect it whenever it ends; the browser may keep it for long.
     std::thread::spawn(move || child.wait());
     Ok(())

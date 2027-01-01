@@ -90,8 +90,8 @@ mod tests {
 
     #[test]
     fn a_panic_leaves_a_record_that_is_reported_once() {
-        let dir = std::env::temp_dir().join(format!("vpnsuite-crash-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("records");
         assert_eq!(take_new(&dir, "test"), None);
         install("test", dir.clone());
         let _ = std::thread::spawn(|| panic!("forced for the test")).join();

@@ -543,7 +543,10 @@ fn diagnostics(deliver: Deliver) {
 }
 
 fn run_diagnose(path: &std::path::Path) -> std::io::Result<()> {
+    // The app runs as the user, and starts the vpnctl installed beside it.
+    // nosemgrep: rust.lang.security.current-exe.current-exe
     let program = std::env::current_exe()?.with_file_name(format!("vpnctl{}", std::env::consts::EXE_SUFFIX));
+    // nosemgrep: semgrep.programs-start-only-where-reviewed
     let mut command = std::process::Command::new(program);
     command.args(["diagnose", "--output"]).arg(path);
     #[cfg(windows)]

@@ -166,6 +166,8 @@ mod linux {
         #[ignore = "needs root and a network namespace of its own"]
         fn an_address_change_is_noticed() {
             let ip = |args: &str| {
+                // A test, in a network namespace of its own.
+                // nosemgrep: semgrep.programs-start-only-where-reviewed
                 let ok = std::process::Command::new("ip").args(args.split(' ')).status().unwrap().success();
                 assert!(ok, "ip {args}");
             };

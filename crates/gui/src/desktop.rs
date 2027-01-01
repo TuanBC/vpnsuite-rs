@@ -6,7 +6,9 @@ use std::sync::LazyLock;
 /// next to the programs.
 pub fn portable() -> bool {
     static PORTABLE: LazyLock<bool> = LazyLock::new(|| {
+        // Only changes the wording of advice.
         cfg!(windows)
+            // nosemgrep: rust.lang.security.current-exe.current-exe
             && std::env::current_exe()
                 .is_ok_and(|p| p.parent().is_some_and(|dir| dir.join("Start VPN Suite.cmd").exists()))
     });

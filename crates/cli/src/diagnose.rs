@@ -69,6 +69,8 @@ impl Report {
 
     async fn run(&mut self, program: &str, args: &[&str]) {
         let title = format!("{program} {}", args.join(" "));
+        // The user's own program, not the service: fixed system tools that only read.
+        // nosemgrep: semgrep.programs-start-only-where-reviewed
         let mut command = tokio::process::Command::new(tool(program));
         command.args(args).kill_on_drop(true).stdin(std::process::Stdio::null());
         #[cfg(windows)]
@@ -137,6 +139,8 @@ async fn service(report: &mut Report, redactor: &mut Redactor) {
 
 /// The system's side, which is there also when the service is not.
 async fn system(report: &mut Report) {
+    // Only names what the report describes; nothing is trusted or run from it.
+    // nosemgrep: rust.lang.security.current-exe.current-exe
     let beside = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.to_owned())).unwrap_or_default();
     report.add("Program directory", &beside.display().to_string());
     if cfg!(windows) {
@@ -274,8 +278,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_in_place_of_a_record_is_not_followed() {
-        let dir = std::env::temp_dir().join(format!("vpnctl-test-{}-record", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         std::fs::write(dir.join("secret"), "root:hash").unwrap();
         std::os::unix::fs::symlink(dir.join("secret"), dir.join("vpnctl-crash.txt")).unwrap();
         let mut report = Report::default();
@@ -284,7 +288,6 @@ mod tests {
         assert!(!report.0.contains("hash") && report.0.contains("left out") && !report.0.contains("absent"));
         report.record(&dir.join("secret"));
         assert!(report.0.contains("root:hash"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Without a service it still says something, and it takes names out.

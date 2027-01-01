@@ -60,6 +60,8 @@ mod system {
 
     pub fn set(enabled: bool) -> std::io::Result<()> {
         let file = file().ok_or_else(|| std::io::Error::other("there is no home directory"))?;
+        // Written into the user's own autostart entry: it grants nothing.
+        // nosemgrep: rust.lang.security.current-exe.current-exe
         let program = std::env::current_exe()?;
         let program = program.to_str().ok_or_else(|| std::io::Error::other("the program path is not text"))?;
         if program.contains(char::is_control) {
@@ -103,6 +105,8 @@ mod system {
     pub fn set(enabled: bool) -> std::io::Result<()> {
         let (key, value) = (wide(KEY), wide(VALUE));
         let code = if enabled {
+            // Written into the user's own Run key: it grants nothing.
+            // nosemgrep: rust.lang.security.current-exe.current-exe
             let program = std::env::current_exe()?;
             let command = wide(&format!("\"{}\" --hidden", program.display()));
             // SAFETY: terminated strings, and the size in bytes of the data.
