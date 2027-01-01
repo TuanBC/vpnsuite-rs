@@ -44,7 +44,7 @@ pub fn is_url(text: &str) -> bool {
     starts("https://") || starts("http://")
 }
 
-/// Download the profile at `url`. Blocks for at most [`TIMEOUT`].
+/// Download the profile at `url`. Blocks for at most `TIMEOUT`.
 pub fn download(url: &str) -> Result<Downloaded> {
     get(url, agent(RootCerts::PlatformVerifier, TIMEOUT).build().into())
 }
