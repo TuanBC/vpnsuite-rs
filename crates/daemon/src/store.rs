@@ -15,7 +15,7 @@ const MAX_PROFILES: usize = 200;
 /// to what is stored, new settings included: an older version must not use a
 /// profile while ignoring a part of it. Add a fixture of the old format to
 /// `testdata`. Version 0 is the format from before it had a version.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const NEWER: &str = "made by a newer version of VPN Suite; update the program";
 const DAMAGED: &str = "the file is damaged";
 
@@ -355,6 +355,7 @@ mod tests {
     /// What versions before this one wrote.
     const FORMAT_0: &str = include_str!("../testdata/format-0/profile.json");
     const FORMAT_1: &str = include_str!("../testdata/format-1/profile.json");
+    const FORMAT_2: &str = include_str!("../testdata/format-2/profile.json");
     const ID: &str = "0123456789abcdef";
 
     /// The directory is made by the store itself: on Windows it refuses one that
@@ -372,7 +373,7 @@ mod tests {
 
     #[test]
     fn stored_profiles_of_every_format_are_read_and_upgraded() {
-        for (format, text) in [FORMAT_0, FORMAT_1].into_iter().enumerate() {
+        for (format, text) in [FORMAT_0, FORMAT_1, FORMAT_2].into_iter().enumerate() {
             let (dir, mut store) = store_with(&[(ID, text)]);
             let (info, _) = store.load(ID).unwrap();
             assert_eq!((info.name.as_str(), info.server.as_str()), ("work", "vpn.example.com:443"), "{format}");
@@ -406,8 +407,8 @@ mod tests {
 
     #[test]
     fn what_cannot_be_read_is_listed_and_left_alone() {
-        let newer = FORMAT_1.replace(r#""version":1"#, r#""version":2,"new":true"#);
-        assert_ne!(newer, FORMAT_1);
+        let newer = FORMAT_2.replace(r#""version":2"#, r#""version":3,"new":true"#);
+        assert_ne!(newer, FORMAT_2);
         let unparsable = r#"{"version":1,"name":"broken","config":"nonsense"}"#;
         let files = [
             ("1111111111111111", newer.as_str()),
