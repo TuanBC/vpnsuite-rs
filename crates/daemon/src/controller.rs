@@ -38,6 +38,8 @@ const ROLLBACK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// retried; each further wait is twice as long, up to the longest.
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LONGEST_RETRY: Duration = Duration::from_secs(60);
+/// After waking, what the network needs before a new attempt is worth it.
+const WAKE_SETTLE: Duration = Duration::from_secs(3);
 /// What may wait to be processed, so that an engine gone wild cannot fill the
 /// memory: log lines and other events separately, so that a flood of lines does
 /// not push out the events a connection needs.
@@ -65,6 +67,8 @@ pub enum Msg {
     },
     /// The system says that the network changed.
     NetworkChanged,
+    /// The computer woke from sleep.
+    Woke,
     Shutdown,
 }
 
@@ -100,6 +104,8 @@ struct Session {
     /// Started while traffic was blocked, so however it ends, traffic stays
     /// blocked unless the user asks otherwise.
     held: bool,
+    /// The computer slept while this was paused: contact the server at resume.
+    stale: bool,
     /// Signing in needed a person, so nobody may try again without one.
     asked_user: bool,
     /// Server addresses that the profile states itself.
@@ -339,6 +345,43 @@ impl<B: Backend> Controller<B> {
         }
     }
 
+    /// What to call, from any thread, when the computer has woken from sleep.
+    pub fn waker(&self) -> impl Fn() + Send + Sync + 'static {
+        let tx = self.tx.clone();
+        move || {
+            let _ = tx.send(Msg::Woke);
+        }
+    }
+
+    /// Connections rarely outlast sleep, and finding that out takes a while:
+    /// contact the server again at once. Routes and the filter stay throughout.
+    fn woke(&mut self) {
+        self.log(Severity::Info, "The computer woke up");
+        let now = Instant::now();
+        if let Some(retry) = &mut self.retry
+            && retry.due.is_some()
+        {
+            retry.wait = FIRST_RETRY;
+            retry.due = Some(now + WAKE_SETTLE);
+        }
+        if let Some(s) = &mut self.session
+            && s.stopping.is_none()
+        {
+            match (s.connected, &s.pause) {
+                // Still signing in: its time to do so starts over.
+                (None, _) => s.started = s.started.max(now),
+                // A pause never causes a sign-in: that waits for its end.
+                (Some(_), Some(_)) => s.stale = true,
+                (Some(_), None) => s.backend.reconnect(),
+            }
+            s.next_network_check = now;
+        }
+        self.next_tick = now;
+        if self.holding() {
+            self.check_blocked();
+        }
+    }
+
     /// Undo what a crashed predecessor left behind. Runs before serving clients.
     pub fn recover(&mut self) {
         match self.net.recover() {
@@ -369,6 +412,7 @@ impl<B: Backend> Controller<B> {
                     }
                     Some(Msg::Backend { session, event }) => self.receive(session, event),
                     Some(Msg::NetworkChanged) => self.note_network_change(),
+                    Some(Msg::Woke) => self.woke(),
                     Some(Msg::Shutdown) | None => {
                         self.shutting_down = true;
                         if let Err(e) = self.disconnect() {
@@ -813,6 +857,7 @@ impl<B: Backend> Controller<B> {
             stopping: None,
             wanted: false,
             asked_user: false,
+            stale: false,
             held: held.is_some(),
             literals,
             intrusions: Vec::new(),
@@ -953,6 +998,9 @@ impl<B: Backend> Controller<B> {
         }
         if pause.dormant {
             s.backend.set_dormant(false);
+        }
+        if std::mem::take(&mut s.stale) {
+            s.backend.reconnect();
         }
         // A tunnel that came up during the pause has set no name servers yet.
         let warn =

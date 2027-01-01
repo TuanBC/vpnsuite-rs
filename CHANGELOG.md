@@ -61,6 +61,7 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   again with longer waits until they are up or you disconnect.
 - A notification when the VPN cannot connect and traffic stays unprotected, and when it ends during a pause without a
   time.
+- After sleep, the VPN contacts its server again at once, with traffic held until it is back.
 - `vpnctl rename` gives a profile another name.
 - `vpnctl logs` gives the date and the offset from UTC (ISO 8601, local time), `vpnctl status` gives lengths of time in
   words and says that traffic is unprotected while paused, and a service that cannot be reached is answered with what to

@@ -3,6 +3,7 @@
 use crate::controller::Programs;
 use anyhow::{Context, Result};
 use clap::Parser;
+use futures_util::StreamExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use vpnsuite_backend::Account;
@@ -106,6 +107,29 @@ pub enum Event {
     Warning,
 }
 
+/// Call `woke` each time logind says that the computer woke from sleep.
+pub async fn watch_power(woke: impl Fn() + Send + 'static) -> Result<()> {
+    let connect = async { follow_sleep(zbus::Connection::system().await?, woke).await };
+    // A bus that does not answer must not keep the service from starting.
+    tokio::time::timeout(Duration::from_secs(5), connect).await.context("the system bus does not answer")?
+}
+
+async fn follow_sleep(bus: zbus::Connection, woke: impl Fn() + Send + 'static) -> Result<()> {
+    const NAME: &str = "org.freedesktop.login1";
+    let logind = zbus::Proxy::new(&bus, NAME, "/org/freedesktop/login1", "org.freedesktop.login1.Manager").await?;
+    // Only what the owner of the name sends: anybody can emit such a signal.
+    let mut signals = logind.receive_signal("PrepareForSleep").await?;
+    tokio::spawn(async move {
+        while let Some(signal) = signals.next().await {
+            // True before sleeping, false after.
+            if signal.body().deserialize::<bool>() == Ok(false) {
+                woke();
+            }
+        }
+    });
+    Ok(())
+}
+
 /// The journal keeps the log, so there is nothing to add.
 pub fn record_event(_: Event, _: &str) {}
 
@@ -119,4 +143,53 @@ pub fn boot_clock() -> Duration {
 pub fn make_private(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncBufReadExt;
+
+    /// A private bus, or `None` where there is no `dbus-daemon`.
+    async fn bus() -> Option<(tokio::process::Child, String)> {
+        // nosemgrep: semgrep.programs-start-only-where-reviewed
+        let mut daemon = tokio::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let mut lines = tokio::io::BufReader::new(daemon.stdout.take()?).lines();
+        let address = lines.next_line().await.ok()??;
+        Some((daemon, address))
+    }
+
+    #[tokio::test]
+    async fn waking_is_heard_from_logind_alone() {
+        let Some((_daemon, address)) = bus().await else {
+            assert!(std::env::var_os("VPNSUITE_STRICT").is_none(), "no dbus-daemon");
+            eprintln!("SKIP: no dbus-daemon");
+            return;
+        };
+        let join = || zbus::connection::Builder::address(address.as_str()).unwrap();
+        let logind = join().name("org.freedesktop.login1").unwrap().build().await.unwrap();
+        let impostor = join().build().await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let service = join().build().await.unwrap();
+        let heard = move || {
+            let _ = tx.send(());
+        };
+        follow_sleep(service, heard).await.unwrap();
+
+        let say = async |who: &zbus::Connection, sleeping: bool| {
+            let (path, interface) = ("/org/freedesktop/login1", "org.freedesktop.login1.Manager");
+            who.emit_signal(None::<()>, path, interface, "PrepareForSleep", &sleeping).await.unwrap();
+        };
+        say(&impostor, false).await;
+        say(&logind, true).await;
+        say(&logind, false).await;
+        tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("not heard").unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(rx.try_recv().is_err(), "heard more than the one waking");
+    }
 }

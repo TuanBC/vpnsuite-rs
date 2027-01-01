@@ -168,6 +168,7 @@ struct Sessions {
     /// Fail the next start.
     fail_start: bool,
     stopped: usize,
+    reconnects: usize,
     acks: Vec<(u64, bool)>,
     resolved: Vec<(u64, Option<Vec<IpAddr>>)>,
     /// The last OpenVPN profile given to the engine.
@@ -207,7 +208,9 @@ impl TunnelSession for Fake {
     fn ack(&mut self, id: u64, ok: bool) {
         self.0.get().acks.push((id, ok));
     }
-    fn reconnect(&mut self) {}
+    fn reconnect(&mut self) {
+        self.0.get().reconnects += 1;
+    }
     fn resolved(&mut self, id: u64, addresses: Option<Vec<IpAddr>>) {
         self.0.get().resolved.push((id, addresses));
     }
@@ -1336,4 +1339,58 @@ fn a_session_that_ends_unasked_always_says_so() {
     lab.command(Command::Disconnect).unwrap();
     lab.exit(None);
     assert!(lab.c.status().last_error.is_none());
+}
+
+#[test]
+fn waking_reconnects_with_protection_in_place() {
+    let mut lab = Lab::new();
+    lab.connected();
+    let ours = lab.net.ours();
+    lab.c.woke();
+    assert_eq!(lab.fakes.get().reconnects, 1);
+    assert_eq!(lab.net.ours(), ours);
+    assert!(!lab.open());
+}
+
+#[test]
+fn waking_during_a_pause_reconnects_only_at_its_end() {
+    for expires in [false, true] {
+        let mut lab = Lab::new();
+        lab.connected();
+        lab.command(pause(Some(600))).unwrap();
+        lab.c.woke();
+        assert_eq!(lab.fakes.get().reconnects, 0, "a pause causes no sign-in");
+        match expires {
+            true => lab.expire_pause(),
+            false => lab.command(Command::Resume).unwrap(),
+        }
+        assert!(!lab.open());
+        assert_eq!(lab.fakes.get().reconnects, 1);
+    }
+}
+
+#[test]
+fn waking_gives_an_attempt_its_time_again_and_hastens_a_retry() {
+    let mut lab = Lab::new();
+    lab.connect().unwrap();
+    lab.c.session.as_mut().unwrap().started = Instant::now().checked_sub(CONNECT_TIMEOUT * 2).unwrap();
+    lab.c.woke();
+    lab.tick();
+    assert_eq!(lab.fakes.get().stopped, 0, "timed out over the time asleep");
+    let mut lab = Lab::new();
+    connect_and_retry(&mut lab);
+    lab.exit(Some("no answer"));
+    lab.c.retry.as_mut().unwrap().due = Some(Instant::now() + LONGEST_RETRY);
+    lab.c.woke();
+    let retry = lab.c.retry.as_ref().unwrap();
+    assert!(retry.due.unwrap() <= Instant::now() + WAKE_SETTLE && retry.wait == FIRST_RETRY);
+}
+
+#[test]
+fn waking_while_blocked_repairs_the_block() {
+    let mut lab = Lab::new();
+    lab.blocked();
+    lab.net.world().firewall = None;
+    lab.c.woke();
+    assert!(!lab.open() && lab.net.world().firewall.is_some());
 }

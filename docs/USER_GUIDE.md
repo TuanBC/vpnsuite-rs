@@ -194,6 +194,9 @@ connect again. This was tested with a stand-in for the web page, not with a real
 - **Paused:** your traffic is **not** protected. You stay signed in, so resuming needs no password. A timed pause resumes by
   itself; the longest is 24 hours. If the VPN ends during a timed pause, or cannot resume, you are **Blocked**. If it ends
   during a pause without a time, you stay on your normal network.
+- **After sleep:** the VPN connects again as soon as the computer wakes, and traffic for it waits meanwhile. While paused,
+  that happens when you resume. A server that asks for a new one-time code, or a profile with `auth-nocache`, cannot sign
+  in by itself, and you are **Blocked** until you connect again.
 - **Reconnecting:** the connection dropped and is being re-established. Traffic for the VPN waits; it does not go out
   another way.
 - **Blocked:** the VPN ended without you asking. Traffic that used it is refused, also while you connect again, until the

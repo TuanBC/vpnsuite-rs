@@ -9,7 +9,7 @@ pub mod security;
 use crate::controller::Programs;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use std::ffi::{OsStr, OsString};
+use std::ffi::{OsStr, OsString, c_void};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
@@ -35,6 +35,7 @@ use windows_sys::Win32::System::ErrorReporting::{
 use windows_sys::Win32::System::EventLog::*;
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
+use windows_sys::Win32::System::Power::{DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, PowerRegisterSuspendResumeNotification};
 use windows_sys::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSDomainName, WTSFreeMemory, WTSQuerySessionInformationW,
     WTSUserName,
@@ -42,6 +43,7 @@ use windows_sys::Win32::System::RemoteDesktop::{
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, FOLDERID_ProgramFiles, SHGetKnownFolderPath};
+use windows_sys::Win32::UI::WindowsAndMessaging::{DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC};
 use windows_sys::core::GUID;
 
 const SERVICE: &str = "vpnsuite";
@@ -116,6 +118,41 @@ fn service_main(_: Vec<OsString>) {
     if let Err(e) = serve() {
         report_failure(&format!("The VPN Suite service failed: {e:#}"));
     }
+}
+
+/// Call `woke` each time Windows says that the computer resumed from sleep.
+/// For the service and in a console alike.
+pub async fn watch_power(woke: impl Fn() + Send + Sync + 'static) -> Result<()> {
+    type Woke = Box<dyn Fn() + Send + Sync>;
+    unsafe extern "system" fn changed(context: *const c_void, kind: u32, _: *const c_void) -> u32 {
+        // Sent on every resume, also one that nobody watches.
+        if kind == PBT_APMRESUMEAUTOMATIC {
+            // SAFETY: the context is the `Woke` given below, which is never freed.
+            let woke = unsafe { &*context.cast::<Woke>() };
+            woke();
+        }
+        0
+    }
+    // Both live as long as the process, as the registration does.
+    let woke: &'static mut Woke = Box::leak(Box::new(Box::new(woke)));
+    let parameters = Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+        Callback: Some(changed),
+        Context: std::ptr::from_mut(woke).cast(),
+    }));
+    let mut registration = null_mut();
+    // SAFETY: with this flag, the recipient is a pointer to the parameters,
+    // which stay valid; the result is checked.
+    let error = unsafe {
+        PowerRegisterSuspendResumeNotification(
+            DEVICE_NOTIFY_CALLBACK,
+            std::ptr::from_mut(parameters).cast(),
+            &mut registration,
+        )
+    };
+    if error != 0 {
+        return Err(io::Error::from_raw_os_error(error as i32)).context("cannot ask for power notifications");
+    }
+    Ok(())
 }
 
 fn serve() -> Result<()> {

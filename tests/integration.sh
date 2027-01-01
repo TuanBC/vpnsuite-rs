@@ -1132,7 +1132,15 @@ test_wireguard() {
     wg_crash
     check "another profile connects from blocked" ctl connect chatty
     check "  through the tunnel" wg_web
+    watch_direct
+    check "switching profiles while connected" ctl connect wg
+    check "  through the tunnel" wg_web
+    check "  with nothing sent directly" unwatch_direct
+    ctl pause --dormant >/dev/null
+    check "switching from a silent pause" ctl connect chatty
+    check "  through the tunnel" wg_web
     ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
 
     # A server known by name, that moves while the tunnel is up. Only past the
     # tunnel can its new address be learned.
