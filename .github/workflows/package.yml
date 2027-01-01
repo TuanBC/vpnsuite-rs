@@ -486,7 +486,8 @@ jobs:
         run: scripts/previous-release.sh dist/previous '*-setup.exe'
         env:
           GH_TOKEN: ${{ github.token }}
-      # The very files that people download.
+      # The very files that people download. The portable version is not one of them:
+      # it is built and tried below, and stays on this machine.
       - name: Install, upgrade, use and remove it
         if: ${{ !cancelled() && steps.files.outcome == 'success' }}
         shell: pwsh
@@ -496,7 +497,7 @@ jobs:
       - name: Use the portable version
         if: ${{ !cancelled() && steps.files.outcome == 'success' }}
         shell: pwsh
-        run: tests/windows-portable.ps1 (Get-ChildItem dist/release-windows/*-portable.zip).FullName
+        run: tests/windows-portable.ps1 (Get-ChildItem dist/windows-portable/*-portable.zip).FullName
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows

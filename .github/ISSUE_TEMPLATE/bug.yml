@@ -27,7 +27,7 @@ body:
     id: install
     attributes:
       label: How it was installed
-      options: [Linux package (.deb), Windows installer, Windows portable, Built from source]
+      options: [Linux package (.deb), Windows installer, "Windows portable (earlier or own build)", Built from source]
     validations:
       required: true
   - type: dropdown

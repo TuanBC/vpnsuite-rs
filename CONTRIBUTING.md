@@ -49,6 +49,8 @@ scripts/security-scan.sh
 - **Leaks:** the group `leaks` judges captured packets against an allow list per change of state
   (`tests/lab/leaks.sh`). A new state, or a new way out of one, gets a step there. Reboot and suspend are stand-ins: no
   test really restarts or suspends a computer.
+- **Soak:** `tests/soak.sh [SECONDS]` (root, the same build, `nftables` too) repeats connect, pause, lost server,
+  changed network and disconnect, and fails on a leak or on growth. The weekly watch runs it for 20 minutes.
 - **Windows end to end:** `tests/windows-e2e.ps1`, run by the job "Windows end to end" of CI, nightlies and releases. It installs the package,
   connects to OpenVPN and WireGuard servers in a QEMU machine built by `tests/windows-e2e/build-server.sh`, and checks
   traffic, name lookups, filter rules and their removal. It changes the computer's network: run it only on a machine

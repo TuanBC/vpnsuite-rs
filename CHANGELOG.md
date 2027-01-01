@@ -17,7 +17,7 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   app or `vpnctl` downloads it, never the service; the host that sent it and the VPN servers are shown before it is saved.
   Tested against a test server on Linux; on Windows it is built only.
 - One-time codes: asked for by the profile (`static-challenge`), or by the server while signing in. `vpnctl respond`
-  answers a waiting server. Checked by hand on Linux only.
+  answers a waiting server. Tested end to end against an OpenVPN 2.6 server on Linux only.
 - Sign-in with a browser (`WEB_AUTH`, `OPEN_URL`, pending authentication): the app shows the server's page and opens it
   only when you ask, `vpnctl connect` prints it. Tested against an OpenVPN 2.6 server with a stand-in for the web page,
   not with a real identity provider; on Windows it is built only.
@@ -47,19 +47,22 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - On Linux without systemd-resolved, a split tunnel with name servers now warns that all name lookups go to them.
 - On Linux, a first connection that fails says when NetworkManager reports a sign-in page (captive portal). Nothing is
   contacted for this. Not tried with a real portal.
-- PKCS#12 (`.p12`) certificates, in the profile or in a file next to it. Checked by hand only.
+- PKCS#12 (`.p12`) certificates, in the profile or in a file next to it. Tested end to end
+  on Linux only.
 - A warning at import for profiles that weaken security, and `vpnctl leak-check` and `vpnctl status` report routes that
   lead past the tunnel (TunnelVision).
 - The first installation of the Linux package lets the account that installed it with `sudo` or `pkexec` control the VPN,
   as the Windows installer does, and says so.
 - Linux package (`.deb`), tested as a sandboxed systemd service. It needs `nftables`. An upgrade does not restart a service
   that is protecting traffic. `vpn-daemon --recover` puts the network back if the service is gone.
-- Windows installer and portable version, experimental: the CI connects the installed version to OpenVPN and WireGuard
+- Windows installer, experimental: the CI connects the installed version to OpenVPN and WireGuard
   test servers with split tunnels over IPv4; full tunnels and IPv6 have not been tried there.
 - `vpnctl` is on the `PATH` on Windows.
 - Network changes are noticed at once, as the system reports them, and not only every two seconds: DNS settings that
   another program rewrote are put back sooner. A connection is also made again when the way to every server was lost and
   came back looking the same, as between two Wi-Fi networks with the same router address.
+  On Linux, also when the computer gets a new address from the same router in place of the old one, which left a
+  connection over TCP dead until the server's timeout.
 - The app and `vpnctl` say so when the service is of a version that does not fit, as after an update. About shows the
   service's version.
 - On Windows the service writes its log to a file of bounded size that only administrators can read, and notes its
@@ -111,8 +114,9 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - Profiles are parsed and rebuilt from an allowlist, and commands in them are never run.
 - The part that talks to OpenVPN servers, and user-space WireGuard, run without privileges on Linux. In the installed
   Windows version it has almost no rights.
-- The Windows **portable** version is the exception: there the OpenVPN engine keeps administrator rights, so a flaw in
-  it that a server can use would give the server those rights. Use the installer if you can.
+- The Windows portable ZIP is no longer published: there the OpenVPN engine and the app keep administrator rights, so
+  a flaw in either could give a server or profile those rights. Replace a copy from an earlier nightly build with the
+  installer.
 - A connection that is lost holds traffic back instead of leaking it, also while connecting again.
 - Linux: traffic that the VPN protected stays blocked when the service is stopped, restarted or killed, and after a
   reboot once the service runs, until you connect again, disconnect or run `vpn-daemon --recover`. Removing the package

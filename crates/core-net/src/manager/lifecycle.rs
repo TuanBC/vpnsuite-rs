@@ -78,6 +78,7 @@ impl<B: Backend> NetManager<B> {
         self.journal.entries.engine = None;
         // A move that was still due concerned the session that is gone.
         self.moved = false;
+        self.sources.clear();
         let mut errors = Vec::new();
         self.remove_interface(&mut errors);
         self.finish(errors)?;
@@ -148,6 +149,7 @@ impl<B: Backend> NetManager<B> {
         self.journal.entries.pins = self.delete_all(pins, &mut errors);
         self.offline = false;
         self.moved = false;
+        self.sources.clear();
         self.journal.entries.engine = None;
         // After a damaged journal, there may be more than what it listed.
         if self.journal.entries.sweep {

@@ -16,6 +16,9 @@ struct World {
     /// Some interface has IPv6 although the tunnel cannot.
     ipv6_exposed: bool,
     killed: Vec<u32>,
+    /// The address that packets to a server leave from, and those that are gone.
+    source: Option<IpAddr>,
+    gone: Vec<IpAddr>,
     firewall: Option<Firewall>,
     local: Vec<(IpNet, String)>,
     neighbors: Neighbors,
@@ -121,6 +124,12 @@ impl Backend for Fake {
             bail!("no such name");
         }
         Ok(vec!["198.51.100.9".parse()?])
+    }
+    fn source_address(&self, _: IpAddr) -> Option<IpAddr> {
+        self.0.lock().unwrap().source
+    }
+    fn has_address(&self, address: IpAddr) -> bool {
+        !self.0.lock().unwrap().gone.contains(&address)
     }
     fn egress(&self, ip: IpAddr) -> Result<Egress> {
         // As the system chooses: the longest prefix, then the lowest metric.
@@ -657,6 +666,38 @@ fn a_network_that_returns_looking_the_same_counts_as_moved() {
     // As after joining another Wi-Fi network with the same router address.
     s.fake.0.lock().unwrap().routes = before;
     assert_eq!(m.check_network().unwrap(), NetworkChange::Moved);
+    assert_eq!(m.check_network().unwrap(), NetworkChange::None);
+}
+
+#[test]
+fn a_new_address_in_place_of_the_old_counts_as_moved() {
+    let s = Setup::new();
+    let mut m = s.manager();
+    s.fake.0.lock().unwrap().source = Some(ip("10.0.0.2"));
+    m.protect(ip("5.5.5.5")).unwrap();
+    m.activate(&full()).unwrap();
+    let set = |address: &str, gone: &[&str]| {
+        let mut w = s.fake.0.lock().unwrap();
+        w.source = Some(ip(address));
+        w.gone = gone.iter().map(|a| ip(a)).collect();
+    };
+    assert_eq!(m.check_network().unwrap(), NetworkChange::None);
+    // Replaced before anything else was looked at.
+    set("10.0.0.9", &["10.0.0.2"]);
+    assert_eq!(m.check_network().unwrap(), NetworkChange::Moved);
+    // Preferred from now on, but the old address is still there.
+    set("10.0.0.3", &[]);
+    assert_eq!(m.check_network().unwrap(), NetworkChange::None);
+    // It is the one the connection was made from that counts, also when it goes
+    // only after another one has been preferred for a while.
+    set("10.0.0.4", &["10.0.0.3"]);
+    assert_eq!(m.check_network().unwrap(), NetworkChange::None);
+    set("10.0.0.4", &["10.0.0.3", "10.0.0.9"]);
+    assert_eq!(m.check_network().unwrap(), NetworkChange::Moved);
+    assert_eq!(m.check_network().unwrap(), NetworkChange::None);
+    // A new session starts from nothing.
+    m.release_previous().unwrap();
+    set("10.0.0.5", &["10.0.0.4"]);
     assert_eq!(m.check_network().unwrap(), NetworkChange::None);
 }
 

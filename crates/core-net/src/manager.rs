@@ -20,7 +20,7 @@ use ipnet::IpNet;
 use local::link_local;
 use nets::*;
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -91,6 +91,8 @@ pub struct NetManager<B: Backend> {
     installed: Option<Firewall>,
     /// At the last look there was no way to any server.
     offline: bool,
+    /// The address each server was last reached from.
+    sources: HashMap<IpAddr, IpAddr>,
     /// The network moved, and the caller has not been told yet.
     moved: bool,
     /// The name servers in use before the tunnel changed them.
@@ -125,6 +127,7 @@ impl<B: Backend> NetManager<B> {
             installed: None,
             resolvers: Vec::new(),
             offline: false,
+            sources: HashMap::new(),
             moved: false,
             search: Vec::new(),
             lookups: Vec::new(),

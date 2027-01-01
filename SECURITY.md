@@ -2,17 +2,53 @@
 
 ## Reporting a vulnerability
 
-Please do not open a public issue. Contact the maintainer privately through the address on their GitHub profile, with the
-version, what an attacker could do, and how to reproduce it. If the repository is public, use **Security → Report a
-vulnerability** instead.
+**Do not open a public issue, pull request or discussion.** Report privately on GitHub: the repository's **Security** tab
+→ **Report a vulnerability**. If that button is not there, write to the maintainer through the address on their GitHub
+profile, without details, and ask for a private way to send them.
 
-Only the latest version gets fixes.
+Say which version and system, what an attacker needs and can do, and how to reproduce it. Do not send real profiles, keys
+or passwords: make test ones. Please test only on computers and VPN servers that are yours.
+
+## Supported versions
+
+| Version | Security fixes |
+| :--- | :--- |
+| The newest release | Yes |
+| The newest nightly build | Yes, in the next nightly build |
+| Anything older | No: update first |
+
+There is no stable release yet. Nothing updates itself: watch the repository's releases and advisories.
+
+## Response targets
+
+One person maintains this project in their own time. These are the targets, not a guarantee.
+
+| Step | Target, from the report |
+| :--- | :--- |
+| Answer that it arrived | 7 days |
+| First assessment: confirmed or not, and how severe | 14 days |
+| Fix for critical or high: code from elsewhere runs as root or administrator, or protected traffic or a secret gets out | 30 days |
+| Fix for medium: the same, but it takes an unusual setup or access that the attacker should not easily have | 90 days |
+| Fix for low: hardening and everything else | The next release |
+
+If a target will be missed, the reporter is told. Please keep the report private until the fix is published, or for
+90 days, and agree with us on another date if one is needed.
+
+## How an advisory is handled
+
+1. The report is kept in a draft GitHub security advisory, which only the maintainer and invited people can read.
+2. The fix is prepared privately, with a test, in the advisory's temporary private fork or locally. GitHub runs no
+   workflows there, so `scripts/ci.sh` is run by hand.
+3. The fix is merged and released, noted under **Security** in `CHANGELOG.md`, without details that help an attack before
+   people could update.
+4. The advisory is published with the affected and fixed versions, the severity, ways around it and, if the reporter
+   wants, their name. For a released version, a CVE identifier is requested through GitHub.
 
 ## What is protected, and how
 
 | Attacker | Defence |
 | :--- | :--- |
-| Malicious VPN server | The OpenVPN engine and user-space WireGuard give up their privileges before they read input (the Windows portable version is the exception, see below). Addresses, routes and domains from the server are parsed strictly by the daemon |
+| Malicious VPN server | The OpenVPN engine and user-space WireGuard give up their privileges before they read input (the Windows portable version, which is not published, is the exception: see below). Addresses, routes and domains from the server are parsed strictly by the daemon |
 | Malicious profile | Profiles are parsed and rebuilt from an allowlist. Commands in them (`up`, `PostUp`, plugins) are never run |
 | Other users of the computer | Only root and members of the `vpnsuite` group can reach the daemon. Its files are readable by root only |
 | Someone on the network | A lost connection holds traffic instead of leaking it. IPv6 is blocked if the VPN cannot carry it. A packet filter holds what routes cannot |
@@ -110,8 +146,9 @@ restarting it, or restarting the computer, puts the normal network back and remo
 - On Windows, traffic forwarded for virtual machines is held by the routes only, so a more specific route can take it
   past the tunnel.
 
-In the installed Windows version the engine runs with almost no rights. The portable version leaves it administrator rights:
-use the installer where the VPN server is not fully trusted.
+In the installed Windows version the engine runs with almost no rights. The portable version, which earlier nightly builds
+contained and which is no longer published, leaves it and the app administrator rights: replace such a copy with the
+installer.
 
 What each state lets through, per platform: [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md). What the program stores and
 sends: [PRIVACY.md](PRIVACY.md).

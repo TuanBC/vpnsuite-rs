@@ -280,8 +280,8 @@ check_auditable() {
 # OpenSSL and others linked into the Windows engine. Matched by CPE, so a wrong
 # name finds nothing: each check plants an old version of the real entry.
 check_sbom() {
-    download grype f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538 \
-        "$github/anchore/grype/releases/download/v0.122.1/grype_0.122.1_linux_amd64.tar.gz"
+    download grype eac3d7bfde660dcf286c32da3e470e1dd957fe5fe31bf4b32967587b35fb28fe \
+        "$github/anchore/grype/releases/download/v0.124.0/grype_0.124.0_linux_amd64.tar.gz"
     export GRYPE_CHECK_FOR_APP_UPDATE=false GRYPE_DB_CACHE_DIR="$tools/grype-db"
     local files=() file report
     if [[ -n "${SBOMS:-}" ]]; then
