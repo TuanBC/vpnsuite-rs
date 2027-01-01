@@ -97,6 +97,10 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - Packages for Ubuntu on 64-bit ARM and for Fedora 43, experimental: built and tested by the CI, not yet used on a real
   desktop.
 - The Linux packages are built to be reproducible: without build times or paths of the build machine.
+- Stored profiles, the crash journal and the app's settings carry a format version. A profile that cannot be read, for
+  example one from a newer version, is listed with the reason instead of vanishing, and is left unchanged.
+- `vpn-daemon --recover` and the service's start also put the network back when the crash journal is damaged or from a
+  newer version. systemd restarts the service however often it crashes, with waits of up to a minute.
 - Third-party licence notices in every package, and a bill of materials (SBOM) for the Linux and Windows files.
 - Uninstalling on Windows keeps the imported profiles unless you say otherwise; unattended, `/PURGE` deletes them.
 

@@ -1,6 +1,7 @@
 use crate::{DnsBackup, Route};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,11 @@ pub struct ProcessRef {
     pub pid: u32,
     pub started: u64,
 }
+
+/// The format of the journal that this version writes. Raise it with every
+/// change to what is stored, and add a fixture of the old one to `testdata`.
+/// Version 0 is the journal from before it had a version.
+pub const FORMAT: u32 = 1;
 
 /// Changes that are, or may be, in effect.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -26,6 +32,10 @@ pub struct Entries {
     pub dns: Option<DnsBackup>,
     /// The packet filter is, or may be, installed.
     pub firewall: bool,
+    /// An earlier journal could not be used, so there may be more than what is
+    /// listed here: everything that is marked as ours has to go.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sweep: bool,
 }
 
 impl Entries {
@@ -34,28 +44,97 @@ impl Entries {
     }
 }
 
+#[derive(Serialize)]
+struct OnDisk<'a> {
+    version: u32,
+    #[serde(flatten)]
+    entries: &'a Entries,
+}
+
+/// The journal is written twice, so that a damaged file does not take the only
+/// record of the original DNS settings with it.
 pub struct Journal {
     path: PathBuf,
     pub entries: Entries,
+    /// Why the file could not be used as it was.
+    pub problem: Option<String>,
+}
+
+/// `path` with `suffix` added to its name.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn parse(bytes: &[u8]) -> Result<Entries, &'static str> {
+    const DAMAGED: &str = "is damaged";
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| DAMAGED)?;
+    // An array would do for serde, but is nothing that was ever written.
+    if !value.is_object() {
+        return Err(DAMAGED);
+    }
+    match value.get("version").map_or(Some(0), Value::as_u64) {
+        Some(version) if version <= u64::from(FORMAT) => serde_json::from_value(value).map_err(|_| DAMAGED),
+        Some(_) => Err("was written by a newer version of VPN Suite"),
+        None => Err(DAMAGED),
+    }
+}
+
+/// Take from `bytes` each field that can still be understood, over what is there.
+fn salvage(into: &mut Entries, bytes: &[u8]) {
+    let Ok(Value::Object(found)) = serde_json::from_slice(bytes) else { return };
+    let Ok(Value::Object(mut kept)) = serde_json::to_value(&*into) else { return };
+    for (key, value) in found {
+        let mut trial = kept.clone();
+        trial.insert(key, value);
+        if let Ok(entries) = serde_json::from_value(Value::Object(trial.clone())) {
+            (*into, kept) = (entries, trial);
+        }
+    }
 }
 
 impl Journal {
-    pub fn load(path: PathBuf) -> Result<Self> {
-        let entries = match fs::read(&path) {
-            Ok(bytes) => {
-                serde_json::from_slice(&bytes).with_context(|| format!("corrupt journal {}", path.display()))?
+    /// Never fails: recovery has to work whatever the file holds. What could
+    /// not be used is told by [`Self::problem`], and [`Entries::sweep`] is set.
+    pub fn load(path: PathBuf) -> Self {
+        let backup = fs::read(beside(&path, ".bak")).ok();
+        let usable = backup.as_deref().and_then(|b| parse(b).ok());
+        let (why, content) = match fs::read(&path) {
+            Ok(bytes) => match parse(&bytes) {
+                Ok(entries) => return Self { path, entries, problem: None },
+                Err(why) => (why.to_owned(), Some(bytes)),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Nothing of ours removes it: with changes on record, it is lost.
+                if usable.is_none_or(|entries| entries.is_empty()) {
+                    return Self { path, entries: Entries::default(), problem: None };
+                }
+                ("is missing".to_owned(), None)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Entries::default(),
-            Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+            Err(e) => (format!("cannot be read ({e})"), None),
         };
-        Ok(Self { path, entries })
+        let mut entries = Entries::default();
+        for bytes in [backup.as_deref(), content.as_deref()].into_iter().flatten() {
+            salvage(&mut entries, bytes);
+        }
+        entries.sweep = true;
+        // Kept for whoever wants to know what happened.
+        if let Some(content) = content {
+            let _ = write_atomic(&beside(&path, ".damaged"), &content, 0o600);
+        }
+        let problem = Some(format!("the journal {} {why}", path.display()));
+        Self { path, entries, problem }
     }
 
     /// Make the current entries durable. Must return before the change they
     /// describe is made.
     pub fn save(&self) -> Result<()> {
-        write_atomic(&self.path, &serde_json::to_vec_pretty(&self.entries)?, 0o600)
-            .with_context(|| format!("cannot write {}", self.path.display()))
+        let content = serde_json::to_vec_pretty(&OnDisk { version: FORMAT, entries: &self.entries })?;
+        write_atomic(&self.path, &content, 0o600).with_context(|| format!("cannot write {}", self.path.display()))?;
+        // Without the copy, nothing is lost yet.
+        let _ = write_atomic(&beside(&self.path, ".bak"), &content, 0o600);
+        Ok(())
     }
 }
 
@@ -89,3 +168,7 @@ pub fn write_atomic(path: &Path, content: &[u8], mode: u32) -> std::io::Result<(
     let _ = mode;
     result
 }
+
+#[cfg(test)]
+#[path = "journal_tests.rs"]
+mod tests;

@@ -102,14 +102,19 @@ pub struct NetManager<B: Backend> {
     asked_only: HashSet<IpNet>,
     /// Whether the local network stays reachable while traffic is protected.
     allow_local: bool,
+    /// What the user should be told about recovery.
+    notes: Vec<String>,
 }
 
 impl<B: Backend> NetManager<B> {
     /// Call [`Self::recover`] before anything else.
     pub fn new(backend: B, journal_path: PathBuf, dev: &str) -> Result<Self> {
+        let journal = Journal::load(journal_path);
+        let notes = journal.problem.iter().map(|p| format!("{p}; removing everything that is ours")).collect();
         Ok(Self {
             backend,
-            journal: Journal::load(journal_path)?,
+            journal,
+            notes,
             dev: dev.to_owned(),
             active: None,
             helper: Helper::default(),
@@ -123,6 +128,11 @@ impl<B: Backend> NetManager<B> {
             asked_only: HashSet::new(),
             allow_local: true,
         })
+    }
+
+    /// What there is to tell about recovery since the last call.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
     }
 
     /// Who will speak to the servers, and on which ports (`true` for TCP). Call

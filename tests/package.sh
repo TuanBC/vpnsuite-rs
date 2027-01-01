@@ -61,6 +61,9 @@ check "  none of our routes are left" bash -c '[[ -z $(ip route show proto 157; 
 
 check "service is active" systemctl is-active vpnsuite
 check "  and starts at boot" systemctl is-enabled vpnsuite
+check "  and is started again however often it crashes, with longer waits" bash -c \
+    '[[ $(systemctl show -p StartLimitIntervalUSec --value vpnsuite) == 0 &&
+        $(systemctl show -p RestartMaxDelayUSec --value vpnsuite) == 1min ]]'
 check "  and writes no core dumps" bash -c '[[ $(systemctl show -p LimitCORE --value vpnsuite) == 0 ]] &&
     grep -q "^Max core file size *0 *0 " /proc/$(systemctl show -p MainPID --value vpnsuite)/limits'
 # From the package: some systems are set up not to unpack documentation.

@@ -298,4 +298,17 @@ pub trait Backend: Send {
     fn firewall_intact(&self) -> bool;
     /// Succeeds when there is none.
     fn remove_firewall(&mut self) -> Result<()>;
+    /// Whether a packet filter of ours is there, whoever installed it.
+    fn has_firewall(&self) -> bool {
+        false
+    }
+    /// Delete an interface called `dev` that a dead process of ours may have
+    /// left. Only a kind that we create and that outlives us.
+    fn remove_stale_interface(&mut self, _dev: &str) -> Result<()> {
+        Ok(())
+    }
+    /// Whether the system's name server settings are still marked as ours.
+    fn dns_orphaned(&self) -> bool {
+        false
+    }
 }

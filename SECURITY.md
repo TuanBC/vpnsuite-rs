@@ -63,6 +63,11 @@ If the service is gone and the network stays blocked, as root:
 /usr/libexec/vpnsuite/vpn-daemon --recover   # routes, DNS and filter, from the journal
 ```
 
+It also works if the journal is damaged or was written by a newer version, as after a downgrade: it then uses the copy in
+`journal.json.bak` and removes the packet filter and every route of the program. The original DNS settings are only known
+from the journal or its copy; if both are lost, it says so and you restart the network manager or edit
+`/etc/resolv.conf`. The service does the same when it starts.
+
 If the program is gone too, this opens the network, but leaves DNS as the VPN set it (the original is in
 `/var/lib/vpnsuite/journal.json`):
 

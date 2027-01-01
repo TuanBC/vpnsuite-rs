@@ -253,10 +253,18 @@ impl<B: Backend> Controller<B> {
 
     /// Undo what a crashed predecessor left behind. Runs before serving clients.
     pub fn recover(&mut self) {
-        match self.net.recover() {
+        let recovered = self.net.recover();
+        self.log_notes();
+        match recovered {
             Ok(false) => {}
             Ok(true) => self.log(Severity::Warning, "Recovered from an unclean exit: routes and DNS restored"),
             Err(e) => self.log(Severity::Error, &format!("Recovery incomplete, will retry: {e:#}")),
+        }
+    }
+
+    fn log_notes(&mut self) {
+        for note in self.net.take_notes() {
+            self.log(Severity::Warning, &note);
         }
     }
 
@@ -332,6 +340,7 @@ impl<B: Backend> Controller<B> {
                     Ok(_) => self.log(Severity::Info, "Network settings restored"),
                     Err(e) => self.log(Severity::Error, &format!("Cannot restore network settings: {e:#}")),
                 }
+                self.log_notes();
             }
             return;
         };

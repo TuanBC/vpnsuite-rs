@@ -12,8 +12,65 @@ impl<B: Backend> NetManager<B> {
         if let Some(engine) = self.journal.entries.engine.clone() {
             self.backend.kill(&engine).context("cannot stop the previous VPN process")?;
         }
-        self.teardown()?;
+        let mut errors = Vec::new();
+        if let Err(e) = self.teardown() {
+            errors.push(e);
+        }
+        if self.journal.entries.sweep {
+            self.sweep(&mut errors);
+        }
+        report(errors)?;
         Ok(true)
+    }
+
+    /// [`Self::recover`], and also remove whatever is marked as ours though the
+    /// journal does not list it. For when the user asks for the network back.
+    pub fn recover_all(&mut self) -> Result<bool> {
+        let listed = !self.journal.entries.is_empty();
+        let ours = |ipv6| self.backend.routes(ipv6).is_ok_and(|routes| routes.iter().any(|r| r.ours));
+        let found = ours(false) || ours(true) || self.backend.has_firewall();
+        self.journal.entries.sweep = true;
+        self.recover()?;
+        Ok(listed || found)
+    }
+
+    /// Remove our packet filter, our routes and an interface of ours, by their
+    /// marks and names alone. Only for when nothing else runs.
+    fn sweep(&mut self, errors: &mut Vec<anyhow::Error>) {
+        let before = errors.len();
+        // Recorded first, so that it is done again if it is cut short. Removing
+        // goes on if it cannot be.
+        if let Err(e) = self.journal.save() {
+            errors.push(e);
+        }
+        if let Err(e) = self.backend.remove_firewall() {
+            errors.push(e);
+        }
+        for ipv6 in [false, true] {
+            match self.backend.routes(ipv6) {
+                Ok(routes) => {
+                    let ours: Vec<Route> = routes.into_iter().filter(|r| r.ours).map(route_of).collect();
+                    self.delete_all(ours, errors);
+                }
+                Err(e) => errors.push(e.context("cannot read the routes")),
+            }
+        }
+        if let Err(e) = self.backend.remove_stale_interface(&self.dev) {
+            errors.push(e);
+        }
+        if errors.len() == before {
+            if self.backend.dns_orphaned() {
+                self.notes.push(
+                    "the name servers are still the VPN's and the original ones are not known: restart the \
+                     network manager, or edit /etc/resolv.conf"
+                        .into(),
+                );
+            }
+            self.journal.entries.sweep = false;
+            if let Err(e) = self.journal.save() {
+                errors.push(e);
+            }
+        }
     }
 
     /// Make room for a new session while traffic stays held: stop what is left
@@ -102,4 +159,11 @@ impl<B: Backend> NetManager<B> {
         }
         report(errors)
     }
+}
+
+/// The route to name in order to delete one that the system reports.
+fn route_of(route: KernelRoute) -> Route {
+    let target =
+        if route.unreachable { Target::Unreachable } else { Target::Dev { dev: route.dev, gateway: route.gateway } };
+    Route { dest: route.dest, target }
 }

@@ -38,7 +38,12 @@ fn recover(state_dir: &Path, dev: &str) -> Result<()> {
     // Never started, or removed: there is no journal, and nowhere to lock.
     let restored = state_dir.is_dir() && {
         let _lock = lock(state_dir)?;
-        NetManager::new(SystemBackend::default(), state_dir.join("journal.json"), dev)?.recover()?
+        let mut net = NetManager::new(SystemBackend::default(), state_dir.join("journal.json"), dev)?;
+        let restored = net.recover_all();
+        for note in net.take_notes() {
+            eprintln!("{note}");
+        }
+        restored?
     };
     println!("{}", if restored { "The network is restored" } else { "There was nothing to restore" });
     Ok(())
