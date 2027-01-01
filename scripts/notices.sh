@@ -21,7 +21,7 @@ share="${3:-}"
 cd -- "$here/.."
 
 case "$system" in
-    linux) target=x86_64-unknown-linux-gnu ;;
+    linux) target="$(rustc -vV | sed -n 's/^host: //p')" ;; # the .deb is built where it runs
     windows) target=x86_64-pc-windows-msvc ;;
     *) fail "unknown system: $system" ;;
 esac
