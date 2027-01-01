@@ -50,8 +50,10 @@ scripts/release.sh tag
 
 The workflow builds and tests, then waits for approval in the `release` environment, and publishes only if `CI passed`
 succeeded on `main` for the tagged commit. If the CI was still running then, use **Re-run failed jobs** once it has
-passed. A later push to `main` cancels the CI of an earlier commit: run that again first. If a check fails, nothing is
-published: fix it on `main` and release the next number. Do not move a tag that people may have used.
+passed. A later push to `main` cancels the CI of an earlier commit: run that again first. The built files are kept for
+five days: after that, approving or re-running only the failed jobs finds nothing to publish, so use **Re-run all jobs**.
+If a check fails, nothing is published: fix it on `main` and release the next number. Do not move a tag that people may
+have used.
 
 Choose the number by what changes for users: `0.1.1` for fixes, `0.2.0` for new features or changed behaviour.
 
