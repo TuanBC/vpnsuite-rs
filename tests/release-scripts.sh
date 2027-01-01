@@ -114,5 +114,10 @@ check "  and the ruleset requires it by its name" jq -e \
     'any(.rules[].parameters.required_status_checks[]?; .context == "CI passed")' \
     "$root/.github/rulesets/protect-main.json"
 
+# The pre-push hook, on the copy, with a stand-in for what it runs. Git sets GIT_DIR for
+# a hook in a worktree; with it, the checks would commit to the repository pushed from.
+printf '#!/bin/sh\ntest -z "${GIT_DIR+set}"\n' >scripts/ci.sh
+check "the pre-push hook keeps GIT_DIR from the checks" env GIT_DIR="$PWD/.git" .githooks/pre-push </dev/null
+
 echo "RESULT release-scripts: $failed failed"
 ((failed == 0))

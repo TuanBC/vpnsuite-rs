@@ -51,6 +51,22 @@ report Trivy "$file" "$(pinned "$file" ".*trivy/releases/download/v$v/.*")" "$(n
 report gitleaks "$file" "$(pinned "$file" ".*gitleaks/releases/download/v$v/.*")" "$(newest_tag gitleaks/gitleaks "v$v")"
 report cargo-deny "$file" "$(pinned "$file" ".*cargo-deny/releases/download/$v/.*")" "$(newest_tag EmbarkStudios/cargo-deny "$v")"
 report grype "$file" "$(pinned "$file" ".*grype/releases/download/v$v/.*")" "$(newest_tag anchore/grype "v$v")"
+report actionlint "$file" "$(pinned "$file" ".*actionlint/releases/download/v$v/.*")" "$(newest_tag rhysd/actionlint "v$v")"
+
+# The Semgrep rules have no releases, and change many times a week: once a month is
+# often enough. No commit is named here, so that the line stays the same for a while.
+rules="$(pinned "$file" "^SEMGREP_RULES=\([0-9a-f]\{40\}\)\$")"
+date="$(pinned "$file" "^SEMGREP_RULES_DATE=\([0-9-]*\)\$")"
+[[ -n "$rules" && -n "$date" ]] || fail "Semgrep rules: no version found in $file"
+head=""
+for _ in 1 2 3 4 5; do # the network fails now and then
+    head="$(git ls-remote https://github.com/semgrep/semgrep-rules.git HEAD | cut -f1)" && break
+    sleep 6
+done
+[[ -n "$head" ]] || fail "Semgrep rules: cannot read what upstream has"
+if [[ "$head" != "$rules" ]] && (($(date +%s) - $(date -d "$date" +%s) > 30 * 86400)); then
+    echo "- Semgrep rules: $file pins a commit of $date, upstream has newer ones"
+fi
 
 file=scripts/build-tools.sh
 report cargo-auditable "$file" "$(pinned "$file" "^AUDITABLE=$v")" "$(newest_tag rust-secure-code/cargo-auditable "v$v")"

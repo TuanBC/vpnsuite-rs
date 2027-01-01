@@ -7,4 +7,8 @@ while read -r _ _ remote_ref _; do
         exit 1
     fi
 done
+# In a worktree, git names its repository in GIT_DIR. Every "git init" or "git -C"
+# of the checks would then work on that one: new commits, a detached HEAD.
+# shellcheck disable=SC2046 # one name a word
+unset $(git rev-parse --local-env-vars)
 exec scripts/ci.sh quick </dev/null
