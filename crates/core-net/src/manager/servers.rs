@@ -53,21 +53,66 @@ impl<B: Backend> NetManager<B> {
         self.finish(errors)
     }
 
+    /// Remember that `host` was connected to at these addresses, for when its
+    /// name cannot be looked up while traffic is protected. Only for a name
+    /// that is known to lead there.
+    pub fn remember_addresses(&mut self, host: &str, addresses: &[IpAddr]) -> Result<()> {
+        if addresses.is_empty() || host.parse::<IpAddr>().is_ok() {
+            return Ok(());
+        }
+        let host = plain(host);
+        let mut addresses = addresses.to_vec();
+        addresses.truncate(MAX_KNOWN_ADDRESSES);
+        let before = self.known.clone();
+        self.known.retain(|(name, _)| *name != host);
+        self.known.insert(0, (host, addresses));
+        self.known.truncate(MAX_KNOWN);
+        match &mut self.journal.entries.protect {
+            Some(protection) if before != self.known || protection.addresses != self.known => {
+                protection.addresses.clone_from(&self.known);
+                self.journal.save()
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Look up a VPN server's name while traffic is protected: in the hosts
-    /// file, or past the tunnel at the name servers that were in use before it.
-    /// They are open to this question only, and closed again afterwards.
+    /// file, or past the tunnel at the name servers of the network that the
+    /// computer is on now and at those that were in use before the VPN. They
+    /// are open to this question only, and closed again afterwards. Where
+    /// nobody answers, the addresses last connected at stand in.
     pub fn lookup(&mut self, host: &str) -> Result<Vec<IpAddr>> {
         let listed = self.backend.hosts(host);
         if !listed.is_empty() {
             return Ok(listed);
         }
+        let name = plain(host);
+        let known = self.known.iter().find(|(n, _)| *n == name).map(|(_, a)| a.clone()).unwrap_or_default();
+        match self.ask(host) {
+            Ok(found) => Ok(found),
+            Err(e) if known.is_empty() => Err(e),
+            Err(e) => {
+                self.notes.push(format!("{e:#}; using the addresses that {name} had last time"));
+                Ok(known)
+            }
+        }
+    }
+
+    fn ask(&mut self, host: &str) -> Result<Vec<IpAddr>> {
         let names = candidates(host, &self.search);
         if names.is_empty() {
             bail!("{host} is not a name that name servers know");
         }
-        let resolvers = self.resolvers.clone();
+        // Those of the network that the computer is on now come first: after a
+        // move, the ones from before the VPN may be out of reach.
+        let mut resolvers = self.backend.network_resolvers(&self.dev, self.journal.entries.dns.as_ref());
+        resolvers.retain(|ip| !ip.is_unspecified() && !ip.is_multicast());
+        resolvers.extend(&self.resolvers);
+        let mut seen = HashSet::new();
+        resolvers.retain(|ip| seen.insert(*ip));
+        resolvers.truncate(MAX_RESOLVERS);
         if resolvers.is_empty() {
-            bail!("no name server is known from before the VPN");
+            bail!("no name server is known, neither now nor from before the VPN");
         }
         let pinned: HashSet<IpNet> = self.journal.entries.pins.iter().map(|p| p.dest).collect();
         let asked = resolvers.iter().map(|&ip| IpNet::from(ip));
@@ -92,4 +137,9 @@ impl<B: Backend> NetManager<B> {
         closed?;
         found
     }
+}
+
+/// A host name as it is remembered by.
+fn plain(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
 }

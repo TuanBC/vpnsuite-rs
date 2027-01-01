@@ -3,6 +3,7 @@ use super::*;
 const FORMAT_0: &str = include_str!("../testdata/format-0/journal.json");
 const FORMAT_1: &str = include_str!("../testdata/format-1/journal.json");
 const FORMAT_2: &str = include_str!("../testdata/format-2/journal.json");
+const FORMAT_3: &str = include_str!("../testdata/format-3/journal.json");
 
 fn journal(content: Option<&str>, backup: Option<&str>) -> (tempfile::TempDir, Journal) {
     let dir = tempfile::tempdir().unwrap();
@@ -51,6 +52,17 @@ fn what_is_to_stay_protected_is_read_and_survives_damage() {
 }
 
 #[test]
+fn the_last_addresses_of_servers_are_read() {
+    let (_dir, j) = journal(Some(FORMAT_3), None);
+    assert_eq!(j.problem, None);
+    let protection = j.entries.protect.unwrap();
+    assert_eq!(protection.addresses, [("vpn.example.net".to_owned(), vec!["203.0.113.1".parse().unwrap()])]);
+    // Format 2 knew none.
+    let (_dir, old) = journal(Some(FORMAT_2), None);
+    assert_eq!(Protection { addresses: Vec::new(), ..protection }, old.entries.protect.unwrap());
+}
+
+#[test]
 fn a_damaged_journal_is_replaced_by_its_copy() {
     for bad in ["", "garbage", "[]", r#"{"version":"one"}"#, &FORMAT_1[..FORMAT_1.len() / 2]] {
         let (dir, j) = journal(Some(bad), Some(FORMAT_1));
@@ -66,7 +78,7 @@ fn a_damaged_journal_is_replaced_by_its_copy() {
 #[test]
 fn a_newer_journal_gives_what_it_still_says() {
     let newer = FORMAT_1
-        .replace(r#""version": 1,"#, r#""version": 3, "new": 1,"#)
+        .replace(r#""version": 1,"#, r#""version": 4, "new": 1,"#)
         .replace(r#""interface": "vpnsuite0""#, r#""interface": 7"#);
     let (_dir, j) = journal(Some(&newer), None);
     assert!(j.problem.unwrap().contains("newer version"));

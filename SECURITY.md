@@ -66,7 +66,10 @@ filters of this program's provider) repeats that for traffic that does not follo
   Linux, by program path on Windows. With an HTTP proxy it is the way to the proxy, on the proxy's port. **Except WireGuard on Windows:** its driver sends from the kernel, so there is no
   program to name, and any program can reach that address on that UDP port, outside the tunnel.
 - In a full tunnel, name lookups (ports 53 and 853) pass only through the tunnel, also to a resolver in the local network.
-  A split tunnel leaves lookups alone.
+  Multicast DNS and LLMNR (ports 5353 and 5355) are refused outside it too, also where the local network is reachable:
+  they would tell it the names you look up. So printers and other devices that are found that way are not found while a
+  full tunnel is connected or traffic is held; reach them by address. Other ways of asking the local network for a
+  name, such as NetBIOS or SSDP, are not refused. A split tunnel leaves lookups alone.
 - On Linux, what stays in this computer is let through: private addresses on the way to containers and virtual machines
   (veth and dummy interfaces, bridges with only those or tap devices on them, vxlan, geneve and ipip overlays), name
   lookups included. An interface with a gateway or a public route on it (for an overlay: a public route) is not one of them.
@@ -81,7 +84,8 @@ filters of this program's provider) repeats that for traffic that does not follo
   were in use before the VPN, completing a single word with the search domains of that time. For WireGuard, the system is
   asked as a last resort; what it sends is held by the same filter. The answer is not authenticated, as with any first
   connection; it only decides which address the VPN programs may contact, and the VPN protocol authenticates the server.
-  After a move to another network those name servers may not answer; disconnecting and connecting again helps.
+  On Linux the name servers of the network of the moment are asked first, and where none answers, the addresses that
+  the name was last connected at are used; see [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md).
 - `vpnctl leak-check` and `vpnctl status` report routes that lead past the tunnel and public ranges declared as local.
 
 A server can push more than can be applied. At a first connection, that connection fails and the network stays as it was.

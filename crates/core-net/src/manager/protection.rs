@@ -36,6 +36,7 @@ impl<B: Backend> NetManager<B> {
             refused: routes.iter().filter(|r| r.target == Target::Unreachable).map(|r| r.dest).collect(),
             resolvers: self.resolvers.clone(),
             search: self.search.clone(),
+            addresses: self.known.clone(),
         }
     }
 
@@ -80,6 +81,7 @@ impl<B: Backend> NetManager<B> {
         self.journal.entries.protect = Some(protection.clone());
         self.profile = protection.profile;
         self.allow_local = protection.local;
+        self.known = protection.addresses;
         self.find_resolvers(protection.resolvers, protection.search);
 
         // What is left of the session, and its server's way past the tunnel.

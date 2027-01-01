@@ -396,7 +396,7 @@ test_crash() {
     check "    and keeps the damaged file" equal "$(cat "$journal.damaged")" garbage
     start_daemon
     dead_while_blocked
-    sed -i 's/"version": 2,/"version": 99,/' "$journal" "$journal.bak"
+    sed -i 's/"version": [0-9]*,/"version": 99,/' "$journal" "$journal.bak"
     check "  the journal now claims a newer version" grep -q '"version": 99,' "$journal"
     check "  --recover with a newer journal" recover_alone
     check "    restores everything, DNS included" clean

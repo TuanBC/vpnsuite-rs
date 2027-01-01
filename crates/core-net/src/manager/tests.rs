@@ -24,6 +24,10 @@ struct World {
     neighbors: Neighbors,
     hosts: Vec<(String, IpAddr)>,
     search: Vec<String>,
+    /// The name servers of the network of the moment.
+    network: Vec<IpAddr>,
+    /// No name server answers.
+    unanswered: bool,
     /// Installing and removing the filter fail, as without nftables.
     no_filter: bool,
     /// What name lookups were asked, with the filter of that moment.
@@ -120,10 +124,14 @@ impl Backend for Fake {
         let mut w = self.0.lock().unwrap();
         let filter = w.firewall.clone();
         w.asked.push((host.to_owned(), servers.to_vec(), filter));
-        if host == "vpn" {
+        if host == "vpn" || w.unanswered {
             bail!("no such name");
         }
         Ok(vec!["198.51.100.9".parse()?])
+    }
+    fn network_resolvers(&self, tunnel: &str, _: Option<&DnsBackup>) -> Vec<IpAddr> {
+        assert_eq!(tunnel, "tun");
+        self.0.lock().unwrap().network.clone()
     }
     fn source_address(&self, _: IpAddr) -> Option<IpAddr> {
         self.0.lock().unwrap().source
@@ -873,6 +881,46 @@ fn names_are_looked_up_as_the_system_would_have() {
     assert!(m.lookup("box.local").is_err());
     let asked: Vec<String> = s.world().asked.iter().map(|(name, ..)| name.clone()).collect();
     assert_eq!(asked, ["vpn.lan"]);
+}
+
+#[test]
+fn after_a_move_the_name_servers_of_the_new_network_are_asked_first() {
+    let s = Setup::new();
+    let mut m = s.manager();
+    m.set_server_access(Helper::default(), vec![(1194, false)]);
+    m.activate(&full()).unwrap();
+    m.hold().unwrap();
+    s.fake.0.lock().unwrap().network = vec![ip("192.168.7.1"), ip("10.0.0.1"), ip("0.0.0.0")];
+    m.lookup("vpn.example").unwrap();
+    let (_, servers, filter) = s.world().asked.pop().unwrap();
+    assert_eq!(servers, [ip("192.168.7.1"), ip("10.0.0.1")]);
+    assert_eq!(filter.unwrap().lookups, servers);
+    assert!(s.world().firewall.unwrap().lookups.is_empty());
+}
+
+#[test]
+fn the_addresses_last_connected_at_stand_in_when_nobody_answers() {
+    let s = Setup::new();
+    let mut m = s.manager();
+    m.set_server_access(Helper::default(), vec![(1194, false)]);
+    m.protect_for("office").unwrap();
+    m.activate(&full()).unwrap();
+    m.remember_addresses("VPN.Example.", &[ip("203.0.113.5")]).unwrap();
+    m.remember_addresses("192.0.2.1", &[ip("192.0.2.1")]).unwrap();
+    m.remember_addresses("other.example", &[]).unwrap();
+    m.hold().unwrap();
+
+    assert_eq!(m.lookup("vpn.example").unwrap(), [ip("198.51.100.9")], "an answer counts");
+    s.fake.0.lock().unwrap().unanswered = true;
+    assert_eq!(m.lookup("vpn.example").unwrap(), [ip("203.0.113.5")]);
+    assert!(m.take_notes().iter().any(|n| n.contains("had last time")));
+    assert!(m.lookup("other.example").is_err(), "never connected to");
+
+    // Also after a restart of the service.
+    drop(m);
+    let mut again = s.manager();
+    assert!(again.restore_protection().unwrap().1.is_ok());
+    assert_eq!(again.lookup("vpn.example").unwrap(), [ip("203.0.113.5")]);
 }
 
 fn world_with_local(s: &Setup) -> World {

@@ -62,8 +62,13 @@ mod linux {
     fn file_watch(file: &Path) -> io::Result<(OwnedFd, HashSet<OsString>)> {
         // SAFETY: a plain call.
         let inotify = owned(unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) })?;
-        let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE;
         let mut names = HashSet::new();
+        add_file(&inotify, &mut names, file)?;
+        Ok((inotify, names))
+    }
+
+    fn add_file(inotify: &OwnedFd, names: &mut HashSet<OsString>, file: &Path) -> io::Result<()> {
+        let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE;
         for path in [Some(file.to_owned()), std::fs::canonicalize(file).ok()].into_iter().flatten() {
             let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { continue };
             let dir = CString::new(dir.as_os_str().as_bytes())?;
@@ -73,7 +78,7 @@ mod linux {
             }
             names.insert(name.to_owned());
         }
-        Ok((inotify, names))
+        Ok(())
     }
 
     /// Read everything that waits; whether any of it names one of `names`.
@@ -102,7 +107,13 @@ mod linux {
     pub fn watch(resolv_conf: &Path, notify: impl Fn() + Send + 'static) -> Result<()> {
         let routes = routing_socket().context("cannot listen for route changes")?;
         // Without it, changes of the file are found at the next regular look.
-        let files = file_watch(resolv_conf).ok();
+        let mut files = file_watch(resolv_conf).ok();
+        // Where systemd-resolved is used, resolv.conf does not change when its
+        // settings do, but the list of the servers it knows does.
+        if let Some((inotify, names)) = &mut files {
+            // Not there without systemd-resolved.
+            let _ = add_file(inotify, names, Path::new(crate::linux::RESOLVED_UPSTREAMS));
+        }
         let body = move || {
             let entry = |fd: i32| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
             let mut waiting = [entry(routes.as_raw_fd()), entry(files.as_ref().map_or(-1, |(fd, _)| fd.as_raw_fd()))];

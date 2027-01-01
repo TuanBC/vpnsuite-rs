@@ -58,6 +58,9 @@ const MAX_PINS: usize = 128;
 const MAX_PUBLIC_LINKS: usize = 32;
 /// Name servers asked for a VPN server's address.
 const MAX_RESOLVERS: usize = 3;
+/// VPN servers whose addresses are remembered by name, and addresses of each.
+const MAX_KNOWN: usize = 8;
+const MAX_KNOWN_ADDRESSES: usize = 16;
 /// Networks on local links that get refusing routes of their own when the user
 /// asks for them to be refused. The filter refuses all of them, however many.
 const MAX_LOCAL_ROUTED: usize = 32;
@@ -99,6 +102,9 @@ pub struct NetManager<B: Backend> {
     resolvers: Vec<IpAddr>,
     /// The search domains of that time.
     search: Vec<String>,
+    /// The addresses that VPN servers with a name were last connected at, the
+    /// most recent first.
+    known: Vec<(String, Vec<IpAddr>)>,
     /// Those being asked right now.
     lookups: Vec<IpAddr>,
     /// Those among them that are pinned for the question only: no VPN server.
@@ -130,6 +136,7 @@ impl<B: Backend> NetManager<B> {
             sources: HashMap::new(),
             moved: false,
             search: Vec::new(),
+            known: Vec::new(),
             lookups: Vec::new(),
             asked_only: HashSet::new(),
             allow_local: true,

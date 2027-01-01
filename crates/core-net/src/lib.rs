@@ -262,6 +262,12 @@ pub trait Backend: Send {
     fn dns_revert(&mut self, backup: &DnsBackup) -> Result<()>;
     /// Servers that applications use right now.
     fn dns_servers(&self) -> Vec<DnsServer>;
+    /// The name servers of the networks that the computer is on now, not those
+    /// of the VPN, as far as the system tells. `backup` is what was saved when
+    /// the VPN's were set. Empty: unknown.
+    fn network_resolvers(&self, _tunnel: &str, _backup: Option<&DnsBackup>) -> Vec<IpAddr> {
+        Vec::new()
+    }
     /// The address of this computer that a packet to `ip` leaves from now, where
     /// the system can tell. Nothing is sent to find out.
     fn source_address(&self, _ip: IpAddr) -> Option<IpAddr> {

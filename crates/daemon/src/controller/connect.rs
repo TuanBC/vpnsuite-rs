@@ -211,6 +211,7 @@ impl<B: Backend> Controller<B> {
         let local = !info.options.block_local_network && (held.is_none() || before.allows_local());
         self.net.set_local_access(local);
         let literals = servers.iter().filter_map(|(host, ..)| host.parse().ok()).collect();
+        let server_name = one_name(&servers);
         let backend = match self.tunnels.start(profile, &credentials, events) {
             Ok(backend) => backend,
             Err(e) => {
@@ -248,6 +249,7 @@ impl<B: Backend> Controller<B> {
             stale: false,
             held: held.is_some(),
             literals,
+            server_name,
             intrusions: Vec::new(),
             next_network_check: now,
         });
@@ -273,8 +275,16 @@ impl<B: Backend> Controller<B> {
                 ),
             }
         }
+        self.log_notes();
         found
     }
+}
+
+/// The one host name that every server of a profile goes by, if there is one.
+fn one_name(servers: &[(String, u16, bool)]) -> Option<String> {
+    let (first, ..) = servers.first()?;
+    let same = servers.iter().all(|(host, ..)| host.eq_ignore_ascii_case(first));
+    (same && first.parse::<IpAddr>().is_err()).then(|| first.clone())
 }
 
 /// The servers of a profile as (host, port, TCP).

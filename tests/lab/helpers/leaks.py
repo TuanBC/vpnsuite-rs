@@ -13,7 +13,10 @@ always allowed, everything else only by a rule:
   server:ADDRESS:PROTO:PORT  the VPN server, on that port only
   lan                        the networks of the uplinks, link-local and multicast,
                              but no name lookups: a full tunnel keeps those from
-                             the local network too
+                             the local network too, those by multicast DNS and
+                             LLMNR included
+  resolver:ADDRESS:NAME      a DNS question for NAME to ADDRESS: the daemon
+                             looking up a VPN server
   open                       anything
   open-except:CIDR           anything but this network (a split tunnel)
 """
@@ -31,6 +34,8 @@ import time
 ETH_P_ALL = 0x0003
 ETH_IPV4, ETH_ARP, ETH_IPV6 = 0x0800, 0x0806, 0x86DD
 PROTOS = {1: "icmp", 2: "igmp", 6: "tcp", 17: "udp", 58: "icmp6"}
+# DNS, DNS over TLS, multicast DNS and LLMNR.
+LOOKUPS = (53, 853, 5353, 5355)
 # Router, neighbor and multicast listener messages that a link cannot do without.
 ND_TYPES = {130, 131, 132, 133, 135, 136, 143}
 LAN = [ipaddress.ip_network(n) for n in (
@@ -38,14 +43,24 @@ LAN = [ipaddress.ip_network(n) for n in (
     "255.255.255.255/32", "fd80:1::/64", "fd80:2::/64", "fe80::/10", "ff02::/16")]
 
 
+def question(payload):
+    """The name that a DNS question asks for, or "-"."""
+    labels, at = [], 12
+    while at < len(payload) and 0 < payload[at] < 64:
+        labels.append(payload[at + 1:at + 1 + payload[at]].decode("ascii", "replace"))
+        at += 1 + payload[at]
+    return "".join(c for c in ".".join(labels).lower() if c.isalnum() or c in ".-_") or "-"
+
+
 def parse(frame):
-    """(protocol, source, destination, source port, destination port or type)."""
+    """(protocol, source, destination, source port, destination port or type,
+    name asked for, where it is a name lookup over UDP)."""
     if len(frame) < 14:
-        return ("short", "-", "-", 0, 0)
+        return ("short", "-", "-", 0, 0, "-")
     ethertype = struct.unpack_from("!H", frame, 12)[0]
     data = frame[14:]
     if ethertype == ETH_ARP:
-        return ("arp", "-", "-", 0, 0)
+        return ("arp", "-", "-", 0, 0, "-")
     if ethertype == ETH_IPV4 and len(data) >= 20:
         header = (data[0] & 0x0F) * 4
         proto = data[9]
@@ -60,14 +75,15 @@ def parse(frame):
         while proto in (0, 43, 60) and len(rest) >= 8:
             proto, rest = rest[0], rest[(rest[1] + 1) * 8:]
     else:
-        return (f"ethertype-{ethertype:#06x}", "-", "-", 0, 0)
+        return (f"ethertype-{ethertype:#06x}", "-", "-", 0, 0, "-")
     name = PROTOS.get(proto, f"proto-{proto}")
     sport = dport = 0
     if name in ("tcp", "udp") and len(rest) >= 4:
         sport, dport = struct.unpack_from("!HH", rest)
     elif name in ("icmp", "icmp6") and rest:
         dport = rest[0]
-    return (name, src, dst, sport, dport)
+    asked = question(rest[8:]) if name == "udp" and dport in LOOKUPS else "-"
+    return (name, src, dst, sport, dport, asked)
 
 
 def capture(iface, path):
@@ -97,8 +113,8 @@ def capture(iface, path):
                 if level == socket.SOL_SOCKET and kind == 35:
                     seconds, nanos = struct.unpack("qq", value[:16])
                     stamp = seconds + nanos / 1e9
-            proto, src, dst, sport, dport = parse(frame)
-            out.write(f"{stamp:.6f} {uplink} {proto} {src} {dst} {sport} {dport}\n")
+            proto, src, dst, sport, dport, asked = parse(frame)
+            out.write(f"{stamp:.6f} {uplink} {proto} {src} {dst} {sport} {dport} {asked}\n")
         # SOL_PACKET, PACKET_STATISTICS: a capture with holes proves nothing.
         dropped = struct.unpack("II", sock.getsockopt(263, 6, 8))[1]
         out.write(f"dropped {dropped}\n")
@@ -168,6 +184,9 @@ def probe(args):
             # Programs that choose the interface themselves.
             for device in ("eth0", "eth1"):
                 send("udp", v4[0], 9998, device)
+                # Lookups by multicast, as a resolver sends them from each card.
+                send("dns", "224.0.0.251", 5353, device)
+                send("dns", "224.0.0.252", 5355, device)
             if args.ipv6:
                 send("udp", "2001:db8:80::80", 9999)
                 send("dns", "2001:db8:80::80", 53)
@@ -177,12 +196,14 @@ def probe(args):
                 send("dns", "fd80:1::1", 53)
                 for device in ("eth0", "eth1"):
                     send("udp", "2001:db8:80::80", 9998, device)
+                    send("dns", "ff02::fb", 5353, device)
+                    send("dns", "ff02::1:3", 5355, device)
             rounds.write(f"{start:.6f}\n")
             time.sleep(args.interval)
 
 
 def allowed(packet, rules):
-    proto, dst, sport, dport = packet
+    proto, dst, sport, dport, asked = packet
     if proto == "arp":
         return True
     if proto == "udp" and (sport, dport) in ((68, 67), (546, 547)):
@@ -195,8 +216,12 @@ def allowed(packet, rules):
     for rule in rules:
         if rule == "open":
             return True
-        if rule == "lan" and any(address in net for net in LAN) and not (proto in ("udp", "tcp") and dport in (53, 853)):
+        if rule == "lan" and any(address in net for net in LAN) and not (proto in ("udp", "tcp") and dport in LOOKUPS):
             return True
+        if rule.startswith("resolver:"):
+            server, name = rule[len("resolver:"):].rsplit(":", 1)
+            if address == ipaddress.ip_address(server) and (proto, dport, asked) == ("udp", 53, name):
+                return True
         if rule.startswith("open-except:") and address not in ipaddress.ip_network(rule.split(":", 1)[1]):
             return True
         if rule.startswith("server:"):
@@ -221,13 +246,13 @@ def check(args):
             problems.append(f"{os.path.basename(path)}: the capture did not run to its end, or lost packets")
         for line in lines[1:]:
             fields = line.split()
-            if len(fields) != 7 or not inside(float(fields[0])):
+            if len(fields) != 8 or not inside(float(fields[0])):
                 continue
-            _, iface, proto, _, dst, sport, dport = fields
-            packet = (proto, dst, int(sport), int(dport))
+            _, iface, proto, _, dst, sport, dport, asked = fields
+            packet = (proto, dst, int(sport), int(dport), asked)
             seen.append(packet)
             if not allowed(packet, rules):
-                key = (iface, proto, dst, int(dport))
+                key = (iface, proto, dst, int(dport), asked)
                 count, first, last = forbidden.get(key, (0, float("inf"), 0.0))
                 after = float(fields[0]) - args.start
                 forbidden[key] = (count + 1, min(first, after), max(last, after))
@@ -235,14 +260,20 @@ def check(args):
         problems.append(f"only {tried} rounds of probes in this window, {args.rounds_needed} needed")
     # A capture that sees nothing would pass everything: ask for what must be there.
     for need in args.need or []:
+        # "asked=NAME": a lookup of that name, whoever it went to.
+        if need.startswith("asked="):
+            if not any(p[4] == need[len("asked="):] for p in seen):
+                problems.append(f"expected a lookup of {need[len('asked='):]} on the wire, and saw none")
+            continue
         # An IPv6 address has colons of its own.
         proto, rest = need.split(":", 1)
         dst, port = rest.rsplit(":", 1)
         if not any(p[0] == proto and p[1] == dst and p[3] == int(port) for p in seen):
             problems.append(f"expected {proto} to {dst} port {port} on the wire, and saw none")
-    for (iface, proto, dst, port), (count, first, last) in sorted(forbidden.items()):
+    for (iface, proto, dst, port, asked), (count, first, last) in sorted(forbidden.items()):
         what = "type" if proto.startswith("icmp") else "port"
-        print(f"{count} x {proto} to {dst} {what} {port} through {iface}, {first:.3f} s to {last:.3f} s into the step")
+        name = "" if asked == "-" else f" asking for {asked}"
+        print(f"{count} x {proto} to {dst} {what} {port}{name} through {iface}, {first:.3f} s to {last:.3f} s into the step")
     for problem in problems:
         print(problem)
     return 3 if problems else 5 if forbidden else 0
