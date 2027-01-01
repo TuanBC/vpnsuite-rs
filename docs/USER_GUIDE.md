@@ -3,8 +3,9 @@
 Problems are covered in [TROUBLESHOOTING.md](TROUBLESHOOTING.md), what is stored and sent in [PRIVACY.md](../PRIVACY.md),
 and exactly what traffic each state lets through in [SECURITY_MODEL.md](SECURITY_MODEL.md).
 
-**Status:** Linux works (tested on Ubuntu 24.04). Windows is experimental: the automatic tests install and run it on a real
-Windows, but it has not yet been tried with a VPN server there.
+**Status:** Linux works (tested on Ubuntu 24.04). Windows is experimental: the automatic tests install it on a real Windows
+and connect it to OpenVPN and WireGuard test servers, with split tunnels over IPv4 only. Full tunnels, IPv6, the portable
+version with a server and anybody's own computer have not been tried there.
 
 ## Download and check
 

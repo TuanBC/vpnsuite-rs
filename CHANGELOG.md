@@ -28,7 +28,7 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - A setting per profile to block the local network while connected (`vpnctl options NAME --local-network block`).
   DHCP and IPv6 neighbor discovery keep working; by default the local network stays reachable, as before. The VPN's
   own subnet and name servers are reached through the tunnel, also where the local network has the same addresses.
-  Tested on Linux, IPv4 and IPv6; on Windows it is built only.
+  Tested on Linux, IPv4 and IPv6; on Windows with IPv4 and a split tunnel only.
 - **Replace from file** in the app, and `vpnctl replace NAME FILE`: another configuration for a profile, which keeps its
   name, settings and saved sign-in.
 - The public key of a WireGuard profile is shown, in `vpnctl profiles` and in the app (the profile's Settings, and
@@ -52,7 +52,8 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   as the Windows installer does, and says so.
 - Linux package (`.deb`), tested as a sandboxed systemd service. It needs `nftables`. An upgrade does not restart a service
   that is protecting traffic. `vpn-daemon --recover` puts the network back if the service is gone.
-- Windows installer and portable version, experimental: tested by the CI on Windows, but not yet with a VPN server.
+- Windows installer and portable version, experimental: the CI connects the installed version to OpenVPN and WireGuard
+  test servers with split tunnels over IPv4; full tunnels and IPv6 have not been tried there.
 - `vpnctl` is on the `PATH` on Windows.
 - Network changes are noticed at once, as the system reports them, and not only every two seconds: DNS settings that
   another program rewrote are put back sooner. A connection is also made again when the way to every server was lost and
@@ -115,8 +116,8 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   restored even while the rest of the tunnel cannot be.
 - A packet filter refuses what goes around the tunnel: routes that a network hands out, programs bound to a network card,
   and, in a full tunnel, name lookups to the local network. On Linux, virtual machines and containers bridged onto the
-  local network are not filtered: their traffic does not go through this computer. Its rules for the server's address
-  and for name lookups have never run on Windows.
+  local network are not filtered: their traffic does not go through this computer. Its rules for name
+  lookups have never run on Windows.
 - Profiles that ask for a server check that cannot be made, or for a certificate that cannot be used, are refused instead
   of connecting without it.
 - On Windows, removing somebody from the `vpnsuite` group takes effect on their next command, not only when the service

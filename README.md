@@ -20,9 +20,11 @@ signed in, so resuming takes milliseconds and never asks for your password. Paus
 - After a crash or `kill -9`, routes, DNS and the filter are restored when the service restarts.
   [SECURITY.md](SECURITY.md) says how to remove them by hand.
 
-**Status:** Linux works. The Windows version is tested by the CI on a real Windows, but not yet with a VPN server, and its
-newest packet filter rules have never run on Windows. One-time codes and PKCS#12 were checked by hand on Linux only, and
-have no end-to-end test. That containers and other VPNs stay reachable was tested with stand-ins, not with the real ones.
+**Status:** Linux works. On Windows, the CI connects the installed version to OpenVPN and WireGuard test servers with split
+tunnels over IPv4. A full tunnel, IPv6, a server across the internet, the portable version with a server and anybody's own
+computer have not been tried there, and the packet filter rules for name lookups have never run on Windows. One-time codes
+and PKCS#12 were checked by hand on Linux only, and have no end-to-end test. That containers and other VPNs stay reachable
+was tested with stand-ins, not with the real ones.
 
 **Help:** [user guide](docs/USER_GUIDE.md), [troubleshooting](docs/TROUBLESHOOTING.md), [privacy](PRIVACY.md).
 

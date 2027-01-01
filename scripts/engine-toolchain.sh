@@ -3,7 +3,9 @@
 # built engine is: the compiler, the build tools and the libraries of the system.
 # The CI reuses a built engine only while this and its sources stay the same.
 #
-#   scripts/engine-toolchain.sh linux|mingw|msvc
+#   scripts/engine-toolchain.sh linux|fedora|mingw|msvc
+#
+# fedora runs in the container of tests/rpm/Dockerfile: tests/rpm/run.sh toolchain.
 set -euo pipefail
 shopt -s inherit_errexit # without it, a tool that fails in $(...) is overlooked
 
@@ -24,6 +26,14 @@ describe() {
         ninja --version
         packages binutils libc6-dev linux-libc-dev libssl-dev libasio-dev liblz4-dev libxxhash-dev libjsoncpp-dev
         ;;
+    fedora) # the image is pinned, but the packages installed into it are not
+        uname -m
+        g++ --version
+        cmake --version
+        ninja --version
+        rpm -q gcc gcc-c++ cpp libgcc libstdc++ libstdc++-devel binutils cmake ninja-build glibc-devel \
+            kernel-headers openssl-devel openssl-libs asio-devel lz4-devel xxhash-devel jsoncpp-devel jsoncpp
+        ;;
     mingw) # the compiler's own version does not change with an update of its package
         uname -m
         x86_64-w64-mingw32-g++-posix --version
@@ -42,7 +52,7 @@ describe() {
         cmake --version
         ;;
     *)
-        echo "usage: $0 linux|mingw|msvc" >&2
+        echo "usage: $0 linux|fedora|mingw|msvc" >&2
         return 2
         ;;
     esac

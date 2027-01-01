@@ -5,6 +5,8 @@
 #   tests\windows-e2e.ps1 Server -ServerDir dir      # of tests/windows-e2e/build-server.sh
 #   tests\windows-e2e.ps1 OpenVpn -ServerDir dir
 #   tests\windows-e2e.ps1 WireGuard -ServerDir dir
+#   tests\windows-e2e.ps1 OpenVpnLifecycle -ServerDir dir    # pause, server lost, crashes
+#   tests\windows-e2e.ps1 WireGuardLifecycle -ServerDir dir
 #   tests\windows-e2e.ps1 Diagnose                   # prints what helps after a failure
 #   tests\windows-e2e.ps1 Restore                    # removes all of it again
 #
@@ -15,11 +17,15 @@
 # below vpn.test exist only there. The tunnels are split, so that the machine stays
 # connected to everything else.
 #
-# Not checked here: a full tunnel (it would cut off the machine), IPv6, and that no
-# name lookup leaves by another way at the same time.
+# The lifecycle steps add a way to 10.99.0.1 past the tunnel, through 10.77.0.2, so that
+# a leak would arrive there: the server says whom it sees.
+#
+# Not checked here: a full tunnel (it would cut off the machine), IPv6, that no
+# name lookup leaves by another way at the same time, and a restart of Windows.
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('Install', 'Server', 'OpenVpn', 'WireGuard', 'Diagnose', 'Restore')]
+    [ValidateSet('Install', 'Server', 'OpenVpn', 'WireGuard', 'OpenVpnLifecycle', 'WireGuardLifecycle',
+        'Diagnose', 'Restore')]
     [string] $Step,
     [string] $Setup = '',
     [string] $OpenVpnMsi = '',
@@ -126,7 +132,7 @@ function Install-All {
     # Should a later step hang or be cut off, the system itself restores.
     $action = New-ScheduledTaskAction -Execute (Get-Process -Id $PID).Path `
         -Argument "-NoProfile -File `"$PSCommandPath`" Restore"
-    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(35)
+    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(45)
     $null = Register-ScheduledTask -TaskName $watchdog -Action $action -Trigger $trigger -User SYSTEM `
         -RunLevel Highest -Force
 
@@ -259,6 +265,186 @@ function Test-Protocol([string] $Id, [string] $File, [string] $TunnelPrefix, [st
     }
 }
 
+# --- Pause, a lost server, crashes ----------------------------------------------
+
+# The first line of what vpnctl says, "Connected" or "Blocked" for example.
+function Get-State { "$(& $ctl status 2>$null | Select-Object -First 1)" }
+
+# Name servers and default routes, which a disconnect must leave as they were.
+function Get-Settings {
+    $dns = Get-DnsClientServerAddress | Where-Object InterfaceAlias -NE 'vpnsuite0' |
+        ForEach-Object { "$($_.InterfaceAlias) $($_.AddressFamily) $($_.ServerAddresses -join ',')" }
+    $routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0', '::/0' -ErrorAction SilentlyContinue |
+        ForEach-Object { "$($_.DestinationPrefix) $($_.NextHop) $($_.InterfaceAlias) $($_.RouteMetric)" }
+    (@($dns) + @($routes) | Sort-Object) -join "`n"
+}
+
+# What the server sees of traffic for 10.99.0.1: nothing if it is refused, our own
+# address if it goes past the tunnel. With -Bound, as a program does that has bound
+# itself to the other adapter, which routes alone do not stop.
+function Get-Seen([switch] $Bound) { Get-Caller '10.99.0.1' $(if ($Bound) { $hostAddress } else { '' }) }
+
+function Check-Tunnelled([string] $TunnelPrefix) {
+    Check '  traffic goes through the tunnel' {
+        Wait-Until { (Get-Seen).StartsWith($TunnelPrefix) } 20
+    }
+    Check '  nothing gets past it' { -not (Get-Seen -Bound) }
+}
+
+function Check-Refused {
+    Check '  traffic for the VPN is refused' { -not (Get-Seen) }
+    Check '  also past the tunnel' { -not (Get-Seen -Bound) }
+    Check '  by a filter and a route of ours' {
+        (Get-OurFilters) -contains 'VPN Suite: block outside the tunnel' -and
+            @(Get-OurRoutes | Where-Object DestinationPrefix -EQ '10.99.0.0/24').Count
+    }
+}
+
+function Check-Restored([string] $Settings) {
+    Check '  the state is Disconnected' { Wait-Until { (Get-State) -eq 'Disconnected' } 20 }
+    Check '  the filters are removed' { Wait-Until { -not (Get-OurFilters) } 15 }
+    Check '  the name rules are removed' { -not (Get-OurRules) }
+    Check '  the routes are removed' { Wait-Until { -not (Get-OurRoutes) } 10 }
+    Check '  the adapter is gone' { Wait-Until { -not (Get-NetAdapter -Name vpnsuite0 -ea SilentlyContinue) } 10 }
+    Check '  name servers and default routes are as before' {
+        $ok = Wait-Until { (Get-Settings) -eq $Settings } 10
+        if (-not $ok) { Write-Host "before:`n$Settings`nnow:`n$(Get-Settings)" }
+        $ok
+    }
+    Check '  traffic takes the normal way again' {
+        Wait-Until { (Get-Seen) -eq $hostAddress -and (Get-Seen -Bound) -eq $hostAddress } 15
+    }
+}
+
+function Connect-Again([string] $Id, [string] $TunnelPrefix) {
+    Check 'it connects' { (Invoke-Ctl 'connect', $Id 90) -eq 0 -and (Get-State) -like 'Connected*' }
+    Check-Tunnelled $TunnelPrefix
+}
+
+# Makes the server's VPN ports fall silent ('off') or answer again ('on').
+function Set-ServerLink([string] $To) {
+    Wait-Until { "$(& curl.exe -s --noproxy '*' --max-time 8 "http://$serverAddress/cgi-bin/link?$To")" -eq $To } 30
+}
+
+function Set-RestartAfterCrash([string] $Actions) {
+    (Invoke-Limited sc.exe 'failure', 'vpnsuite', 'reset=', '86400', 'actions=', $Actions 30) -eq 0
+}
+
+function Stop-Daemon {
+    $id = (Get-Process vpn-daemon).Id
+    Stop-Process -Id $id -Force
+    Wait-Process -Id $id -Timeout 15 -ErrorAction SilentlyContinue
+    $id
+}
+
+# How often the service has said that it cleaned up after one that died.
+function Get-Recoveries { @(Select-String -Path "$data\daemon.log*" -Pattern 'Recovered from an unclean exit').Count }
+
+function Test-Lifecycle([string] $Id, [string] $File, [string] $TunnelPrefix) {
+    $restart = 'restart/1000/restart/1000/restart/1000' # as the service installs itself
+    # A step that was cut off did not get to its end: undo what it may have left.
+    $null = Set-RestartAfterCrash $restart
+    Start-Service vpnsuite -ErrorAction SilentlyContinue
+    $null = Invoke-Ctl 'disconnect' 30
+    Check 'the server answers on its VPN ports' { Set-ServerLink 'on' }
+    Remove-NetRoute -DestinationPrefix '10.99.0.0/24' -InterfaceAlias $lan -Confirm:$false -ea SilentlyContinue
+    $null = Invoke-Ctl 'remove', $Id 30
+    Check 'the profile is imported' { (Invoke-Ctl 'import', (Join-Path $ServerDir $File) 30) -eq 0 }
+    Check 'the setting is taken' { (Invoke-Ctl 'options', $Id, '--local-network', 'allow' 30) -eq 0 }
+    $null = New-NetRoute -DestinationPrefix '10.99.0.0/24' -InterfaceAlias $lan -NextHop $serverAddress `
+        -RouteMetric 9000 -PolicyStore ActiveStore
+    try {
+        Check 'before: there is a way past the tunnel, which the server sees' {
+            Wait-Until { (Get-Seen) -eq $hostAddress -and (Get-Seen -Bound) -eq $hostAddress } 20
+        }
+        $settings = Get-Settings
+
+        Write-Host "--- $Id, pause and resume"
+        Connect-Again $Id $TunnelPrefix
+        Check 'it pauses' { (Invoke-Ctl 'pause' 30) -eq 0 -and (Get-State) -like 'Paused*' }
+        Check '  traffic takes the normal way' {
+            Wait-Until { (Get-Seen) -eq $hostAddress -and (Get-Seen -Bound) -eq $hostAddress } 15
+        }
+        Check '  with no filter or name rule of ours, and no route into the tunnel' {
+            -not (Get-OurFilters) -and -not (Get-OurRules) -and
+                -not (Get-OurRoutes | Where-Object DestinationPrefix -EQ '10.99.0.0/24')
+        }
+        Check "  the VPN's names do not exist" { -not (Get-Address (New-TestName)) }
+        Check '  the session and its adapter stay' { Get-NetAdapter -Name vpnsuite0 }
+        Check 'it resumes' { (Invoke-Ctl 'resume' 30) -eq 0 -and (Wait-Until { (Get-State) -like 'Connected*' } 30) }
+        Check-Tunnelled $TunnelPrefix
+        Check "  the VPN's names are resolved" { (Get-Address (New-TestName)) -eq '10.99.0.1' }
+        Check 'a timed pause begins' { (Invoke-Ctl 'pause', '15s' 30) -eq 0 -and (Get-State) -like 'Paused*' }
+        Check '  traffic takes the normal way' { Wait-Until { (Get-Seen) -eq $hostAddress } 10 }
+        Check '  and ends by itself' { Wait-Until { (Get-State) -like 'Connected*' } 45 }
+        Check-Tunnelled $TunnelPrefix
+
+        # Not Blocked: the session lives on and tries again, and holds the traffic.
+        Write-Host "--- $Id, the server is lost"
+        Check 'the server stops answering' { Set-ServerLink 'off' }
+        Check 'the loss is noticed' {
+            # WireGuard only notices when something it sends goes unanswered.
+            Wait-Until { $null = Get-Seen; (Get-State) -like 'Reconnecting*' } 90
+        }
+        Check-Refused
+        Start-Sleep -Seconds 15
+        Check 'it is still trying' { (Get-State) -like 'Reconnecting*' }
+        Check-Refused
+        Check 'the server answers again' { Set-ServerLink 'on' }
+        Check 'it reconnects by itself' { Wait-Until { $null = Get-Seen; (Get-State) -like 'Connected*' } 120 }
+        Check-Tunnelled $TunnelPrefix
+
+        # WireGuard runs inside the service: it has no process that could end alone.
+        if ($Id -eq 'ovpn') {
+            Write-Host "--- $Id, the session ends by itself"
+            Check 'its process is killed' { Get-Process ovpn3-engine | Stop-Process -Force; $true }
+            Check 'the state is Blocked' { Wait-Until { (Get-State) -like 'Blocked*' } 30 }
+            Check-Refused
+            Check 'it disconnects' { (Invoke-Ctl 'disconnect' 30) -eq 0 }
+            Check-Restored $settings
+            Connect-Again $Id $TunnelPrefix
+        }
+
+        Write-Host "--- $Id, the service is killed and Windows starts it again"
+        # The log keeps what earlier steps did: only a new line counts.
+        $recoveries = Get-Recoveries
+        $old = Stop-Daemon
+        Check 'a new service process answers' {
+            Wait-Until { (Get-Process vpn-daemon).Id -ne $old -and (Get-State) -eq 'Disconnected' } 90
+        }
+        Check-Restored $settings
+        Check '  its log says that it recovered' {
+            Wait-Until { (Get-Recoveries) -gt $recoveries } 15
+        }
+
+        Write-Host "--- $Id, the service is killed and stays down for a while"
+        Connect-Again $Id $TunnelPrefix
+        try {
+            Check 'Windows is told not to start it again' { Set-RestartAfterCrash '' }
+            $null = Stop-Daemon
+            Start-Sleep -Seconds 5
+            Check 'it stays down' { -not (Get-Process vpn-daemon -ea SilentlyContinue) }
+            Check-Refused
+        } finally {
+            Check 'Windows is told to start it again' { Set-RestartAfterCrash $restart }
+        }
+        Check 'it starts' { Start-Service vpnsuite; Wait-Until { (Get-State) -eq 'Disconnected' } 60 }
+        Check-Restored $settings
+
+        Write-Host "--- $Id, connect and disconnect after all that"
+        Connect-Again $Id $TunnelPrefix
+        Check 'it disconnects' { (Invoke-Ctl 'disconnect' 30) -eq 0 }
+        Check-Restored $settings
+    } finally {
+        # Also after an error, so that the next step finds a working server and network.
+        $null = Set-RestartAfterCrash $restart
+        Start-Service vpnsuite -ErrorAction SilentlyContinue
+        $null = Invoke-Ctl 'disconnect' 30
+        if (-not (Set-ServerLink 'on')) { Write-Host '      the server did not take "on"' }
+        Remove-NetRoute -DestinationPrefix '10.99.0.0/24' -InterfaceAlias $lan -Confirm:$false -ea SilentlyContinue
+    }
+}
+
 # Prints everything, whatever of it fails.
 function Write-Diagnostics {
     $ErrorActionPreference = 'Continue'
@@ -310,6 +496,9 @@ function Restore-All {
             if (-not (Wait-Until { -not (Test-Path $uninstaller.FullName) } 90)) { Write-Host '  still there' }
         }
     }
+    Try-It 'remove the way past the tunnel' {
+        Remove-NetRoute -DestinationPrefix '10.99.0.0/24' -InterfaceAlias $lan -Confirm:$false -ea SilentlyContinue
+    }
     Try-It 'stop what still runs' {
         Stop-Service vpnsuite -Force -ea SilentlyContinue
         Get-Process vpn-daemon, ovpn3-engine -ea SilentlyContinue | Stop-Process -Force
@@ -342,6 +531,8 @@ switch ($Step) {
     'Server' { Start-Server }
     'OpenVpn' { Test-Protocol 'ovpn' 'ovpn.ovpn' '10.8.0.' '10.8.0.1' }
     'WireGuard' { Test-Protocol 'wg' 'wg.conf' '10.9.0.' '10.9.0.1' }
+    'OpenVpnLifecycle' { Test-Lifecycle 'ovpn' 'ovpn.ovpn' '10.8.0.' }
+    'WireGuardLifecycle' { Test-Lifecycle 'wg' 'wg.conf' '10.9.0.' }
     'Diagnose' { Write-Diagnostics }
     'Restore' { Restore-All }
 }

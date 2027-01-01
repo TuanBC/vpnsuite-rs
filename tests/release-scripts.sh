@@ -114,6 +114,57 @@ check "  and the ruleset requires it by its name" jq -e \
     'any(.rules[].parameters.required_status_checks[]?; .context == "CI passed")' \
     "$root/.github/rulesets/protect-main.json"
 
+# Releases build everything from scratch: every cache of the package is behind
+# inputs.cache, and the release does not ask for it.
+caches_are_optional() {
+    awk '/^      - / { if (cached && !gated) bad = 1; cached = gated = 0 }
+         /uses: (actions\/cache|Swatinem\/rust-cache)/ { cached = 1; seen = 1 }
+         /^ *(- )?if: inputs\.cache( &&.*)?$/ { gated = 1 }
+         /^  [^ #]/ { if (cached && !gated) bad = 1; cached = gated = 0 }
+         END { exit !seen || bad || (cached && !gated) }' "$root/.github/workflows/package.yml"
+}
+check "every cache of the package is optional" caches_are_optional
+check "  and a release uses none" fails grep -E '(^|[ {,])cache:' "$root/.github/workflows/release.yml"
+
+# Nightlies and releases publish only what passed the Windows end-to-end test: it is
+# a job of the package, it cannot be skipped, and publishing needs the package.
+job_of() { sed -n "/^  $2:\$/,/^  [^ #]/p" "$root/.github/workflows/$1"; }
+e2e_is_part_of_the_package() {
+    local job
+    job="$(job_of package.yml windows-e2e)"
+    grep -q 'tests/windows-e2e.ps1 OpenVpn' <<<"$job" && grep -q 'tests/windows-e2e.ps1 WireGuard' <<<"$job" &&
+        grep -qx '    needs: \[windows, windows-e2e-server\]' <<<"$job" &&
+        ! grep -qE '^    if:|continue-on-error:' <<<"$job" &&
+        grep -q 'windows-e2e.ps1 OpenVpnLifecycle ' <<<"$job" && grep -q 'windows-e2e.ps1 WireGuardLifecycle ' <<<"$job" &&
+        # A skipped step fails nothing. The first steps that connect have no condition.
+        # The others may only be skipped when the servers did not start, which fails
+        # the job by itself, so that each still runs after another one failed.
+        awk 'function done_step() { if ((first && cond) || (later && other)) bad = 1; first = later = cond = other = 0 }
+             /^      - / { done_step() }
+             /^ *(- )?if:/ { cond = 1
+                 if ($0 !~ /^ *if: [$][{][{] !cancelled[(][)] && steps[.]server[.]outcome == .success. [}][}]$/) other = 1 }
+             /windows-e2e[.]ps1 (Install|Server|OpenVpn) / { first = 1 }
+             /windows-e2e[.]ps1 (WireGuard|OpenVpnLifecycle|WireGuardLifecycle) / { later = 1 }
+             END { done_step(); exit bad }' <<<"$job"
+}
+publishing_needs_the_package() { # WORKFLOW
+    local job
+    job="$(job_of "$1" publish)"
+    grep -qx '    needs: \[security, package\]' <<<"$job" && ! grep -qE '^    if:' <<<"$job" &&
+        grep -qx '    uses: ./.github/workflows/package.yml' <<<"$(job_of "$1" package)"
+}
+check "the Windows end-to-end test is part of the package" e2e_is_part_of_the_package
+check "  which a release needs before it publishes" publishing_needs_the_package release.yml
+check "  and a nightly, too" publishing_needs_the_package nightly.yml
+
+# A name made without all the versions would let an engine be reused that other tools built.
+mkdir "$work/tools"
+for tool in g++ cmake ninja rpm; do printf '#!/bin/sh\necho "$0 1.0"\n' >"$work/tools/$tool"; done
+chmod +x "$work/tools"/*
+check "the engine's tools have a name" env PATH="$work/tools:$PATH" scripts/engine-toolchain.sh fedora
+printf '#!/bin/sh\necho "package gcc is not installed"\nexit 1\n' >"$work/tools/rpm"
+check "  but none if one cannot be asked" fails env PATH="$work/tools:$PATH" scripts/engine-toolchain.sh fedora
+
 # The pre-push hook, on the copy, with a stand-in for what it runs. Git sets GIT_DIR for
 # a hook in a worktree; with it, the checks would commit to the repository pushed from.
 printf '#!/bin/sh\ntest -z "${GIT_DIR+set}"\n' >scripts/ci.sh

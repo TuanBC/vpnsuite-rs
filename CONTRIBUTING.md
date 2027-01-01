@@ -46,7 +46,7 @@ scripts/security-scan.sh
   `iproute2`, `nftables`, `iperf3`, `dnsutils` and `jq`). Each group runs in private network namespaces and does not touch
   the computer's network. Name groups to run only those, e.g. `tests/integration.sh network`. Where the kernel lacks
   IPv6 or WireGuard, use `tests/vm.sh`.
-- **Windows end to end:** `tests/windows-e2e.ps1`, run by the CI job "Windows end to end". It installs the package,
+- **Windows end to end:** `tests/windows-e2e.ps1`, run by the job "Windows end to end" of CI, nightlies and releases. It installs the package,
   connects to OpenVPN and WireGuard servers in a QEMU machine built by `tests/windows-e2e/build-server.sh`, and checks
   traffic, name lookups, filter rules and their removal. It changes the computer's network: run it only on a machine
   that may be thrown away.
