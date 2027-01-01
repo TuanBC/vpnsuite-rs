@@ -507,6 +507,31 @@ fn a_profile_offers_its_public_key_and_another_file() {
 }
 
 #[test]
+fn a_proxy_that_asks_gets_its_own_name_and_password() {
+    let (window, mut rx) = lab(Settings::default());
+    window.window().set_size(slint::LogicalSize::new(400., 2000.));
+    let state = window.global::<AppState>();
+    let mut a = profile("a", "work", true);
+    a.sign_in_proxy = Some("proxy.example:3128".into());
+    snapshot(vec![a.clone()], Status::default());
+    settle();
+    sent(&mut rx);
+    update(ToUi::AskCredentials { profile: Box::new(a), known: Box::default(), question: None, saved: false });
+    settle();
+    assert!(labelled(&window, "Proxy username") && labelled(&window, "Proxy password"));
+    state.set_username("alice".into());
+    state.set_password("one".into());
+    state.set_proxy_username("bob".into());
+    state.set_proxy_password("two".into());
+    state.invoke_submit_credentials();
+    let requests = sent(&mut rx);
+    let [ToLink::SignIn { credentials, .. }] = &requests[..] else { panic!("not sent") };
+    assert_eq!((credentials.username.as_str(), credentials.password.0.as_str()), ("alice", "one"));
+    assert_eq!((credentials.proxy_username.as_str(), credentials.proxy_password.0.as_str()), ("bob", "two"));
+    assert!(state.get_proxy_password().is_empty(), "not kept in the window");
+}
+
+#[test]
 fn a_wrong_passphrase_is_said_in_plain_words() {
     let (window, _rx) = lab(Settings::default());
     update(ToUi::Message(Kind::Error, "PKey::parse_pem: error:1C800064:Provider routines::bad decrypt".into()));

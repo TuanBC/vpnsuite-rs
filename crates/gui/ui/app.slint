@@ -88,19 +88,26 @@ component SignIn inherits Overlay {
     escape => { AppState.cancel-credentials(); }
     init => {
         if AppState.code-only { code-first(); }
-        else if !AppState.asking-for.needs-credentials { passphrase-first(); }
+        else if !AppState.asking-for.needs-credentials && AppState.asking-for.needs-passphrase { passphrase-first(); }
+        else if !AppState.asking-for.needs-credentials { proxy-first(); }
         else if AppState.username == "" { user.focus(); }
         else if AppState.asking-code && (AppState.password != "" || !AppState.ask-password) { code-first(); }
         else { pass.focus(); }
     }
     function passphrase-first() { key.focus(); }
+    function proxy-first() { proxy-user.focus(); }
     function code-first() { code.focus(); }
     // Enter goes on to the next field that is asked for, then sends.
     function after-password() {
         if AppState.asking-for.needs-passphrase { key.focus(); }
         else { root.next(); }
     }
+    // After the VPN's own sign-in comes the proxy's.
     function next() {
+        if AppState.asking-for.proxy != "" && AppState.proxy-username == "" && !AppState.code-only { proxy-user.focus(); }
+        else { root.last(); }
+    }
+    function last() {
         if AppState.asking-code { code.focus(); }
         else { AppState.submit-credentials(); }
     }
@@ -154,6 +161,23 @@ component SignIn inherits Overlay {
         }
     }
     Part {
+        shown: AppState.asking-for.proxy != "" && !AppState.code-only;
+        Text { text: "Sign-in for the proxy " + AppState.asking-for.proxy; color: Theme.text; font-size: 13px; wrap: word-wrap; }
+        proxy-user := LineEdit {
+            text <=> AppState.proxy-username;
+            placeholder-text: "Username";
+            accessible-label: "Proxy username";
+            accepted => { proxy-pass.focus(); }
+        }
+        proxy-pass := LineEdit {
+            text <=> AppState.proxy-password;
+            placeholder-text: "Password";
+            input-type: password;
+            accessible-label: "Proxy password";
+            accepted => { root.last(); }
+        }
+    }
+    Part {
         shown: AppState.asking-code;
         Text { text: "The VPN asks:"; color: Theme.text-soft; font-size: 12px; }
         Text { text: AppState.code-question; color: Theme.text; font-size: 13px; wrap: word-wrap; }
@@ -178,7 +202,9 @@ component SignIn inherits Overlay {
             text: AppState.code-only ? "Send" : "Connect";
             primary: true;
             horizontal-stretch: 1;
-            enabled: AppState.code-only || !AppState.asking-for.needs-credentials || AppState.username != "";
+            enabled: AppState.code-only
+                || ((!AppState.asking-for.needs-credentials || AppState.username != "")
+                    && (AppState.asking-for.proxy == "" || AppState.proxy-username != ""));
             clicked => { AppState.submit-credentials(); }
         }
     }
@@ -235,6 +261,7 @@ component ProfileSettings inherits Overlay {
         LineEdit { text <=> AppState.option-server; accessible-label: "Server"; }
         Label { text: "HTTP proxy, for TCP only (host:port)"; }
         LineEdit { text <=> AppState.option-proxy; accessible-label: "HTTP proxy"; }
+        Switch { text: "The proxy asks for a sign-in"; checked <=> AppState.option-proxy-sign-in; }
         Switch { text: "Require TLS 1.3 or newer"; checked <=> AppState.option-tls13; }
     }
     Switch { text: "Keep trying a first connection"; checked <=> AppState.option-keep-trying; }

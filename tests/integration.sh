@@ -1313,6 +1313,42 @@ test_options() {
     ctl disconnect >/dev/null
     check "  disconnect restores everything" clean
 
+    # A proxy that asks for a name and password, given by the client.
+    local guarded
+    ip netns exec ovl-inet python3 -I "$root/tests/lab/helpers/proxy.py" 198.51.100.13 3129 puser:s3cret-pr0xy >"$work/guarded.log" 2>&1 &
+    guarded=$!
+    ctl options legacy --proxy 198.51.100.13:3129 >/dev/null
+    check "a proxy that asks for a sign-in refuses one without" \
+        bash -c "! echo vpn | ip netns exec ovl-client '$bin/vpnctl' connect legacy -u vpn --password-stdin 2>$work/err"
+    ctl disconnect >/dev/null 2>&1
+    check "  the user says that it asks" ctl options legacy --proxy 198.51.100.13:3129 --proxy-sign-in
+    check "    so a name for it is needed" \
+        bash -c "! echo vpn | ip netns exec ovl-client '$bin/vpnctl' connect legacy -u vpn --password-stdin 2>$work/err"
+    check "    and a wrong password is said to be the proxy's" bash -c "
+        ! printf 'vpn\nwrong\n' | ip netns exec ovl-client '$bin/vpnctl' connect legacy -u vpn --proxy-username puser --password-stdin 2>$work/err &&
+        grep -q 'proxy rejected' $work/err"
+    ctl disconnect >/dev/null 2>&1
+    check "  with the right one it connects" bash -c "
+        printf 'vpn\ns3cret-pr0xy\n' | ip netns exec ovl-client '$bin/vpnctl' connect legacy -u vpn --proxy-username puser --password-stdin"
+    check "    traffic uses the tunnel" bash -c "[[ \$(ip netns exec ovl-client curl -s -m 2 http://203.0.113.80/) == 10.8.1.* ]]"
+    check "    by way of that proxy" grep -q "CONNECT 198.51.100.11:443" "$work/guarded.log"
+    ctl logs >"$work/proxy-client.log" 2>&1
+    check "    the log shows the request to the proxy" grep -q "Proxy-Authorization: (left out)" "$work/proxy-client.log"
+    check "    but no password, plain or encoded" bash -c "
+        ! grep -qr -e s3cret-pr0xy -e \"\$(printf puser:s3cret-pr0xy | base64)\" '$work/daemon.log' '$work/proxy-client.log' '$work/state'"
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+    ctl options legacy --reset >/dev/null
+    # The same, where the profile itself says so.
+    (cat "$lab_dir/profiles/legacy.ovpn"; echo "http-proxy 198.51.100.13 3129 auto") >"$work/guarded.ovpn"
+    ctl import "$work/guarded.ovpn" >/dev/null
+    check "a profile that says its proxy asks" bash -c "
+        printf 'vpn\ns3cret-pr0xy\n' | ip netns exec ovl-client '$bin/vpnctl' connect guarded -u vpn --proxy-username puser --password-stdin"
+    ctl disconnect >/dev/null
+    ctl remove guarded >/dev/null
+    kill "$guarded"
+    wait "$guarded" 2>/dev/null
+
     # The local network: 10.80.1.50 is another machine on it, like a printer.
     ip -n ovl-gw1 addr add 10.80.1.50/24 dev "$(ip -n ovl-gw1 -o -4 addr show | awk '$4=="10.80.1.1/24"{print $2}')"
     original="$(snapshot)"

@@ -73,8 +73,8 @@ that moves while connected needs a new connection.
 | Windows: service, named pipe, OpenVPN 3 engine, WireGuardNT | **built**. CI on a real Windows runs the service and named pipe, and starts the OpenVPN engine with its adapter against a server that never answers. **Not tested on Windows:** a session with a VPN server, and WireGuardNT. Under Wine the engine runs a complete session with a real server through a stand-in for `wintun.dll` (`tests/windows-engine/run.sh`) |
 | Windows: installer, CI job | **done** for what CI runs: builds the installer and the portable ZIP, then `tests/windows-package.ps1` installs, uses and removes it, and `tests/windows-portable.ps1` runs the portable one. **Not tested:** the window of `vpn-gui`, a restart of Windows, sleep, and a desktop edition on someone's own computer |
 
-Known gaps: the UI uses about 30 MB of memory, above the 9–17 MB goal. Tap, SOCKS proxies and proxies that need a
-sign-in are not supported.
+Known gaps: the UI uses about 30 MB of memory, above the 9–17 MB goal. Tap and SOCKS proxies are not
+supported.
 
 Browser sign-in (`WEB_AUTH`, `OPEN_URL`, pending authentication) is **built**: group `signin` of `tests/integration.sh`
 passes against an OpenVPN 2.6 server with a stand-in for the page; no real identity provider was tried, and the app's

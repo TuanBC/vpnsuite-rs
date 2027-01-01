@@ -199,9 +199,23 @@ fn valid_dns(tokens: &[String]) -> bool {
 }
 
 fn valid_proxy(tokens: &[String]) -> bool {
-    matches!(tokens, [_, host, port, rest @ ..]
-        if rest.iter().all(|r| r == "none") && rest.len() <= 1
-            && crate::options::host_port(&proxy_address(host, port)).is_some())
+    matches!(tokens, [_, host, port, how @ ..]
+        if proxy_method(how).is_some() && crate::options::host_port(&proxy_address(host, port)).is_some())
+}
+
+/// What follows the port of `http-proxy`, as OpenVPN 3 reads it: how to sign in,
+/// "none" for not at all. `None` if it is something else, such as the file with a
+/// password that OpenVPN 2 allows there. "stdin" is how OpenVPN 2 says that the
+/// user is to be asked.
+fn proxy_method(how: &[String]) -> Option<&'static str> {
+    let known = |word: &str| ["none", "auto", "auto-nct", "basic", "digest", "ntlm"].into_iter().find(|k| *k == word);
+    match how {
+        [] => Some("none"),
+        [word] if word == "stdin" => Some("auto"),
+        [word] => known(word),
+        [file, method] if file == "stdin" => known(method),
+        _ => None,
+    }
 }
 
 /// `host:port` of a proxy, as [`crate::options::host_port`] reads it.
@@ -475,7 +489,10 @@ impl Profile {
                 }
                 // Further arguments can name a file with a password.
                 "http-proxy" if !valid_proxy(tokens) => {
-                    return err("only an HTTP proxy that needs no sign-in is supported, as \"http-proxy HOST PORT\"");
+                    return err(
+                        "write an HTTP proxy as \"http-proxy HOST PORT\" for no sign-in, or with \"auto\", \"basic\", \
+                         \"digest\" or \"ntlm\" after it; a name and password are never read from a file",
+                    );
                 }
                 "tls-remote" if !matches!(&tokens[1..], [server] if !server.is_empty()) => {
                     return err("\"tls-remote\" needs the name of the server");
@@ -517,6 +534,12 @@ impl Profile {
                     } else if name == "auth-user-pass" {
                         items.push(Item::Directive(vec![name.to_owned()]));
                     } else if keep(&tokens, &mut dropped)? {
+                        let mut tokens = tokens;
+                        if tokens[0] == "http-proxy" {
+                            let method = proxy_method(&tokens[3..]).unwrap_or("none");
+                            tokens.truncate(3);
+                            tokens.extend((method != "none").then(|| method.to_owned()));
+                        }
                         items.push(Item::Directive(tokens));
                     }
                 }
@@ -724,6 +747,16 @@ impl Profile {
             self.items.retain(|i| !matches!(i, Item::Directive(t) if t[0] == "http-proxy"));
             self.items.push(Item::Directive(vec!["http-proxy".into(), host.into(), port.to_string()]));
         }
+        if options.proxy_sign_in {
+            let proxy = self.items.iter_mut().rev().find_map(|i| match i {
+                Item::Directive(t) if t[0] == "http-proxy" => Some(t),
+                _ => None,
+            });
+            let Some(proxy) = proxy else { return err("there is no HTTP proxy to sign in to") };
+            if proxy.len() == 3 {
+                proxy.push("auto".into());
+            }
+        }
         if self.proxy().is_some() && !self.remotes().iter().any(|r| r.proto.starts_with("tcp")) {
             return err("an HTTP proxy only carries TCP: the profile has no TCP server, or set the protocol to TCP");
         }
@@ -845,6 +878,10 @@ impl Profile {
             }
         }
         self.items = items;
+    }
+
+    pub fn proxy_needs_sign_in(&self) -> bool {
+        self.directives().filter(|t| t[0] == "http-proxy").last().is_some_and(|t| t.len() > 3)
     }
 
     pub fn needs_credentials(&self) -> bool {
@@ -1041,8 +1078,10 @@ mod tests {
         assert!(Profile::parse(&p.render()).unwrap().0.proxy().is_some());
         for bad in [
             "http-proxy p\n",
-            "http-proxy p 80 auto\n",
+            "http-proxy p 80 auth.txt\n",
             "http-proxy p 80 /etc/shadow basic\n",
+            "http-proxy p 80 stdin /etc/shadow\n",
+            "http-proxy p 80 auto extra\n",
             "http-proxy \"a b\" 80\n",
             "<connection>\nremote b\nhttp-proxy p 80\n</connection>\n",
             "<http-proxy>\np 80\n</http-proxy>\n",
@@ -1052,6 +1091,25 @@ mod tests {
         let (p, w) = parse("<http-proxy-user-pass>\nalice\nhunter2\n</http-proxy-user-pass>\n");
         assert_eq!(w, ["ignored: http-proxy-user-pass"]);
         assert!(!p.render().contains("hunter2"));
+    }
+
+    #[test]
+    fn a_proxy_sign_in_is_asked_of_the_user() {
+        for (how, kept) in
+            [("auto", "auto"), ("auto-nct", "auto-nct"), ("stdin", "auto"), ("stdin ntlm", "ntlm"), ("basic", "basic")]
+        {
+            let (p, _) = parse(&format!("proto tcp\nhttp-proxy p 3128 {how}\n"));
+            assert!(p.proxy_needs_sign_in(), "{how}");
+            assert!(p.render().contains(&format!("http-proxy p 3128 {kept}\n")), "{how}: {}", p.render());
+        }
+        for how in ["", "none", "stdin none"] {
+            let (mut p, _) = parse(&format!("proto tcp\nhttp-proxy p 3128 {how}\n"));
+            assert!(!p.proxy_needs_sign_in(), "{how}");
+            p.apply(&ProfileOptions { proxy_sign_in: true, ..Default::default() }).unwrap();
+            assert!(p.proxy_needs_sign_in(), "the user says that it asks: {how}");
+        }
+        let (mut p, _) = parse("proto tcp\n");
+        assert!(p.apply(&ProfileOptions { proxy_sign_in: true, ..Default::default() }).is_err());
     }
 
     #[test]

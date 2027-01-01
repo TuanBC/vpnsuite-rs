@@ -164,8 +164,14 @@ vpnctl options office --reset                           # remove them all
 
 A network that only lets you out through a proxy needs an OpenVPN server on TCP. Give the proxy with
 `vpnctl options NAME --proxy HOST:PORT` (add `--proto tcp` if the profile says UDP), or as `http-proxy HOST PORT` in the
-profile. Only proxies that need **no sign-in** work, and SOCKS proxies do not. While connected, only the VPN itself can reach
-the proxy outside the tunnel.
+profile. SOCKS proxies are not supported. While connected, only the VPN itself can reach the proxy outside the tunnel.
+
+**A proxy that asks for a user name and password:** if the profile says so (`http-proxy HOST PORT auto`, or `basic`,
+`digest`, `ntlm`, `stdin`), VPN Suite asks for them when connecting, beside those of the VPN. Otherwise say so in the
+profile's settings (**The proxy asks for a sign-in**, or `vpnctl options NAME --proxy-sign-in`). The app can keep them in
+the keychain with the rest of the sign-in; `vpnctl` takes `--proxy-username` and asks for the password. A password file
+named by the profile is never read. With `auto` or `basic` the password can travel to the proxy **unencrypted** (Basic
+authentication), so use such a proxy only on a network you trust that far. Only Basic was tested.
 
 ### Connect, pause, disconnect
 
@@ -287,6 +293,6 @@ make OpenVPN 3 itself say more.
 
 ## Not supported
 
-Proxies that need a sign-in, SOCKS proxies, bridged (tap) and static-key profiles, `fragment`, certificates from the Windows certificate
+SOCKS proxies, bridged (tap) and static-key profiles, `fragment`, certificates from the Windows certificate
 store or a smart card, `verify-hash`, `x509-username-field`, and Blowfish or 3DES encryption. There is no automatic
 connection at start-up and no per-application split tunneling.

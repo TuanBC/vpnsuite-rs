@@ -32,6 +32,10 @@ pub struct ProfileOptions {
     /// OpenVPN over TCP: go through this HTTP proxy (`host:port`), without
     /// signing in to it.
     pub proxy: Option<String>,
+    /// The HTTP proxy asks for a user name and password, though the profile does
+    /// not say so. They are given when connecting, not kept here.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub proxy_sign_in: bool,
     /// Do not give up a first connection after a while.
     pub keep_trying: bool,
     /// Refuse the local network while connected. Addresses (DHCP) and IPv6
@@ -65,7 +69,7 @@ impl ProfileOptions {
 
     /// Whether some setting only means something to OpenVPN.
     pub fn needs_openvpn(&self) -> bool {
-        self.transport.is_some() || self.server.is_some() || self.tls13 || self.proxy.is_some()
+        self.transport.is_some() || self.server.is_some() || self.tls13 || self.proxy.is_some() || self.proxy_sign_in
     }
 
     /// What is wrong with the values themselves. Whether they suit a profile,

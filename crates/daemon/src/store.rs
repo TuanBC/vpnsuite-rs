@@ -69,6 +69,7 @@ fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
                 needs_key_passphrase: profile.needs_key_passphrase(),
                 weaknesses: profile.weaknesses(),
                 public_key: None,
+                sign_in_proxy: sign_in_proxy(profile),
                 options: ProfileOptions::default(),
                 static_challenge: profile
                     .static_challenge()
@@ -87,6 +88,7 @@ fn info(id: &str, name: &str, profile: &Profile) -> ProfileInfo {
             weaknesses: Vec::new(),
             static_challenge: None,
             public_key: Some(config.public_key().into()),
+            sign_in_proxy: None,
             options: ProfileOptions::default(),
         },
     }
@@ -126,6 +128,7 @@ impl Store {
         let (profile, _) = Profile::parse(&stored.config)?;
         let mut info = info(id, &stored.name, &profile);
         info.options = stored.options;
+        info.sign_in_proxy = with_options(&profile, &info.options);
         Ok((info, profile))
     }
 
@@ -138,8 +141,9 @@ impl Store {
         suits(Profile::parse(&stored.config)?.0, &options)?;
         stored.options = options.clone();
         write_atomic(&self.path(id)?, &serde_json::to_vec(&stored)?, 0o600)?;
+        let (now, _) = self.load(id)?;
         if let Some(info) = self.known.iter_mut().find(|p| p.id == id) {
-            info.options = options;
+            *info = now;
         }
         Ok(())
     }
@@ -216,6 +220,21 @@ impl Store {
     }
 }
 
+fn sign_in_proxy(profile: &OpenVpnProfile) -> Option<Box<str>> {
+    let (host, port) = profile.proxy().filter(|_| profile.proxy_needs_sign_in())?;
+    let host = if host.contains(':') { format!("[{host}]") } else { host };
+    Some(format!("{host}:{port}").into())
+}
+
+/// The same with the user's settings, which may name another proxy.
+fn with_options(profile: &Profile, options: &ProfileOptions) -> Option<Box<str>> {
+    let Profile::OpenVpn(profile) = profile else { return None };
+    let mut profile = profile.clone();
+    // Settings that no longer fit are reported when connecting.
+    let _ = profile.apply(options);
+    sign_in_proxy(&profile)
+}
+
 /// Whether the settings can be applied to the profile.
 fn suits(profile: Profile, options: &ProfileOptions) -> Result<()> {
     match profile {
@@ -282,6 +301,21 @@ mod tests {
         let expected = WireGuardConfig::parse(wireguard).unwrap().0.public_key();
         assert_eq!(now.public_key.as_deref(), Some(expected.as_str()));
         assert!(store.replace("0123456789abcdef", new.as_str()).is_err());
+    }
+
+    #[test]
+    fn says_which_proxy_needs_a_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("profiles")).unwrap();
+        let (info, _) = store.import("work", "client\ndev tun\nproto tcp\nremote a.example 443\n").unwrap();
+        let mut asks = |options: ProfileOptions| {
+            store.set_options(&info.id, options).unwrap();
+            store.info(&info.id).unwrap().sign_in_proxy.clone()
+        };
+        let proxy = Some("proxy.example:3128".to_owned());
+        assert_eq!(asks(ProfileOptions { proxy: proxy.clone(), ..Default::default() }), None);
+        let options = ProfileOptions { proxy, proxy_sign_in: true, ..Default::default() };
+        assert_eq!(asks(options).as_deref(), Some("proxy.example:3128"));
     }
 
     #[test]

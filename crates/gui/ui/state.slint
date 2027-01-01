@@ -9,6 +9,7 @@ export struct ProfileRow {
     needs-passphrase: bool,
     // Why the profile is less safe than usual; empty if it is not
     weakness: string,
+    proxy: string, // the HTTP proxy that asks for a sign-in; empty if none does
     public-key: string, // WireGuard only; empty otherwise
 }
 
@@ -101,6 +102,8 @@ export global AppState {
     in-out property <string> username;
     in-out property <string> password;
     in-out property <string> passphrase;
+    in-out property <string> proxy-username;
+    in-out property <string> proxy-password;
     in-out property <bool> remember;
     in property <string> asking-error;
     // A further question, such as for a one-time code, in the server's or
@@ -123,6 +126,7 @@ export global AppState {
     in-out property <string> option-server;
     in-out property <bool> option-tls13;
     in-out property <string> option-proxy;
+    in-out property <bool> option-proxy-sign-in;
     in-out property <bool> option-keep-trying;
     in-out property <bool> option-block-local;
     in property <string> option-error;

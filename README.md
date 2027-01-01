@@ -11,7 +11,7 @@ signed in, so resuming takes milliseconds and never asks for your password. Paus
 - PKCS#12 (`.p12`) certificates, in the profile or in a file next to it. The bundle stays encrypted as it is; leave the
   passphrase empty if it has none.
 - Settings per profile (in the app or with `vpnctl options`): own DNS servers, MTU, UDP or TCP, one of several servers, TLS 1.3, and an
-  HTTP proxy that needs no sign-in (also from the profile's `http-proxy`).
+  HTTP proxy, with or without a user name and password (also from the profile's `http-proxy`).
 - Live speed graph, session details, log viewer, tray icon, light and dark theme.
 - Full tunnels cover DNS, and block IPv6 when the VPN cannot carry it. `vpnctl leak-check` shows where traffic goes.
 - A packet filter holds traffic that does not follow the routes. In a full tunnel, name servers in the local network are
@@ -82,7 +82,7 @@ made: [docs/RELEASING.md](docs/RELEASING.md).
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to build and test. `packaging/linux/build-deb.sh` builds the package.
 
-Not supported yet: proxies that need a sign-in, SOCKS proxies. Not planned: bridged (tap) and static-key
+Not supported yet: SOCKS proxies. Not planned: bridged (tap) and static-key
 profiles, `fragment`, and Blowfish or 3DES encryption.
 Commands in profiles (`up`, `PostUp`, plugins) are never run.
 

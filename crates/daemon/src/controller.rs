@@ -745,6 +745,9 @@ impl<B: Backend> Controller<B> {
         if info.needs_credentials && credentials.username.is_empty() {
             bail!("this profile needs a username and password");
         }
+        if info.sign_in_proxy.is_some() && credentials.proxy_username.is_empty() {
+            bail!("this profile needs a username and password for its HTTP proxy");
+        }
         if info.static_challenge.is_some() && credentials.response.is_none() {
             bail!("this profile needs a one-time code");
         }

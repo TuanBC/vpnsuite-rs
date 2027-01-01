@@ -77,6 +77,10 @@ pub struct Config {
     pub challenge_cookie: Zeroizing<String>,
     /// For an encrypted private key.
     pub key_passphrase: Zeroizing<String>,
+    /// For an HTTP proxy that asks for a sign-in. The profile has to name how, as
+    /// in `http-proxy HOST PORT auto`.
+    pub proxy_username: String,
+    pub proxy_password: Zeroizing<String>,
     /// How to introduce your program to the server: "name version". By default the
     /// name of this package.
     pub client: Option<String>,
@@ -345,6 +349,8 @@ impl Engine {
             cookie: &config.challenge_cookie,
             key_passphrase: &config.key_passphrase,
             allow_legacy_ciphers: config.allow_legacy_ciphers,
+            proxy_username: &config.proxy_username,
+            proxy_password: &config.proxy_password,
         };
         let _ = session.requests.send(start.line()?);
         Ok(session)
@@ -401,12 +407,15 @@ struct Start<'a> {
     cookie: &'a str,
     key_passphrase: &'a str,
     allow_legacy_ciphers: bool,
+    proxy_username: &'a str,
+    proxy_password: &'a str,
 }
 
 impl Start<'_> {
     fn line(&self) -> io::Result<Zeroizing<Vec<u8>>> {
         let texts = [self.client, self.config, self.username, self.password, self.response, self.cookie];
-        wiped_line(self, texts.iter().map(|t| t.len()).sum::<usize>() + self.key_passphrase.len())
+        let more = [self.key_passphrase, self.proxy_username, self.proxy_password];
+        wiped_line(self, texts.iter().chain(&more).map(|t| t.len()).sum())
     }
 }
 
@@ -575,13 +584,28 @@ fn parse(line: &str) -> Vec<Event> {
         }
         Ok(Wire::Exit { error, message }) => vec![Event::Exit(error.then_some(message))],
         Err(_) if line.trim().is_empty() => vec![],
-        Err(_) => vec![Event::Log(line.to_owned())],
+        Err(_) => vec![Event::Log(without_proxy_sign_in(line.to_owned()))],
     }
+}
+
+/// The core writes its request to an HTTP proxy to the log, with the header that
+/// holds the name and password. Leave out what the header says.
+fn without_proxy_sign_in(text: String) -> String {
+    const HEADER: &str = "Proxy-Authorization:";
+    if !text.to_ascii_lowercase().contains(&HEADER.to_ascii_lowercase()) {
+        return text;
+    }
+    let line = |line: &str| match line.to_ascii_lowercase().find(&HEADER.to_ascii_lowercase()) {
+        Some(at) => format!("{}{HEADER} (left out)", &line[..at]),
+        None => line.to_owned(),
+    };
+    text.split('\n').map(line).collect::<Vec<_>>().join("\n")
 }
 
 /// The core reports ciphers only in its log. Servers influence other log lines,
 /// so only accept the exact form and position in which the core writes them.
-fn log(mut text: String) -> Vec<Event> {
+fn log(text: String) -> Vec<Event> {
+    let mut text = without_proxy_sign_in(text);
     // The core writes what the server sends to its log, too.
     if let Some(at) = ["WEB_AUTH:", "OPEN_URL:"].iter().filter_map(|m| text.find(m)).min() {
         text.truncate(at);
@@ -681,6 +705,11 @@ fn progress(name: &str, info: &str, fatal: bool) -> Vec<Event> {
                 false,
             ),
             "AUTH_FAILED" => ("The server rejected the username or password".to_owned(), true),
+            // The core's words say which of the two happened.
+            "PROXY_NEED_CREDS" if info.contains("not accepted") => {
+                ("The HTTP proxy rejected the username or password".to_owned(), true)
+            }
+            "PROXY_NEED_CREDS" => ("The HTTP proxy asks for a username and password".to_owned(), true),
             "PKCS12_PASSPHRASE" => ("The passphrase of the PKCS#12 bundle is wrong".to_owned(), true),
             // Only happens with `auth-nocache`, set by the profile or the server.
             "NEED_CREDS" => (
@@ -703,6 +732,32 @@ fn progress(name: &str, info: &str, fatal: bool) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sign_in_to_a_proxy_stays_out_of_the_log() {
+        // The forms in which the core writes them; "dXNlcjpodW50ZXIy" is user:hunter2.
+        let request = "TO PROXY: CONNECT vpn:443 HTTP/1.0\r\nProxy-Authorization: Basic dXNlcjpodW50ZXIy\r\n\r\n";
+        let digest = "TO PROXY: x\r\nproxy-authorization: Digest username=\"hunter2\", response=\"ab\"\r\n";
+        for text in [request, digest] {
+            let json = serde_json::json!({"t": "log", "text": text}).to_string();
+            for line in [json.as_str(), &text.replace(['\r', '\n'], " ")] {
+                let events = format!("{:?}", parse(line));
+                assert!(events.contains("TO PROXY"), "{events}");
+                assert!(!events.contains("dXNlcj") && !events.contains("hunter2"), "{events}");
+            }
+        }
+    }
+
+    #[test]
+    fn says_what_the_proxy_wants() {
+        for (info, words) in
+            [("HTTP proxy credentials were not accepted", "rejected"), ("HTTP proxy requires credentials", "asks for")]
+        {
+            let events = progress("PROXY_NEED_CREDS", info, true);
+            let Some(Event::Fatal(failure)) = events.last() else { panic!("{events:?}") };
+            assert!(failure.credentials && failure.message.contains(words), "{failure:?}");
+        }
+    }
 
     #[test]
     fn understands_the_captured_tunnel_configuration() {
@@ -864,9 +919,11 @@ mod tests {
             cookie: &secret,
             key_passphrase: &secret,
             allow_legacy_ciphers: false,
+            proxy_username: &secret,
+            proxy_password: &secret,
         };
         let line = start.line().unwrap();
-        assert!(line.len() <= 6 * (6 * secret.len() + 1) + 512 && line.ends_with(b"}\n"));
+        assert!(line.len() <= 6 * (8 * secret.len() + 1) + 512 && line.ends_with(b"}\n"));
         let value: serde_json::Value = serde_json::from_slice(&line).unwrap();
         assert_eq!((value["cmd"].as_str(), value["password"].as_str()), (Some("start"), Some(&secret[..])));
     }

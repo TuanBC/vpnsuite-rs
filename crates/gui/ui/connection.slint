@@ -277,7 +277,7 @@ component ProfileCard inherits Card {
     in property <ProfileRow> profile;
     // 0 closed, 1 actions, 2 rename, 3 delete
     private property <int> mode;
-    private property <bool> signs-in: root.profile.needs-credentials || root.profile.needs-passphrase;
+    private property <bool> signs-in: root.profile.needs-credentials || root.profile.needs-passphrase || root.profile.proxy != "";
 
     function close() {
         more.take-focus();

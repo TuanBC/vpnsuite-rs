@@ -86,6 +86,7 @@ fn row(p: &ProfileInfo) -> ProfileRow {
         id: p.id.as_str().into(),
         name: p.name.as_str().into(),
         kind: p.kind.label().into(),
+        proxy: p.sign_in_proxy.as_deref().unwrap_or_default().into(),
         public_key: p.public_key.as_deref().unwrap_or_default().into(),
         server: format!("{} · {}", p.server, p.transport).into(),
         needs_credentials: p.needs_credentials,
@@ -415,11 +416,16 @@ impl Ui {
         if !known.username.is_empty() || asking == Asking::SignIn {
             state.set_username(known.username.as_str().into());
         }
-        if asking == Asking::SignIn && (!known.password.0.is_empty() || !known.key_passphrase.0.is_empty()) {
+        if !known.proxy_username.is_empty() || asking == Asking::SignIn {
+            state.set_proxy_username(known.proxy_username.as_str().into());
+        }
+        let secrets = [&known.password, &known.key_passphrase, &known.proxy_password];
+        if asking == Asking::SignIn && secrets.iter().any(|s| !s.0.is_empty()) {
             state.set_remember(true); // it came from the keychain
         }
         state.set_password(known.password.0.as_str().into());
         state.set_passphrase(known.key_passphrase.0.as_str().into());
+        state.set_proxy_password(known.proxy_password.0.as_str().into());
         state.set_asking_error(error.into());
         state.set_asking_code(question.is_some());
         state.set_code(SharedString::new());
@@ -472,6 +478,7 @@ impl Ui {
         state.set_option_server(o.server.as_deref().unwrap_or_default().into());
         state.set_option_tls13(o.tls13);
         state.set_option_proxy(o.proxy.as_deref().unwrap_or_default().into());
+        state.set_option_proxy_sign_in(o.proxy_sign_in);
         state.set_option_keep_trying(o.keep_trying);
         state.set_option_block_local(o.block_local_network);
         state.set_option_error(SharedString::new());
@@ -498,6 +505,7 @@ impl Ui {
             server: text(state.get_option_server()),
             tls13: state.get_option_tls13(),
             proxy: text(state.get_option_proxy()),
+            proxy_sign_in: state.get_option_proxy_sign_in(),
             keep_trying: state.get_option_keep_trying(),
             block_local_network: state.get_option_block_local(),
         };
@@ -807,6 +815,8 @@ pub fn wire(window: &AppWindow) {
                     username: state.get_username().into(),
                     password: Secret(state.get_password().into()),
                     key_passphrase: Secret(state.get_passphrase().into()),
+                    proxy_username: state.get_proxy_username().into(),
+                    proxy_password: Secret(state.get_proxy_password().into()),
                     response: code,
                     ..Default::default()
                 };
@@ -821,6 +831,7 @@ pub fn wire(window: &AppWindow) {
             ui.asking = Asking::SignIn;
             state.set_password(SharedString::new());
             state.set_passphrase(SharedString::new());
+            state.set_proxy_password(SharedString::new());
             state.set_code(SharedString::new());
             state.set_asking(false);
             if ui.settings.remember != state.get_remember() {
@@ -841,6 +852,7 @@ pub fn wire(window: &AppWindow) {
             let state = ui.state();
             state.set_password(SharedString::new());
             state.set_passphrase(SharedString::new());
+            state.set_proxy_password(SharedString::new());
             state.set_code(SharedString::new());
             state.set_asking(false);
         });

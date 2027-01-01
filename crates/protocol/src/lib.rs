@@ -105,6 +105,9 @@ pub struct Credentials {
     /// or of the server ([`Status::challenge`]), such as a one-time code. It is
     /// only good once: never keep it.
     pub response: Option<Secret>,
+    /// For an HTTP proxy that asks for them ([`ProfileInfo::sign_in_proxy`]).
+    pub proxy_username: String,
+    pub proxy_password: Secret,
     /// What the server needs to match the answer to its question. Only the
     /// daemon has it and sets it; it never crosses the socket.
     #[serde(skip)]
@@ -386,6 +389,10 @@ pub struct ProfileInfo {
     /// know. Nothing secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<Box<str>>,
+    /// The HTTP proxy (`host:port`) that a user name and password are needed
+    /// for, beside those of the VPN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_proxy: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -541,10 +548,18 @@ mod tests {
             password: Secret("hunter2".into()),
             key_passphrase: Secret("k3y".into()),
             response: Some(Secret("424242".into())),
+            proxy_username: "p".into(),
+            proxy_password: Secret("pr0xy".into()),
             challenge_cookie: Secret("CRV1:cookie".into()),
         };
         let s = format!("{c:?} {:?}", Command::Respond { response: Secret("424242".into()) });
-        assert!(!s.contains("hunter2") && !s.contains("k3y") && !s.contains("424242") && !s.contains("CRV1"));
+        assert!(
+            !s.contains("hunter2")
+                && !s.contains("k3y")
+                && !s.contains("424242")
+                && !s.contains("CRV1")
+                && !s.contains("pr0xy")
+        );
     }
 
     #[test]

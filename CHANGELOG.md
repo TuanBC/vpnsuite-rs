@@ -25,8 +25,10 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   name, settings and saved sign-in.
 - The public key of a WireGuard profile is shown, in `vpnctl profiles` and in the app (the profile's Settings, and
   Details while connected).
-- HTTP proxy for OpenVPN over TCP, from the profile's `http-proxy` or the setting. Proxies that need a sign-in are refused,
-  and SOCKS proxies are not supported.
+- HTTP proxy for OpenVPN over TCP, from the profile's `http-proxy` or the setting, also one that asks for a user name and
+  password (`vpnctl options NAME --proxy-sign-in`, or `auto` and the like in the profile). They are asked for when
+  connecting and never read from a file; the log leaves out the header that carries them. Only Basic authentication was
+  tested. SOCKS proxies are not supported.
 - WireGuard tries the next address of a server name that has several, when one does not answer.
 - On Linux without systemd-resolved, a split tunnel with name servers now warns that all name lookups go to them.
 - On Linux, a first connection that fails says when NetworkManager reports a sign-in page (captive portal). Nothing is

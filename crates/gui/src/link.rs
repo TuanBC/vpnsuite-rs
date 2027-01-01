@@ -382,7 +382,11 @@ async fn session(
                             state.imports.insert(id, importing);
                         }
                     }
-                    ToLink::Connect(profile, retry) if !profile.needs_credentials && !profile.needs_key_passphrase => {
+                    ToLink::Connect(profile, retry)
+                        if !profile.needs_credentials
+                            && !profile.needs_key_passphrase
+                            && profile.sign_in_proxy.is_none() =>
+                    {
                         state.pending = None; // of an attempt that was given up
                         let credentials = Credentials::default();
                         client.send(Command::Connect { profile_id: profile.id, credentials, retry }).await.map_err(lost)?;
@@ -407,8 +411,9 @@ async fn session(
                     }
                     ToLink::SignInAs(profile) => {
                         let saved = keychain::load(&profile.id).await.ok().flatten().is_some();
-                        let username = state.known(&profile.id).await.username.clone();
-                        let known = Box::new(Credentials { username, ..Default::default() });
+                        let before = state.known(&profile.id).await;
+                        let (username, proxy_username) = (before.username.clone(), before.proxy_username.clone());
+                        let known = Box::new(Credentials { username, proxy_username, ..Default::default() });
                         deliver(ToUi::AskCredentials { profile: Box::new(profile), known, question: None, saved });
                     }
                     ToLink::Ask { profile, question } => {

@@ -10,7 +10,8 @@ in this order:
 1. the password, if the profile has a login (give the name with `--username`);
 2. the one-time code, if the profile asks for one;
 3. the passphrase of the private key, if the key is encrypted (it may be an empty line);
-4. any code the server asks for while signing in.
+4. the password of the HTTP proxy, if it asks for one (give the name with `--proxy-username`);
+5. any code the server asks for while signing in.
 
 ```bash
 printf '%s\n' "$password" "$passphrase" | vpnctl connect office -u alice --password-stdin
