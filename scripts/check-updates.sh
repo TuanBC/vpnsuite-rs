@@ -64,6 +64,12 @@ file=.github/workflows/package.yml
 inno="$(pinned "$file" ".*/innosetup-$v\.exe.*")"
 report "Inno Setup ${inno%%.*}" "$file" "$inno" "$(newest_tag jrsoftware/issrc "is-\(${inno%%.*}_[0-9_]*\)" | tr _ .)"
 
+file=.github/workflows/ci.yml # the Windows end-to-end test
+report OpenVPN "$file" "$(pinned "$file" ".*/OpenVPN-$v-I[0-9]*-amd64\.msi.*")" "$(newest_tag OpenVPN/openvpn "v$v")"
+report QEMU "$file" "$(pinned "$file" ".*/qemu-w64-setup-$v\.exe.*")" \
+    "$(curl -sSf --proto '=https' --retry 5 --retry-delay 6 -m 60 https://qemu.weilnetz.de/w64/ |
+        grep -oE 'qemu-w64-setup-[0-9]+\.exe' | grep -oE '[0-9]{8}' | sort | tail -1)"
+
 file=scripts/build-engine-windows.sh # the libraries of the MinGW build, for the Wine test
 openssl="$(pinned "$file" ".*source_of openssl $v.*")"
 line="${openssl%.*}" # stay on the long-term release line
