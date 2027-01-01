@@ -40,6 +40,35 @@ impl<B: Backend> NetManager<B> {
         self.backend.dns_servers().into_iter().map(egress).collect()
     }
 
+    /// Whether traffic to `ip` is meant to be refused when no tunnel takes it.
+    pub fn refuses(&self, ip: IpAddr) -> bool {
+        self.journal.entries.tunnel.iter().any(|r| r.target == Target::Unreachable && r.dest.contains(&ip))
+    }
+
+    /// Whether the packet filter is not what traffic held or tunneled needs. The
+    /// routes alone say nothing about the local network, or about a program that
+    /// chooses the network card itself.
+    pub fn filter_missing(&self) -> Result<bool> {
+        Ok(self.firewall()?.is_some() && (self.installed.is_none() || !self.backend.firewall_intact()))
+    }
+
+    /// The networks that are to stay outside the VPN, with where traffic to
+    /// them goes instead of there.
+    pub fn excluded_astray(&self) -> Result<Vec<(IpNet, String, Option<Egress>)>> {
+        let mut astray = Vec::new();
+        for route in &self.journal.entries.tunnel {
+            let Target::Dev { dev, .. } = &route.target else { continue };
+            if *dev == self.dev {
+                continue;
+            }
+            let way = self.egress(route.dest.network())?;
+            if way != Some(Egress::Dev(dev.clone())) {
+                astray.push((route.dest, dev.clone(), way));
+            }
+        }
+        Ok(astray)
+    }
+
     /// Where traffic to `ip` goes now; `None` for the tunnel itself.
     pub fn egress(&self, ip: IpAddr) -> Result<Option<Egress>> {
         Ok(match self.backend.egress(ip)? {

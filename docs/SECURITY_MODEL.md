@@ -26,7 +26,14 @@ normal network.
 | Service killed while Connected or Reconnecting: OpenVPN, or WireGuard in user space | Refused until the service is back, which then restores the normal network | See below | As while Connected | `filter` (OpenVPN); **not tested** for WireGuard in user space |
 | Service killed while Connected or Reconnecting: WireGuard in the kernel | **Still into the VPN**: the interface, routes and filter stay until the service is back | Still set to the VPN's | As while Connected | only that a restart restores (`wireguard`) |
 | Service killed while Disconnected, Paused, or connecting for the first time | Normal network | Normal | Normal | only that a restart after Paused restores (`crash`) |
-| After a reboot | Normal network; nothing connects by itself | Restored from the journal if needed | Normal | not tested |
+| After a reboot | Normal network; nothing connects by itself | Restored from the journal if needed | Normal | `leaks`, by taking away what a reboot would; no real reboot |
+
+The group `leaks` captures every packet that leaves the client, on both of its uplinks, through these changes of state, and
+fails on one that the step does not allow. Where traffic is held, the allow list is the VPN server's address and port, what
+the link itself needs (ARP, DHCP, IPv6 neighbor discovery) and, unless the profile blocks it, the local network. It also
+plants leaks of its own and fails if it does not catch them. It records these as known to be open today, and fails when one of them no longer
+is: connecting for the first time and between the attempts of it, after a reboot, and after the service was stopped or
+started again.
 
 The service manager starts a killed service again within seconds (on Linux systemd does, on Windows the service's recovery
 settings ask for it), and it then restores the normal network.
@@ -56,7 +63,8 @@ Details that matter:
   your usual DNS servers are asked again. The split-tunnel case is not tested.
 - **Sleep and wake.** Routes and the packet filter stay while the computer sleeps. On waking (logind's
   `PrepareForSleep`, Windows power notifications) a connected session contacts the server again with them in place; during
-  a pause that waits for its end. Tested with unit tests and a private message bus, not by suspending a computer.
+  a pause that waits for its end. Tested with unit tests and a private message bus, not by suspending a computer; `leaks`
+  stops the programs and the links for a while in its place.
 - **Upgrading the Linux package** does not restart a service that is protecting traffic, also one of a version without
   the packet filter, which is told by its status (`blocked` in `tests/integration.sh`, and `tests/package.sh` in a virtual
   machine).

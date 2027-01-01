@@ -4,16 +4,16 @@
 #   cargo build --release && cmake --build engine/build/engine
 #
 #   tests/integration.sh             every group, in parallel, each in its own lab
-#   tests/integration.sh GROUP...    some of: basics package pause network crash blocked filter attacks old ipv6 wireguard signin codes pkcs12 options routing
+#   tests/integration.sh GROUP...    some of: basics package pause network crash blocked filter attacks old ipv6 wireguard signin codes pkcs12 options routing leaks
 #
 # VPNSUITE_STRICT=1 (the CI): a skipped check, or a group that checked nothing, fails.
 set -uo pipefail
 
-groups=(basics package pause network crash blocked filter attacks old ipv6 wireguard signin codes pkcs12 options routing)
+groups=(basics package pause network crash blocked filter attacks old ipv6 wireguard signin codes pkcs12 options routing leaks)
 if [[ -z "${VPNSUITE_IN_LAB:-}" ]]; then
     (($#)) && groups=("$@")
     for group in "${groups[@]}"; do
-        [[ "$group" =~ ^(basics|package|pause|network|crash|blocked|filter|attacks|old|ipv6|wireguard|signin|codes|pkcs12|options|routing)$ ]] ||
+        [[ "$group" =~ ^(basics|package|pause|network|crash|blocked|filter|attacks|old|ipv6|wireguard|signin|codes|pkcs12|options|routing|leaks)$ ]] ||
             { echo "unknown group: $group" >&2; exit 2; }
     done
     out="$(mktemp -d)"
@@ -173,6 +173,8 @@ cleanup() {
     fi
     rm -rf "$work"
 }
+# shellcheck source=tests/lab/leaks.sh
+source "$root/tests/lab/leaks.sh"
 trap 'cleanup "$group"' EXIT
 
 group="$1"
