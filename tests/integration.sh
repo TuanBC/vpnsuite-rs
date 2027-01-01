@@ -342,13 +342,13 @@ test_crash() {
     start_daemon
     check "SIGKILL while paused: restart restores everything" clean
     connect full
-    pkill -KILL -x ovpn3-engine
+    pkill -KILL -P "$daemon" -x ovpn3-engine
     check "engine crash is noticed" until_true 5 is state blocked
     check "  traffic is blocked, not leaked" equal "$(web)" ""
     check "  leak check agrees" ctl leak-check
     check "  connecting again works" connect full
     check "    through the tunnel" in_tunnel
-    pkill -KILL -x ovpn3-engine
+    pkill -KILL -P "$daemon" -x ovpn3-engine
     until_true 5 is state blocked
     kill -KILL "$daemon"
     wait "$daemon" 2>/dev/null
@@ -399,7 +399,7 @@ test_crash() {
 
 # Ends the session the way a failure would, and waits until traffic is blocked.
 crash_engine() {
-    pkill -KILL -x ovpn3-engine
+    pkill -KILL -P "$daemon" -x ovpn3-engine
     until_true 5 is state blocked
 }
 
@@ -426,7 +426,7 @@ waiting_to_retry() { [[ "$(ctl --json status | jq -r '"\(.state) \(.detail)"')" 
 retrying() {
     "$lab" stop-server full >/dev/null 2>&1
     ctl connect full --retry -u test --password-stdin --no-wait <<<test >/dev/null
-    pkill -KILL -x ovpn3-engine # the attempt fails
+    pkill -KILL -P "$daemon" -x ovpn3-engine # the attempt fails
     check "a failed attempt is to be tried again" until_true 5 waiting_to_retry
     check "  with traffic direct meanwhile, as before it" equal "$(web)" 10.80.1.2
     "$lab" start-server full >/dev/null 2>&1
@@ -435,7 +435,7 @@ retrying() {
     ctl disconnect >/dev/null
     "$lab" stop-server full >/dev/null 2>&1
     ctl connect full --retry -u test --password-stdin --no-wait <<<test >/dev/null
-    pkill -KILL -x ovpn3-engine
+    pkill -KILL -P "$daemon" -x ovpn3-engine
     until_true 5 waiting_to_retry
     check "disconnect ends the retrying" ctl disconnect
     sleep 5
@@ -540,7 +540,7 @@ test_blocked() {
 
     connect full
     ctl pause >/dev/null
-    pkill -KILL -x ovpn3-engine
+    pkill -KILL -P "$daemon" -x ovpn3-engine
     check "a session that ends during an open-ended pause" until_true 5 is state disconnected
     check "  leaves traffic direct, as asked" equal "$(web)" 10.80.1.2
     check "  and restores everything" clean
@@ -790,9 +790,11 @@ test_filter() {
 
     # What the documentation says to do if it never starts again.
     connect full
+    local orphan
+    orphan="$(pgrep -P "$daemon" -x ovpn3-engine)"
     kill -KILL "$daemon"
     wait "$daemon" 2>/dev/null
-    pkill -KILL -x ovpn3-engine
+    [[ -n "$orphan" ]] && kill -KILL "$orphan" 2>/dev/null
     check "the rules can be removed by hand" client nft delete table inet vpnsuite
     check "  and the routes" client sh -c "ip route flush proto 157 && ip -6 route flush proto 157"
     check "  which opens the network" equal "$(web)" 10.80.1.2
@@ -1010,7 +1012,7 @@ wg_followed() { # ADDRESS
 
 # Ends a WireGuard session the way a failure would.
 wg_crash() {
-    pkill -KILL -x wg-userspace || client ip link del vpnsuite0
+    pkill -KILL -P "$daemon" -x wg-userspace || client ip link del vpnsuite0
     until_true 5 is state blocked
 }
 
@@ -1331,7 +1333,7 @@ test_options() {
     check "    so the machine answers" lan_ping 10.80.1.50
     check "  resume closes it" ctl resume
     check "    again" not lan_ping 10.80.1.50
-    pkill -KILL -x ovpn3-engine
+    pkill -KILL -P "$daemon" -x ovpn3-engine
     check "  a crashed engine keeps it closed" until_true 5 is state blocked
     check "    for the adapter too" not lan_ping 10.80.1.50 -I eth0
     check "    and still lets DHCP out" dhcp_passes
