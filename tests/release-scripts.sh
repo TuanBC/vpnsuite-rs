@@ -126,6 +126,26 @@ caches_are_optional() {
 check "every cache of the package is optional" caches_are_optional
 check "  and a release uses none" fails grep -E '^ *cache:' "$root/.github/workflows/release.yml"
 
+# Nightlies and releases publish only what passed the Windows end-to-end test: it is
+# a job of the package, it cannot be skipped, and publishing needs the package.
+job_of() { sed -n "/^  $2:\$/,/^  [^ #]/p" "$root/.github/workflows/$1"; }
+e2e_is_part_of_the_package() {
+    local job
+    job="$(job_of package.yml windows-e2e)"
+    grep -q 'tests/windows-e2e.ps1 OpenVpn' <<<"$job" && grep -q 'tests/windows-e2e.ps1 WireGuard' <<<"$job" &&
+        grep -qx '    needs: \[windows, windows-e2e-server\]' <<<"$job" &&
+        ! grep -qE '^    (if|continue-on-error):' <<<"$job"
+}
+publishing_needs_the_package() { # WORKFLOW
+    local job
+    job="$(job_of "$1" publish)"
+    grep -qx '    needs: \[security, package\]' <<<"$job" && ! grep -qE '^    if:' <<<"$job" &&
+        grep -qx '    uses: ./.github/workflows/package.yml' <<<"$(job_of "$1" package)"
+}
+check "the Windows end-to-end test is part of the package" e2e_is_part_of_the_package
+check "  which a release needs before it publishes" publishing_needs_the_package release.yml
+check "  and a nightly, too" publishing_needs_the_package nightly.yml
+
 # A name made without all the versions would let an engine be reused that other tools built.
 mkdir "$work/tools"
 for tool in g++ cmake ninja rpm; do printf '#!/bin/sh\necho "$0 1.0"\n' >"$work/tools/$tool"; done
