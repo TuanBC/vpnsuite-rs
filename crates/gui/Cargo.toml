@@ -22,7 +22,7 @@ slint.workspace = true
 rfd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-secret-service = { version = "5.2", default-features = false, features = ["rt-tokio", "crypto-rust"] }
+secret-service = { version = "6.0", default-features = false, features = ["rt-tokio", "crypto-rust"] }
 # The session bus, for notifications and to look for a tray.
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 futures-util = { version = "0.3", default-features = false }
