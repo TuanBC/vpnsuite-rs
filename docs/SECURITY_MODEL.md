@@ -40,6 +40,9 @@ Details that matter:
 - **Blocked** happens when a session that had protected traffic ends without the user asking. So does a session that ends
   during a timed pause, a pause that cannot resume, and a new attempt from Blocked that fails. A first connection that fails
   before it is up, and a session that ends during an open-ended pause, end Disconnected.
+- **What a helper reports** about a tunnel is not trusted: one for another interface than the service's own, or with more
+  routes, addresses or DNS entries than are supported, changes no interface, route or DNS setting (unit tests with a
+  session that lies).
 - **Connecting again** from Blocked keeps the traffic refused. Only the VPN's own programs may reach the new server.
   Because lookups lead nowhere, the service reads the hosts file and then asks the name servers that were in use before the
   VPN, past the tunnel, without encryption. An answer only decides which address the VPN programs may contact.

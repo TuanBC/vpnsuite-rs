@@ -16,6 +16,8 @@ struct World {
     interface: Option<String>,
     fail_configure: bool,
     portal: bool,
+    /// The interfaces that were configured.
+    configured: Vec<String>,
     fail_dns: bool,
     fail_revert: bool,
     /// Routes can be added only if they refuse the two halves of everything.
@@ -93,7 +95,8 @@ impl Backend for Net {
         self.world().interface = None;
         Ok(())
     }
-    fn configure_interface(&mut self, _: &TunnelConfig) -> Result<()> {
+    fn configure_interface(&mut self, config: &TunnelConfig) -> Result<()> {
+        self.world().configured.push(config.dev.clone());
         if self.world().fail_configure {
             bail!("no interface");
         }
@@ -1055,4 +1058,56 @@ fn the_warning_about_all_lookups_also_follows_a_pause() {
     lab.event(BackendEvent::Tunnel { id: 3, config: Box::new(TunnelConfig { full_ipv4: false, ..full() }) });
     lab.command(Command::Resume).unwrap();
     assert!(lab.c.status().session.unwrap().warnings.iter().any(|w| w == ALL_LOOKUPS));
+}
+
+/// What a helper that lies could send: another interface, or lists without end.
+fn lies() -> [TunnelConfig; 4] {
+    let dns = DnsConfig { search: vec!["example".into(); 1000], ..full().dns };
+    let addresses = vec!["10.8.0.2/32".parse().unwrap(); 100];
+    [
+        TunnelConfig { dev: "eth0".into(), ..full() },
+        too_many_routes(true),
+        TunnelConfig { dns, ..full() },
+        TunnelConfig { addresses, ..full() },
+    ]
+}
+
+#[test]
+fn a_session_that_lies_about_its_tunnel_changes_nothing() {
+    for config in lies() {
+        for bring_up in [false, true] {
+            let mut lab = Lab::new();
+            lab.connect().unwrap();
+            let config = Box::new(config.clone());
+            lab.event(match bring_up {
+                true => BackendEvent::BringUp { id: 2, config },
+                false => BackendEvent::Tunnel { id: 2, config },
+            });
+            assert_eq!(lab.fakes.get().acks, [(2, false)]);
+            assert!(lab.net.world().configured.is_empty(), "an interface was configured");
+            assert!(lab.net.ours().is_empty(), "{:?}", lab.net.ours());
+            assert_eq!(lab.fakes.get().stopped, 1);
+            lab.exit(None);
+            assert!(lab.open() && lab.c.status().last_error.is_some());
+        }
+    }
+}
+
+#[test]
+fn a_lie_about_the_tunnel_of_a_running_session_keeps_traffic_blocked() {
+    for config in lies() {
+        for paused in [None, Some(600)] {
+            let mut lab = Lab::new();
+            lab.connected();
+            if paused.is_some() {
+                lab.command(pause(paused)).unwrap();
+            }
+            lab.net.world().configured.clear();
+            lab.event(BackendEvent::Tunnel { id: 3, config: Box::new(config.clone()) });
+            assert_eq!(lab.fakes.get().acks.last(), Some(&(3, false)));
+            assert!(lab.net.world().configured.is_empty(), "an interface was configured");
+            lab.exit(None);
+            assert!(!lab.open() && lab.state() == State::Blocked);
+        }
+    }
 }

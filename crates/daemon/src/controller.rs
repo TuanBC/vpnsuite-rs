@@ -855,11 +855,22 @@ impl<B: Backend> Controller<B> {
                 }
             }
             BackendEvent::BringUp { id, mut config } => {
+                if config.dev != self.dev {
+                    let result = self.net.accept(&config);
+                    self.answer(id, result);
+                    return;
+                }
                 let result =
                     adjust(&mut config, &s.profile.options).and_then(|()| self.net.configure_interface(&config));
                 self.answer(id, result);
             }
             BackendEvent::Tunnel { id, mut config } => {
+                // Not even kept: nothing may ever act on another interface.
+                if config.dev != self.dev {
+                    let result = self.net.accept(&config);
+                    self.answer(id, result);
+                    return;
+                }
                 if let Err(e) = adjust(&mut config, &s.profile.options) {
                     self.answer(id, Err(e));
                     return;
@@ -869,9 +880,26 @@ impl<B: Backend> Controller<B> {
                     None => self.net.activate(&config),
                 };
                 let warned = !s.details.warnings.is_empty();
-                describe(&mut s.details, &config);
+                // One that is too long is not shown either; it is kept, so
+                // that a resume fails and blocks.
+                let acceptable = self.net.accept(&config).is_ok();
+                if acceptable {
+                    describe(&mut s.details, &config);
+                }
                 s.intrusions.clear(); // to be reported for the new configuration
                 s.tunnel = Some(*config);
+                // During a pause the session is not ended here: a resume has to
+                // find it, and block.
+                if !acceptable
+                    && s.pause.is_some()
+                    && let Err(e) = result
+                {
+                    let message = format!("Cannot set up the tunnel: {e:#}");
+                    s.error.get_or_insert_with(|| message.clone());
+                    s.backend.ack(id, false);
+                    self.log(Severity::Error, &message);
+                    return;
+                }
                 if result.is_ok() && takes_all_lookups(&self.net, s.tunnel.as_ref()) {
                     s.details.warnings.push(ALL_LOOKUPS.into());
                 }

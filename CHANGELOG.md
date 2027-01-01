@@ -71,6 +71,8 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 
 ### Security
 
+- The service refuses a tunnel setup from the OpenVPN engine or WireGuard session that names another network interface
+  than the VPN's own, and applies its limits on routes, addresses and DNS entries before it touches the interface.
 - Profiles are parsed and rebuilt from an allowlist, and commands in them are never run.
 - The part that talks to OpenVPN servers, and user-space WireGuard, run without privileges on Linux. In the installed
   Windows version it has almost no rights.
