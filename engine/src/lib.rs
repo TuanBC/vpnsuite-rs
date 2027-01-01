@@ -125,9 +125,11 @@ pub enum Event {
         settings: Box<TunnelSettings>,
     },
     Connected {
-        /// `address:port`
+        /// The server as `address:port`; through an HTTP proxy `name:port`, as
+        /// the proxy was asked for it.
         endpoint: String,
-        /// The server's address, if it could be read.
+        /// The address this computer is connected to, the proxy's if there is
+        /// one, if it could be read.
         server: Option<IpAddr>,
         transport: String,
     },
@@ -442,7 +444,7 @@ enum Wire {
     Event { name: String, info: String, fatal: bool },
     Protect { id: u64, ip: IpAddr },
     Tun { id: u64, dev: String, config: Box<Capture> },
-    Connected { endpoint: String, proto: String },
+    Connected { endpoint: String, proto: String, proxy: Option<IpAddr> },
     Stats { rx: u64, tx: u64 },
     Exit { error: bool, message: String },
 }
@@ -575,8 +577,8 @@ fn parse(line: &str) -> Vec<Event> {
         Ok(Wire::Tun { id, dev, config }) => {
             vec![Event::Tunnel { id, settings: Box::new(tunnel_settings(dev, *config)) }]
         }
-        Ok(Wire::Connected { endpoint, proto }) => {
-            let server = endpoint.parse::<SocketAddr>().map(|a| a.ip()).ok();
+        Ok(Wire::Connected { endpoint, proto, proxy }) => {
+            let server = proxy.or_else(|| endpoint.parse::<SocketAddr>().map(|a| a.ip()).ok());
             vec![Event::Connected { endpoint, server, transport: proto }]
         }
         Ok(Wire::Stats { rx, tx }) => {
@@ -732,6 +734,19 @@ fn progress(name: &str, info: &str, fatal: bool) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn through_a_proxy_the_server_is_shown_and_the_proxys_address_is_reported() {
+        let connected = |line| match parse(line).as_slice() {
+            [Event::Connected { endpoint, server, .. }] => (endpoint.clone(), server.map(|ip| ip.to_string())),
+            other => panic!("{other:?}"),
+        };
+        let (shown, used) =
+            connected(r#"{"t":"connected","endpoint":"vpn.example:443","proto":"TCPv4-via-HTTP","proxy":"192.0.2.9"}"#);
+        assert_eq!((shown.as_str(), used.as_deref()), ("vpn.example:443", Some("192.0.2.9")));
+        let (shown, used) = connected(r#"{"t":"connected","endpoint":"[2001:db8::1]:1194","proto":"UDPv6"}"#);
+        assert_eq!((shown.as_str(), used.as_deref()), ("[2001:db8::1]:1194", Some("2001:db8::1")));
+    }
 
     #[test]
     fn the_sign_in_to_a_proxy_stays_out_of_the_log() {

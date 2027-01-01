@@ -183,8 +183,10 @@ past it.
 - **Nothing on the local network answers:** the profile may block it. `vpnctl options NAME` shows "Local net blocked";
   `vpnctl options NAME --local-network allow` undoes that, from the next connect.
 - **Names do not resolve in a full tunnel** and the status says the VPN sent no name server: servers on your local network,
-  such as your router, are refused. Add `dhcp-option DNS <address>` (OpenVPN) or `DNS = <address>` (WireGuard) to the
-  profile and import it again.
+  such as your router, are refused. Set **Name servers** in the profile's settings (or
+  `vpnctl options NAME --dns ADDRESS`) and connect again.
+- **"uses the public IPv6 addresses ... as many networks do":** nothing is wrong. Only private addresses count as local, so
+  the machines of your network are not reached directly at their public addresses while connected.
 - **Names of local devices are not found in a full tunnel:** for the same reason. Use their addresses, or pause.
 - **Windows, full tunnel: devices are not discovered, and casting does not find them.** Multicast and broadcasts to
   `255.255.255.255` (as mDNS, SSDP, WSD, LLMNR and some Wake-on-LAN tools send them) are refused, also while Blocked;

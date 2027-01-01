@@ -29,7 +29,11 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - HTTP proxy for OpenVPN over TCP, from the profile's `http-proxy` or the setting, also one that asks for a user name and
   password (`vpnctl options NAME --proxy-sign-in`, or `auto` and the like in the profile). They are asked for when
   connecting and never read from a file; the log leaves out the header that carries them. Only Basic authentication was
-  tested. SOCKS proxies are not supported.
+  tested. SOCKS proxies are not supported. Through a proxy, Details and `vpnctl status` show the server by the name or
+  address that the proxy is asked for.
+- Where the local network stays reachable, the VPN's name servers, and a VPN subnet that is the same as the local
+  network, are still reached through the VPN, also on Linux without systemd-resolved. Tested on Linux with IPv4.
+- A full tunnel without a name server from the VPN says so and how to set one in the profile's settings.
 - WireGuard tries the next address of a server name that has several, when one does not answer.
 - On Linux without systemd-resolved, a split tunnel with name servers now warns that all name lookups go to them.
 - On Linux, a first connection that fails says when NetworkManager reports a sign-in page (captive portal). Nothing is

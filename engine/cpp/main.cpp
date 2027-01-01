@@ -21,7 +21,7 @@
 //           {"t":"event","name":..,"info":..,"error":bool,"fatal":bool}
 //           {"t":"protect","id":N,"ip":..}      wants ack before connecting
 //           {"t":"tun","id":N,"dev":..,"config":{..}}  wants ack before use
-//           {"t":"connected","endpoint":..,"proto":..}
+//           {"t":"connected","endpoint":..,"proto":..,"proxy":..}  proxy: its address
 //           {"t":"stats","rx":N,"tx":N}
 //           {"t":"exit","error":bool,"message":..}
 
@@ -79,8 +79,21 @@ class EngineClient : public platform::Client
             const api::ConnectionInfo info = connection_info();
             Json::Value m;
             m["t"] = "connected";
-            const bool v6 = info.serverIp.find(':') != std::string::npos;
-            m["endpoint"] = (v6 ? "[" + info.serverIp + "]" : info.serverIp) + ":" + info.serverPort;
+            const auto with_port = [&info](const std::string &host) {
+                const bool v6 = host.find(':') != std::string::npos;
+                return (v6 ? "[" + host + "]" : host) + ":" + info.serverPort;
+            };
+            // Through an HTTP proxy, the address is the proxy's. The server is
+            // only known by what the proxy was asked to connect to.
+            if (info.serverProto.find("-via-HTTP") != std::string::npos)
+            {
+                m["endpoint"] = with_port(info.serverHost);
+                m["proxy"] = info.serverIp;
+            }
+            else
+            {
+                m["endpoint"] = with_port(info.serverIp);
+            }
             m["proto"] = info.serverProto;
             emit(m);
             return;

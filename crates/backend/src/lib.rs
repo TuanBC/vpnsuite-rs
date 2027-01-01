@@ -68,7 +68,7 @@ pub enum BackendEvent {
         config: Box<TunnelConfig>,
     },
     Connected {
-        /// `address:port`
+        /// The server as `address:port`, or `name:port` through a proxy.
         endpoint: String,
         transport: String,
         /// Every server in use. Others lose their exception from the tunnel.

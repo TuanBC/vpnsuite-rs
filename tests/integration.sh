@@ -1341,6 +1341,7 @@ test_options() {
     check "through an HTTP proxy" ctl options legacy --proxy 198.51.100.13:3128
     check "  connects" connect legacy vpn vpn
     check "  by way of the proxy" grep -q "CONNECT 198.51.100.11:443" "$work/proxy.log"
+    check "  the server is shown, not the proxy" equal "$(ctl --json status | jq -r '.session.endpoint')" 198.51.100.11:443
     check "  traffic uses the tunnel" bash -c "[[ \$(ip netns exec ovl-client curl -s -m 2 http://203.0.113.80/) == 10.8.1.* ]]"
     check "  no leaks" ctl leak-check
     check "  others cannot use the way to the proxy" bash -c "
@@ -1457,9 +1458,21 @@ test_options() {
     ctl disconnect >/dev/null
     ip -n ovl-client addr del 10.8.0.50/24 dev eth0
 
+    # The same with the local network allowed. This system has no
+    # systemd-resolved, so nothing sends the lookups into the tunnel by itself.
+    ctl options full --reset >/dev/null
+    ip -n ovl-client addr add 10.8.0.50/24 dev eth0
+    check "local network allowed, the VPN's subnet on the local link too" connect full
+    check "  its name server answers" until_true 5 is lookup 10.8.0.1
+    check "  and is reached through the tunnel" bash -c "ip netns exec ovl-client ip route get 10.8.0.1 | grep -q vpnsuite0"
+    ctl disconnect >/dev/null
+    check "  disconnect restores the routes" bash -c "! ip -n ovl-client route show proto 157 | grep -q ."
+    ip -n ovl-client addr del 10.8.0.50/24 dev eth0
+
     # The VPN's name server has the router's address, then another local one.
-    local server names
+    local server names access
     for server in 10.80.1.1 10.80.1.53; do
+    for access in block allow; do
         ip -n ovl-inet addr add "$server/32" dev lo
         ip netns exec ovl-inet python3 -I "$root/tests/lab/helpers/dns.py" --bind "$server" \
             --pidfile "$work/names.pid" >"$work/names.log" 2>&1 &
@@ -1467,10 +1480,14 @@ test_options() {
         (cat "$lab_dir/profiles/full.ovpn"; echo 'pull-filter ignore "dhcp-option DNS"'
             echo "dhcp-option DNS $server") >"$work/lanns.ovpn"
         ctl import "$work/lanns.ovpn" >/dev/null
-        ctl options lanns --local-network block >/dev/null
-        check "a name server of the VPN at $server, in the local network, connects" connect lanns
+        ctl options lanns --local-network "$access" >/dev/null
+        check "a name server of the VPN at $server, in the local network ($access), connects" connect lanns
         check "  and answers through the tunnel" until_true 5 is lookup "$server"
-        check "  the rest of the local network stays closed" not lan_ping 10.80.1.50
+        if [[ $access == block ]]; then
+            check "  the rest of the local network stays closed" not lan_ping 10.80.1.50
+        else
+            check "  the rest of the local network stays reachable" lan_ping 10.80.1.50
+        fi
         "$lab" uplink eth0 down >/dev/null 2>&1
         check "  after a change of network, connected again" until_true 30 session_moved
         "$lab" uplink eth0 up >/dev/null 2>&1
@@ -1482,6 +1499,8 @@ test_options() {
         wait "$names" 2>/dev/null
         ip -n ovl-inet addr del "$server/32" dev lo
     done
+    done
+    ctl options full --local-network block >/dev/null
     check "  which can be undone" bash -c "ip netns exec ovl-client '$bin/vpnctl' options full --local-network allow &&
         ip netns exec ovl-client '$bin/vpnctl' options full | grep -q 'No settings'"
 

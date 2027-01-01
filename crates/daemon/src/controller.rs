@@ -1170,7 +1170,7 @@ impl<B: Backend> Controller<B> {
                 s.detail.clear();
                 s.details.endpoint = Some(printable(&endpoint));
                 s.details.transport = Some(printable(&transport));
-                self.log(Severity::Info, &format!("Connected to {endpoint}"));
+                self.log(Severity::Info, &format!("Connected to {}", printable(&endpoint)));
             }
             BackendEvent::Cipher { data, control } => {
                 s.details.data_cipher = data.or(s.details.data_cipher.take());
@@ -1510,7 +1510,13 @@ fn shown(nets: &[IpNet]) -> Vec<String> {
 fn intrusion(found: &Intrusion) -> String {
     let Intrusion { net, dev, claimed } = found;
     let dev = printable(dev);
-    if *claimed {
+    // Public addresses are what most IPv6 networks use: nothing to suspect there.
+    if *claimed && net.addr().is_ipv6() {
+        format!(
+            "The network on {dev} uses the public IPv6 addresses {net}, as many networks do. Only private addresses \
+             count as local, so these are not reached directly while connected"
+        )
+    } else if *claimed {
         format!("The network on {dev} claims the public addresses {net} as its own; they are not treated as local")
     } else {
         format!("A route to {net} through {dev} goes past the tunnel; the firewall refuses that traffic")
@@ -1548,8 +1554,8 @@ const LOCAL_LOOKUPS: &str = "The local network is blocked, as this profile's set
 
 /// A full tunnel refuses name lookups outside itself, so it needs a server inside.
 const NO_NAME_SERVER: &str = "The VPN sent no name server. Name servers on the local network are refused while \
-    connected, so names may not resolve. To choose one, add \"dhcp-option DNS <address>\" (OpenVPN) or \
-    \"DNS = <address>\" (WireGuard) to the profile.";
+    connected, so names may not resolve. To choose one, set Name servers in the profile's settings (or run \
+    \"vpnctl options NAME --dns ADDRESS\"), then connect again.";
 
 /// What a detailed log calls a command; `None` for those that clients repeat.
 /// Never formatted from the command itself: even a part of that would first copy
