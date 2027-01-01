@@ -66,7 +66,8 @@ Scripts and unattended use: [docs/HEADLESS.md](docs/HEADLESS.md).
 
 While paused your traffic is **not** protected. If the connection drops by itself, traffic is held back instead, until the
 VPN is back or you pause or disconnect. Connecting again from that state keeps traffic held until the new tunnel is up, and
-so does a timed pause that ends when the VPN is gone. Stopping the service or shutting down the computer removes the
+so does a timed pause that ends when the VPN is gone. Choosing another profile while connected or paused switches to it
+the same way. Stopping the service or shutting down the computer removes the
 protection.
 
 The Linux service needs `nftables`, which the package depends on. Without a working packet filter it does not connect.

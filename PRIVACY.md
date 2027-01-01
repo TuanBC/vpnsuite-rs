@@ -44,7 +44,9 @@ leave it.
 - Only the settings VPN Suite understands are kept. Comments, commands, and a user name or password written into the file
   are dropped. **Your original file stays where it was**; delete it yourself if you want.
 - The service never writes your password to disk. It hands it to the VPN engine, which may keep it in memory to
-  reconnect, unless the profile or server says `auth-nocache`. One-time codes are not stored.
+  reconnect, unless the profile or server says `auth-nocache`. While a connection that is to be retried (made on start, or
+  with `vpnctl connect --retry`) is not up yet, the service also keeps the sign-in in memory, to try again; so it does
+  while one profile takes over from another. One-time codes are not stored.
 - The box "Remember in the system keychain" is off by default. On Windows the entry is stored with "enterprise"
   persistence, so in a domain with roaming profiles Windows may copy it to other computers you sign in to.
 - `vpnctl` saves nothing, except the file that you ask `vpnctl diagnose` for and, after a crash, its crash record.

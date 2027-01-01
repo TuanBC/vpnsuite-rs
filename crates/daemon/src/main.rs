@@ -81,6 +81,10 @@ fn block_on_daemon(
             controller.log(Severity::Warning, &format!("Network changes are only polled for: {e:#}"));
         }
 
+        if let Err(e) = platform::watch_power(controller.waker()).await {
+            controller.log(Severity::Info, &format!("Waking from sleep is not reported: {e:#}"));
+        }
+
         let listener = listen()?;
         tokio::spawn(ipc::listen(listener, ipc::Hub { commands: tx.clone(), events }));
         tokio::spawn(async move {

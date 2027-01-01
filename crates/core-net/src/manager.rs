@@ -34,6 +34,10 @@ const MAX_INTRUSIONS: usize = 16;
 
 /// More than any real network pushes, and few enough to apply quickly.
 const MAX_ROUTES: usize = 1000;
+/// A tunnel has one address of each family; a WireGuard profile may list a few.
+const MAX_ADDRESSES: usize = 64;
+/// Name servers, search domains and split domains together.
+const MAX_DNS_ENTRIES: usize = 256;
 /// Servers that can be excepted from the tunnel at once: more than the peers a
 /// profile may name, and few enough that a flood of addresses opens little.
 const MAX_PINS: usize = 128;
@@ -390,13 +394,36 @@ impl<B: Backend> NetManager<B> {
         matches!(self.journal.entries.dns, Some(DnsBackup::ResolvConf { .. }))
     }
 
+    /// Whether `config` may be applied at all: it is for this program's own
+    /// interface, and no longer than any real server makes it. Part of it was
+    /// chosen by the server and passed on by a helper that may be lying.
+    pub fn accept(&self, config: &TunnelConfig) -> Result<()> {
+        if config.dev != self.dev {
+            bail!("the session names another network interface than {}", self.dev);
+        }
+        let asked = config.addresses.len() + config.routes.len() + config.excluded.len();
+        if asked > MAX_ROUTES {
+            bail!("the server sent {asked} routes; at most {MAX_ROUTES} are supported");
+        }
+        if config.addresses.len() > MAX_ADDRESSES || config.gateways.len() > MAX_ADDRESSES {
+            bail!("the server sent more than {MAX_ADDRESSES} addresses");
+        }
+        let dns = &config.dns;
+        if dns.servers.len() + dns.search.len() + dns.split_domains.len() > MAX_DNS_ENTRIES {
+            bail!("the server sent more than {MAX_DNS_ENTRIES} name servers and domains");
+        }
+        Ok(())
+    }
+
     /// Set addresses only, leaving traffic alone. For sessions that come up
     /// while paused.
     pub fn configure_interface(&mut self, config: &TunnelConfig) -> Result<()> {
+        self.accept(config)?;
         self.backend.configure_interface(config)
     }
 
     fn try_activate(&mut self, config: &TunnelConfig) -> Result<()> {
+        self.accept(config)?;
         self.backend.configure_interface(config).context("cannot configure the tunnel interface")?;
 
         let wanted = self.plan(config)?;

@@ -161,6 +161,12 @@ vpnctl resume
 vpnctl disconnect
 ```
 
+To change to another profile, choose it: in the app under **Switch to**, in the tray menu under **Connect to**, or with
+`vpnctl connect OTHER`. The old session ends and the new one starts without traffic going direct in between: from the moment
+you choose, traffic that uses the VPN is held, also if you were paused. If the new connection fails, you are **Blocked**.
+An attempt that had not protected anything yet is simply replaced. A server that wants a sign-in in the browser cannot
+be switched to this way, as its page cannot be reached while traffic is held: disconnect first.
+
 In the app you can tick **Remember in the system keychain** when signing in. It is off by default. The password is stored
 only once the server has accepted it. A one-time code is never remembered. A sign-in is also forgotten when the app sees its
 profile deleted; if a profile is deleted with `vpnctl` while the app is closed, its keychain entry stays.
@@ -188,6 +194,9 @@ connect again. This was tested with a stand-in for the web page, not with a real
 - **Paused:** your traffic is **not** protected. You stay signed in, so resuming needs no password. A timed pause resumes by
   itself; the longest is 24 hours. If the VPN ends during a timed pause, or cannot resume, you are **Blocked**. If it ends
   during a pause without a time, you stay on your normal network.
+- **After sleep:** the VPN connects again as soon as the computer wakes, and traffic for it waits meanwhile. While paused,
+  that happens when you resume. A server that asks for a new one-time code, or a profile with `auth-nocache`, cannot sign
+  in by itself, and you are **Blocked** until you connect again.
 - **Reconnecting:** the connection dropped and is being re-established. Traffic for the VPN waits; it does not go out
   another way.
 - **Blocked:** the VPN ended without you asking. Traffic that used it is refused, also while you connect again, until the
@@ -204,15 +213,17 @@ Stopping the service or shutting down the computer removes the VPN and its prote
 
 ### Tray, notifications and settings
 
-The tray menu connects (the last profile, another one, or again after a block), pauses, resumes, disconnects and quits.
+The tray menu connects (the last profile, another one, which switches to it, or again after a block), pauses, resumes, disconnects and quits.
 While blocked, its **Stop blocking (unprotected)** is the same as **Use the normal connection**.
 
-Notifications say when the connection is lost (with a button to connect again), when reconnecting takes long, when a timed
+Notifications say when the connection is lost (with a button to connect again), when it cannot be made and your traffic
+stays unprotected, when it ends during a pause without a time, when reconnecting takes long, when a timed
 pause is about to end or has ended, and every half hour while a pause without an end goes on. **Settings** turns them off.
 No notification button opens unprotected traffic.
 
 **Settings** also has the theme, **Start when I sign in** (not in the portable version) and **Connect the last profile on
-start**; both are off by default. The settings are kept in `~/.config/vpnsuite/gui.json` (Linux) or
+start**; both are off by default. A connection made on start is tried again, with longer waits, until it is up or you
+disconnect; a rejected password or a question ends that. It is not, if the app had to ask you for the sign-in first. The settings are kept in `~/.config/vpnsuite/gui.json` (Linux) or
 `%APPDATA%\VPN Suite\gui.json` (Windows). `vpn-gui --hidden` starts in the tray.
 
 Keyboard: Tab and Enter or Space reach the controls, Ctrl+1 to Ctrl+5 change the view, Ctrl+O imports, Ctrl+Q quits, and

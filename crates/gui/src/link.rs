@@ -23,8 +23,9 @@ const NAMES: u32 = 9;
 /// Requests from the UI.
 pub enum ToLink {
     Command(Command),
-    /// Connect with remembered credentials, or ask for them.
-    Connect(ProfileInfo),
+    /// Connect with remembered credentials, or ask for them. With `true`, as
+    /// on start, the service goes on trying if it cannot connect at once.
+    Connect(ProfileInfo, bool),
     /// Ask for the credentials even if some are remembered.
     SignInAs(ProfileInfo),
     /// The server asked and the session ended: ask the user, with what is
@@ -366,19 +367,19 @@ async fn session(
                             state.imports.insert(id, importing);
                         }
                     }
-                    ToLink::Connect(profile) if !profile.needs_credentials && !profile.needs_key_passphrase => {
+                    ToLink::Connect(profile, retry) if !profile.needs_credentials && !profile.needs_key_passphrase => {
                         state.pending = None; // of an attempt that was given up
                         let credentials = Credentials::default();
-                        client.send(Command::Connect { profile_id: profile.id, credentials }).await.map_err(lost)?;
+                        client.send(Command::Connect { profile_id: profile.id, credentials, retry }).await.map_err(lost)?;
                     }
-                    ToLink::Connect(profile) => {
+                    ToLink::Connect(profile, retry) => {
                         state.pending = None;
                         let (tx, deliver) = (tx.clone(), deliver.clone());
                         tokio::spawn(async move {
                             match keychain::load(&profile.id).await {
                                 // A one-time code has to be asked for every time.
                                 Ok(Some(credentials)) if profile.static_challenge.is_none() => {
-                                    let command = Command::Connect { profile_id: profile.id, credentials };
+                                    let command = Command::Connect { profile_id: profile.id, credentials, retry };
                                     let _ = tx.send(ToLink::Command(command));
                                 }
                                 known => {
@@ -400,7 +401,11 @@ async fn session(
                         deliver(ToUi::AskCredentials { profile, known, question: Some(question), saved: false });
                     }
                     ToLink::SignIn { profile, credentials, remember } => {
-                        let command = Command::Connect { profile_id: profile.id.clone(), credentials: credentials.clone() };
+                        let command = Command::Connect {
+                            profile_id: profile.id.clone(),
+                            credentials: credentials.clone(),
+                            retry: false,
+                        };
                         let request = client.send(command).await.map_err(lost)?;
                         if !remember {
                             let id = profile.id.clone();

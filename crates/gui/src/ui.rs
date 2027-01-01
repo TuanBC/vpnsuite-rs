@@ -226,13 +226,20 @@ impl Ui {
 
     fn reconnect(&self) {
         if let Some(profile) = self.profiles.iter().find(|p| Some(&p.id) == self.status.profile_id.as_ref()) {
-            self.request(ToLink::Connect(profile.clone()));
+            self.request(ToLink::Connect(profile.clone(), false));
         }
     }
 
     fn connect(&self, id: &str) {
         if let Some(profile) = self.profiles.iter().find(|p| p.id == id) {
-            self.request(ToLink::Connect(profile.clone()));
+            self.request(ToLink::Connect(profile.clone(), false));
+        }
+    }
+
+    /// Nobody may be watching, and the network may not be there yet.
+    fn connect_on_launch(&self, id: &str) {
+        if let Some(profile) = self.profiles.iter().find(|p| p.id == id) {
+            self.request(ToLink::Connect(profile.clone(), true));
         }
     }
 
@@ -305,7 +312,7 @@ impl Ui {
                     && self.status.state == State::Disconnected
                     && let Some(id) = &self.settings.last_profile
                 {
-                    self.connect(id);
+                    self.connect_on_launch(id);
                 }
             }
             ToUi::Unavailable { title, message } => {
@@ -456,6 +463,7 @@ impl Ui {
             State::Blocked => Phase::Blocked,
         });
         state.set_detail(status.detail.as_str().into());
+        state.set_session_profile(session_profile(&status).unwrap_or_default().into());
         state.set_pause_timed(status.pause_remaining_secs.is_some());
         // Its dialog may have been closed; the session still waits.
         state.set_question_waiting(
@@ -544,7 +552,8 @@ impl Ui {
         tray.set_disconnect_label(menu.disconnect_label.into());
         tray.set_connect_label(menu.connect_label.into());
         tray.set_can_connect(menu.can_connect);
-        let profiles = self.profiles.iter().enumerate();
+        let current = session_profile(&self.status);
+        let profiles = self.profiles.iter().enumerate().filter(|(_, p)| Some(p.id.as_str()) != current);
         let profiles = profiles.map(|(i, p)| TrayProfile { index: i as i32, name: p.name.as_str().into() });
         tray.set_profiles(ModelRc::new(VecModel::from_iter(profiles)));
     }
@@ -695,7 +704,7 @@ pub fn wire(window: &AppWindow) {
     state.on_connect(|p| {
         with_ui(|ui| {
             if let Some(profile) = ui.profiles.iter().find(|x| x.id == p.id.as_str()) {
-                ui.request(ToLink::Connect(profile.clone()));
+                ui.request(ToLink::Connect(profile.clone(), false));
             }
         });
     });
@@ -717,7 +726,7 @@ pub fn wire(window: &AppWindow) {
                 };
                 if ui.asking == Asking::Again {
                     // The password was not asked for, so the keychain stays as it is.
-                    ui.send(Command::Connect { profile_id: profile.id.clone(), credentials });
+                    ui.send(Command::Connect { profile_id: profile.id.clone(), credentials, retry: false });
                 } else {
                     let remember = state.get_remember();
                     ui.request(ToLink::SignIn { profile: profile.clone(), credentials, remember });
@@ -860,7 +869,7 @@ fn tray() -> Option<AppTray> {
     tray.on_connect(|index| {
         act(|ui| {
             if let Some(profile) = usize::try_from(index).ok().and_then(|i| ui.profiles.get(i)) {
-                ui.request(ToLink::Connect(profile.clone()));
+                ui.request(ToLink::Connect(profile.clone(), false));
             }
         });
     });
@@ -895,8 +904,15 @@ fn tray_menu(status: &Status, profiles: &[ProfileInfo], last: Option<&str>) -> T
         can_disconnect: !matches!(state, State::Disconnected | State::Disconnecting),
         disconnect_label: if state == State::Blocked { "Stop blocking (unprotected)" } else { "Disconnect" },
         connect_label,
-        can_connect: matches!(state, State::Disconnected | State::Blocked),
+        // With a session, choosing another profile switches to it.
+        can_connect: state != State::Disconnecting,
     }
+}
+
+/// The profile of the session that runs now. Choosing it again does nothing.
+fn session_profile(status: &Status) -> Option<&str> {
+    let running = !matches!(status.state, State::Disconnected | State::Blocked);
+    status.profile_id.as_deref().filter(|_| running)
 }
 
 /// What someone can do about an error, where there is something to say.

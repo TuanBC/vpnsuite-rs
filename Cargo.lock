@@ -5792,6 +5792,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "futures-util",
  "rustix 1.1.7",
  "serde",
  "serde_json",
@@ -5804,6 +5805,7 @@ dependencies = [
  "vpnsuite-protocol",
  "windows-service",
  "windows-sys 0.61.2",
+ "zbus",
  "zeroize",
 ]
 

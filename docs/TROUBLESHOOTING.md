@@ -124,6 +124,8 @@ The journal contains the addresses of VPN servers and your DNS settings. Remove 
   in with "Remember" ticked.
 - **"This VPN uses outdated encryption"**: the server offers only ciphers such as Blowfish or 3DES. Its administrator must
   update it.
+- **Blocked after choosing another profile:** a switch that fails stays blocked and names the new profile. **Connect
+  again** tries it once more; **Use the normal connection** opens traffic.
 - **"... which cannot work while traffic is blocked"**: the server wants a sign-in in the browser, and the browser
   cannot reach its page while the VPN holds traffic. Disconnect, then connect again.
 - **"... a page whose address is not a plain web address"**: the server sent something other than an `http` or `https`

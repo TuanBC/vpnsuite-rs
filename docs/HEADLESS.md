@@ -25,11 +25,19 @@ a terminal, `vpnctl` says what is missing and does not connect.
 as JSON and an error goes to standard error as `{"error": "..."}`, after a line `{"warning": "..."}` if the service is of
 a version that does not fit. A wrong command line is reported as ordinary text.
 
+## Trying again
+
+`vpnctl connect office --retry` does not give up when the server cannot be reached: the service tries again, with longer
+waits, until it is connected or until `vpnctl disconnect`. It stops at a rejected sign-in and at anything that needs a
+person (a one-time code, a question, a web page). The service keeps the password in memory, not on disk, while it tries.
+Restarting the service ends the attempts.
+
 ## When a connection ends
 
 If a connection ends by itself, traffic stays blocked. `vpnctl reconnect` connects the same profile again, and
-`vpnctl connect OTHER` changes to another one; both keep traffic blocked until the new connection is up. While a
-connection is still up there is no such switch: `vpnctl disconnect` first, which allows normal traffic in between.
+`vpnctl connect OTHER` changes to another one; both keep traffic blocked until the new connection is up. `vpnctl connect
+OTHER` does the same while a connection is up or paused: it ends that one, and if the new one fails, traffic stays
+blocked.
 
 ## Connecting when the computer starts
 
@@ -45,7 +53,7 @@ echo VPN_USERNAME=alice | sudo tee /etc/vpnsuite-secrets/office.env
 zcat -f /usr/share/doc/vpnsuite/examples/vpnsuite-connect@.service* |
     sudo tee /etc/systemd/system/vpnsuite-connect@.service >/dev/null
 sudo systemctl daemon-reload
-sudo systemctl enable --now vpnsuite-connect@office
+sudo systemctl enable --now --no-block vpnsuite-connect@office
 ```
 
 The name after `@` is the profile's name, as it is (`vpnsuite-connect@office-berlin`). For a name that a unit cannot carry,
@@ -55,8 +63,11 @@ Know what this does and does not do:
 
 - The password is stored on the computer. Anybody who is root, or can read the disk without encryption, can read it.
   `systemd-creds encrypt` with `LoadCredentialEncrypted=` binds it to the computer.
-- It connects once. It does not try again if that fails, and **nothing is blocked before the tunnel is up**: programs that
-  start earlier use the normal network. This is not a kill switch.
+- It connects with `--retry`: while it cannot connect, for example because the network or the server is not there yet,
+  the service tries again after 2, 4, 8 and then at most 60 seconds, and the unit stays `activating`. `sudo vpnctl
+  disconnect` ends that; `systemctl stop` of the unit alone does not. A rejected password is not tried again.
+- **Nothing is blocked before the tunnel is up**: programs that start earlier, or while it is trying, use the normal
+  network. This is not a kill switch.
 - One-time codes cannot come from a file.
 
 ## Shell completion and manual pages

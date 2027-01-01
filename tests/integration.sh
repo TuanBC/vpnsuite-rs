@@ -194,7 +194,8 @@ test_basics() {
     check "  no leaks" ctl leak-check
     check "  data cipher is reported" equal "$(ctl --json status | jq -r .session.data_cipher)" AES-256-GCM
     check "  the engine runs without privileges" unprivileged ovpn3-engine
-    check "a second connect is refused" bash -c "! echo x | ip netns exec ovl-client '$bin/vpnctl' connect split -u test --password-stdin 2>/dev/null"
+    check "a second connect of the same profile is refused" bash -c "! echo x | ip netns exec ovl-client '$bin/vpnctl' connect full -u test --password-stdin 2>/dev/null"
+    check "  which stays up" in_tunnel
     ctl disconnect >/dev/null
 
     # As a script or a service does it: no terminal, everything on standard input.
@@ -402,8 +403,75 @@ crash_engine() {
     until_true 5 is state blocked
 }
 
+# Record what a web request gets until unwatch_direct, which fails if a single
+# one came over the normal network, or if nothing was recorded at all.
+watch_direct() {
+    : >"$work/seen"
+    (while :; do
+        echo "got $(web)" >>"$work/seen"
+        sleep 0.02
+    done) &
+    watcher=$!
+}
+unwatch_direct() {
+    until_true 5 test -s "$work/seen" # a request may hang for as long as curl waits
+    kill "$watcher"
+    wait "$watcher" 2>/dev/null
+    grep -q got "$work/seen" && ! grep -F "got 10.80." "$work/seen"
+}
+
+waiting_to_retry() { [[ "$(ctl --json status | jq -r '"\(.state) \(.detail)"')" == "connecting Waiting to try again" ]]; }
+
+# A connect that is to be retried goes on by itself, until told to stop.
+retrying() {
+    "$lab" stop-server full >/dev/null 2>&1
+    ctl connect full --retry -u test --password-stdin --no-wait <<<test >/dev/null
+    pkill -KILL -x ovpn3-engine # the attempt fails
+    check "a failed attempt is to be tried again" until_true 5 waiting_to_retry
+    check "  with traffic direct meanwhile, as before it" equal "$(web)" 10.80.1.2
+    "$lab" start-server full >/dev/null 2>&1
+    check "  and connects when the server is there" until_true 90 is state connected
+    check "  through the tunnel" in_tunnel
+    ctl disconnect >/dev/null
+    "$lab" stop-server full >/dev/null 2>&1
+    ctl connect full --retry -u test --password-stdin --no-wait <<<test >/dev/null
+    pkill -KILL -x ovpn3-engine
+    until_true 5 waiting_to_retry
+    check "disconnect ends the retrying" ctl disconnect
+    sleep 5
+    check "  for good" equal "$(state)" disconnected
+    check "  leaving no engine" no_engine
+    check "  and nothing changed" clean
+    "$lab" start-server full >/dev/null 2>&1
+}
+
+# Another profile takes over without traffic ever going direct.
+switching() {
+    connect full
+    watch_direct
+    check "switching to another profile" connect split
+    check "  its networks use the tunnel" bash -c "[[ '$(web)' == 10.8.2.* ]]"
+    check "  and back" connect full
+    check "    through the tunnel" in_tunnel
+    check "  with nothing sent directly meanwhile" unwatch_direct
+    ctl pause >/dev/null
+    check "while paused, traffic is direct" equal "$(web)" 10.80.1.2
+    ctl connect split -u test --password-stdin --no-wait <<<test >/dev/null
+    watch_direct
+    check "  switching ends the pause" until_true 20 is state connected
+    check "  with nothing sent directly from the command on" unwatch_direct
+    watch_direct
+    check "a switch with a wrong password fails" bash -c "! echo wrong | ip netns exec ovl-client '$bin/vpnctl' connect full -u test --password-stdin 2>/dev/null"
+    check "  and ends blocked" equal "$(state)" blocked
+    check "  with nothing sent directly" unwatch_direct
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+}
+
 # Only Pause and Disconnect may open direct traffic: not connecting again.
 test_blocked() {
+    retrying
+    switching
     connect full
     check "a crashed engine blocks" crash_engine
     check "  a reconnect with a wrong password is rejected" \
@@ -976,6 +1044,15 @@ test_wireguard() {
     ctl disconnect >/dev/null
     check "  and cleans up" clean
 
+    sed "s|^Endpoint = .*|Endpoint = nowhere.invalid:51820|" "$lab_dir/profiles/wg.conf" >"$work/unnamed.conf"
+    ctl import "$work/unnamed.conf" >/dev/null 2>&1
+    ctl connect unnamed --retry --no-wait >/dev/null
+    check "a server name that cannot be looked up is tried again" until_true 15 waiting_to_retry
+    check "  and said" bash -c "ip netns exec ovl-client '$bin/vpnctl' status | grep -q 'cannot be found'"
+    ctl disconnect >/dev/null
+    check "  until disconnect" equal "$(state)" disconnected
+    check "  leaving nothing" clean
+
     start=$(now_ms)
     check "connects" ctl connect wg
     took=$(($(now_ms) - start))
@@ -1055,7 +1132,15 @@ test_wireguard() {
     wg_crash
     check "another profile connects from blocked" ctl connect chatty
     check "  through the tunnel" wg_web
+    watch_direct
+    check "switching profiles while connected" ctl connect wg
+    check "  through the tunnel" wg_web
+    check "  with nothing sent directly" unwatch_direct
+    ctl pause --dormant >/dev/null
+    check "switching from a silent pause" ctl connect chatty
+    check "  through the tunnel" wg_web
     ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
 
     # A server known by name, that moves while the tunnel is up. Only past the
     # tunnel can its new address be learned.

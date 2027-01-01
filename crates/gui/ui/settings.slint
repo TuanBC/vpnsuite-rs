@@ -52,7 +52,7 @@ export component SettingsView inherits VerticalLayout {
                         checked <=> AppState.notifications;
                         toggled => { AppState.settings-changed(); }
                     }
-                    Hint { text: "When the connection is lost or comes back, and about pauses."; }
+                    Hint { text: "When the VPN cannot connect, is lost or comes back, and about pauses."; }
                     Switch {
                         text: "Stay in the tray when closed";
                         enabled: AppState.tray-available;

@@ -82,7 +82,7 @@ fn states_are_shown_and_announced() {
 
     // The button of the notification connects again, and only while blocked.
     update(ToUi::Answered(Answer::Act(Action::ConnectAgain)));
-    assert!(matches!(sent(&mut rx)[..], [ToLink::Connect(_)]));
+    assert!(matches!(sent(&mut rx)[..], [ToLink::Connect(_, false)]));
     update(ToUi::Answered(Answer::Act(Action::Resume)));
     assert!(sent(&mut rx).is_empty());
 }
@@ -193,9 +193,23 @@ fn the_last_profile_is_connected_on_start_only_once_and_only_when_asked() {
         for _ in 0..2 {
             snapshot(vec![profile("a", "work", false)], Status { state, ..Default::default() });
         }
-        let found = sent(&mut rx).iter().filter(|r| matches!(r, ToLink::Connect(_))).count();
+        let found = sent(&mut rx).iter().filter(|r| matches!(r, ToLink::Connect(_, true))).count();
         assert_eq!(found, connects, "{wanted} {state:?}");
     }
+}
+
+#[test]
+fn another_profile_can_be_chosen_while_connected() {
+    let (window, mut rx) = lab(Settings::default());
+    // Tall enough for all of it: what is scrolled out of sight is not found.
+    window.window().set_size(slint::LogicalSize::new(400., 2000.));
+    let profiles = vec![profile("a", "work", false), profile("b", "home", false)];
+    snapshot(profiles, status(State::Connected, "a"));
+    settle();
+    assert!(labelled(&window, "Connect to home"), "the other one is offered");
+    assert!(!labelled(&window, "Connect to work"), "not the one in use");
+    window.global::<AppState>().invoke_connect(row(&profile("b", "home", false)));
+    assert!(sent(&mut rx).iter().any(|r| matches!(r, ToLink::Connect(p, false) if p.id == "b")));
 }
 
 #[test]
@@ -254,7 +268,9 @@ fn the_tray_menu_fits_the_state() {
     assert_eq!(blocked.connect_label, "Connect again");
     assert_eq!(blocked.disconnect_label, "Stop blocking (unprotected)");
     let up = menu(State::Connected, None);
-    assert!(up.can_pause && !up.can_connect && !up.can_extend && up.connect_label.is_empty());
+    // Another profile can be chosen, which switches to it.
+    assert!(up.can_pause && up.can_connect && !up.can_extend && up.connect_label.is_empty());
+    assert!(!menu(State::Disconnecting, None).can_connect);
     assert!(menu(State::Paused, Some(9)).can_extend && !menu(State::Paused, None).can_extend);
     assert_eq!(tray_menu(&Status::default(), &profiles, Some("gone")).connect_label, "");
 }

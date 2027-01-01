@@ -19,6 +19,7 @@ normal network.
 | Paused | Normal network | Normal | Normal | `pause`, `filter`, `ipv6`, `wireguard` |
 | Disconnecting | As before, until the engine has ended | As before | As before | only the result is checked |
 | Blocked | Refused | See below | Full tunnel: refused. Split tunnel: untouched | `network`, `crash`, `blocked`, `filter`, `attacks` |
+| Switching to another profile, from connected or paused | **Held** from the command on, until the new tunnel is up; Blocked if it does not come up | As while Blocked | As while Blocked | `blocked` |
 | Connecting again from Blocked | **Still refused** until the new tunnel is up | As while Blocked; the service itself looks up the server, see below | As while Blocked | `blocked`, `wireguard` |
 | Service stopped, or the computer shut down | **Normal network** | Restored | Normal | `crash` |
 | Service killed while Blocked | Still refused, until the service is back and restores the normal network | See below | As while Blocked | `crash` |
@@ -39,7 +40,11 @@ Details that matter:
 
 - **Blocked** happens when a session that had protected traffic ends without the user asking. So does a session that ends
   during a timed pause, a pause that cannot resume, and a new attempt from Blocked that fails. A first connection that fails
-  before it is up, and a session that ends during an open-ended pause, end Disconnected.
+  before it is up, and a session that ends during an open-ended pause, end Disconnected. A connection that is to be
+  retried uses the normal network between its attempts, unless traffic was held before it.
+- **What a helper reports** about a tunnel is not trusted: one for another interface than the service's own, or with more
+  routes, addresses or DNS entries than are supported, changes no interface, route or DNS setting (unit tests with a
+  session that lies).
 - **Connecting again** from Blocked keeps the traffic refused. Only the VPN's own programs may reach the new server.
   Because lookups lead nowhere, the service reads the hosts file and then asks the name servers that were in use before the
   VPN, past the tunnel, without encryption. An answer only decides which address the VPN programs may contact.
@@ -47,6 +52,9 @@ Details that matter:
   computer, so they fail. In a split tunnel lookups are left alone: whether they work depends on whether the servers still
   configured can be reached. With systemd-resolved the VPN's settings belong to the tunnel interface and go away with it, so
   your usual DNS servers are asked again. The split-tunnel case is not tested.
+- **Sleep and wake.** Routes and the packet filter stay while the computer sleeps. On waking (logind's
+  `PrepareForSleep`, Windows power notifications) a connected session contacts the server again with them in place; during
+  a pause that waits for its end. Tested with unit tests and a private message bus, not by suspending a computer.
 - **Upgrading the Linux package** does not restart a service that is protecting traffic, also one of a version without
   the packet filter, which is told by its status (`blocked` in `tests/integration.sh`, and `tests/package.sh` in a virtual
   machine).

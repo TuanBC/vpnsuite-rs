@@ -55,6 +55,13 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - Opening a profile while the app runs imports it there, several at once. On Windows the installer adds VPN Suite to
   "Open with" for `.ovpn` and `.conf`, and can start the app and put a shortcut on the desktop.
 - A saved password is stored only after the server has accepted it.
+- Choosing another profile while connected or paused switches to it (app, tray and `vpnctl connect`), holding
+  traffic in between; a switch that fails ends Blocked.
+- The connection that the app makes on start with a saved sign-in or none, and `vpnctl connect --retry` (used by the example systemd unit), are tried
+  again with longer waits until they are up or you disconnect.
+- A notification when the VPN cannot connect and traffic stays unprotected, and when it ends during a pause without a
+  time.
+- After sleep, the VPN contacts its server again at once, with traffic held until it is back.
 - `vpnctl rename` gives a profile another name.
 - `vpnctl logs` gives the date and the offset from UTC (ISO 8601, local time), `vpnctl status` gives lengths of time in
   words and says that traffic is unprotected while paused, and a service that cannot be reached is answered with what to
@@ -71,6 +78,8 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 
 ### Security
 
+- The service refuses a tunnel setup from the OpenVPN engine or WireGuard session that names another network interface
+  than the VPN's own, and applies its limits on routes, addresses and DNS entries before it touches the interface.
 - Profiles are parsed and rebuilt from an allowlist, and commands in them are never run.
 - The part that talks to OpenVPN servers, and user-space WireGuard, run without privileges on Linux. In the installed
   Windows version it has almost no rights.

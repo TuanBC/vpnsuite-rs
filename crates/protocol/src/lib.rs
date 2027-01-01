@@ -153,6 +153,12 @@ pub enum Command {
     Connect {
         profile_id: String,
         credentials: Credentials,
+        /// Should the attempt fail before it is ever connected, try again, with
+        /// longer waits, until it is or until [`Command::Disconnect`] or
+        /// [`Command::Cancel`]. Not after a rejected sign-in, and not where
+        /// signing in needs a person: a one-time code, a question, a web page.
+        #[serde(default)]
+        retry: bool,
     },
     Disconnect,
     /// Give up a connection that is still being set up, such as when its
@@ -257,6 +263,9 @@ pub struct Status {
     pub last_error: Option<String>,
     /// The last failure was a rejected username, password or passphrase.
     pub auth_failed: bool,
+    /// Traffic that the VPN takes is refused, with no tunnel to carry it.
+    #[serde(default)]
+    pub held: bool,
     /// The server waits for an answer. Disconnected or blocked, it takes a new
     /// [`Command::Connect`]; otherwise [`Command::Respond`].
     #[serde(default)]
@@ -434,6 +443,7 @@ mod tests {
             Command::Status,
             Command::Pause { duration_secs: Some(60), dormant: false },
             Command::Connect {
+                retry: false,
                 profile_id: "x".into(),
                 credentials: Credentials {
                     username: "u".into(),
