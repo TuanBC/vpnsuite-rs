@@ -100,6 +100,45 @@ check "  a failed check, too" did "edit comment " 7 failure "- b is behind"
 check "  also when it failed before" did "edit comment " 7 failure "- b is behind"
 check "  and when all is well, the issue closes" did "close " 7 success ""
 
+# The step of release.yml that asks whether the CI passed, as it is there, with a
+# stand-in for gh that answers from files.
+awk '/- name: The CI must have passed for this commit/ { step = 1; next }
+     step && /^        run: \|$/ { run = 1; next }
+     run && /^      [-#]/ { exit }
+     run { print substr($0, 11) }' "$root/.github/workflows/release.yml" >"$work/passed.sh"
+mkdir "$work/ci"
+cat >"$work/ci/gh" <<'GH'
+#!/usr/bin/env bash
+# gh api PATH --jq FILTER
+case "$2" in
+    */workflows/ci.yml/runs\?head_sha=abc\&event=push\&branch=main\&*) file=runs ;;
+    */actions/runs/*/jobs\?*) file="${2%/jobs*}" file="${file##*/}" ;;
+    *) exit 1 ;;
+esac
+jq -r "$4" "$(dirname -- "$0")/$file.json"
+GH
+chmod +x "$work/ci/gh"
+asks_ci() { [[ -s "$work/passed.sh" ]] && PATH="$work/ci:$PATH" GH_REPO=o/r GITHUB_SHA=abc bash -e "$work/passed.sh"; }
+ci_result() { # [CONCLUSION-OF-EACH-RUN...]: whether the step lets the commit be published
+    local conclusion id=0 ids=()
+    for conclusion; do
+        id=$((id + 1))
+        ids+=("{\"id\":$id}")
+        echo "{\"jobs\":[{\"name\":\"Coverage\",\"conclusion\":\"success\"},{\"name\":\"CI passed\",\"conclusion\":\"$conclusion\"}]}" \
+            >"$work/ci/$id.json"
+    done
+    (IFS=,; echo "{\"workflow_runs\":[${ids[*]}]}" >"$work/ci/runs.json")
+    asks_ci
+}
+refused_by_ci() { ! ci_result "$@"; }
+check "a release of a commit that the CI passed goes on" ci_result success
+check "  also if another run of it failed" ci_result failure success
+check "  but not if the CI failed" refused_by_ci failure
+check "  or has not finished" refused_by_ci null
+check "  or never ran" refused_by_ci
+rm "$work/ci/runs.json"
+check "  or cannot be asked" fails asks_ci
+
 # The ruleset requires one job of ci.yml: it has to need all the others.
 gate_needs_all() {
     local jobs needed
@@ -168,6 +207,17 @@ publishing_needs_the_package() { # WORKFLOW
 check "the Windows end-to-end test is part of the package" e2e_is_part_of_the_package
 check "  which a release needs before it publishes" publishing_needs_the_package release.yml
 check "  and a nightly, too" publishing_needs_the_package nightly.yml
+release_is_gated() {
+    local job
+    job="$(job_of release.yml publish)"
+    grep -qx '    environment: release' <<<"$job" &&
+        # The question comes before anything is published, and its step has no condition.
+        awk '/- name: The CI must have passed for this commit/ { asked = NR }
+             /gh release create/ { published = NR }
+             /^ *(- )?(if|continue-on-error):/ { skippable = 1 }
+             END { exit !asked || !published || asked > published || skippable }' <<<"$job"
+}
+check "a release waits in its environment and asks for the CI first" release_is_gated
 
 # A name made without all the versions would let an engine be reused that other tools built.
 mkdir "$work/tools"

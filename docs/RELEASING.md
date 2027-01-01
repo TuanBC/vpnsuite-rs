@@ -6,7 +6,7 @@
 | Tag | `nightly-20270131-abc1234`, a new one each time; the newest 7 stay | `v1.2.3`, for good |
 | Package version | `0.1.0~nightly20270131.abc1234` | `0.1.0` |
 | GitHub shows it as | Pre-release | Latest. `v1.2.3-rc.1` is a pre-release |
-| Checks | The same | Tests, all security checks and a scan of what the files contain; the tag must also match `Cargo.toml` and be on `main` |
+| Checks | The same | Tests, all security checks and a scan of what the files contain; the tag must also match `Cargo.toml` and be on `main`, and `CI passed` must have succeeded for that commit |
 | Notes | A fixed text | The version's part of `CHANGELOG.md`, and how to install |
 
 Both contain:
@@ -46,8 +46,10 @@ Push the branch, open a pull request and merge it. Then, on the updated `main`:
 scripts/release.sh tag
 ```
 
-The rest is automatic. If a check fails, nothing is published: fix it on `main` and release the next number. Do not move a
-tag that people may have used.
+The workflow builds and tests, then waits for approval in the `release` environment, and publishes only if `CI passed`
+succeeded on `main` for the tagged commit. If the CI was still running then, use **Re-run failed jobs** once it has
+passed. A later push to `main` cancels the CI of an earlier commit: run that again first. If a check fails, nothing is
+published: fix it on `main` and release the next number. Do not move a tag that people may have used.
 
 Choose the number by what changes for users: `0.1.1` for fixes, `0.2.0` for new features or changed behaviour.
 
@@ -172,6 +174,9 @@ nightlies.
 3. **Settings → Advanced Security:** turn on **Private vulnerability reporting** (the way that
    [SECURITY.md](../SECURITY.md) names), **Secret scanning** with **Push protection**, and **Dependabot alerts**, to hear of
    vulnerable crates between the weekly runs. Then check with a second account that it can file a report.
-4. **Your account → Settings → Password and authentication:** two-factor authentication with a hardware security key.
+4. **Settings → Environments → New environment**, named `release`: add yourself as **Required reviewer** (leave
+   "Prevent self-review" off while there is one maintainer), and under **Deployment branches and tags** allow only tags
+   matching `v*`. GitHub creates a missing environment by itself, **without** any protection.
+5. **Your account → Settings → Password and authentication:** two-factor authentication with a hardware security key.
 
 Not done yet: an APT repository, so that installed copies update by themselves, and a signing key for it.
