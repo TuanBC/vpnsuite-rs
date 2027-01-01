@@ -169,7 +169,9 @@ nightlies.
    - `protect-review.json`: changes to `.github/`, `engine/`, `packaging/` and `scripts/` need the review of their owner
      in `.github/CODEOWNERS`. It is imported **disabled**. Enable it only once a second person with write access is named
      there: nobody can approve their own pull request, so with one maintainer it would block every merge.
-3. **Settings → Advanced Security → Dependabot alerts**, to hear of vulnerable crates between the weekly runs.
+3. **Settings → Advanced Security:** turn on **Private vulnerability reporting** (the way that
+   [SECURITY.md](../SECURITY.md) names), **Secret scanning** with **Push protection**, and **Dependabot alerts**, to hear of
+   vulnerable crates between the weekly runs. Then check with a second account that it can file a report.
 4. **Your account → Settings → Password and authentication:** two-factor authentication with a hardware security key.
 
 Not done yet: an APT repository, so that installed copies update by themselves, and a signing key for it.

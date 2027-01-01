@@ -2,11 +2,47 @@
 
 ## Reporting a vulnerability
 
-Please do not open a public issue. Contact the maintainer privately through the address on their GitHub profile, with the
-version, what an attacker could do, and how to reproduce it. If the repository is public, use **Security → Report a
-vulnerability** instead.
+**Do not open a public issue, pull request or discussion.** Report privately on GitHub: the repository's **Security** tab
+→ **Report a vulnerability**. If that button is not there, write to the maintainer through the address on their GitHub
+profile, without details, and ask for a private way to send them.
 
-Only the latest version gets fixes.
+Say which version and system, what an attacker needs and can do, and how to reproduce it. Do not send real profiles, keys
+or passwords: make test ones. Please test only on computers and VPN servers that are yours.
+
+## Supported versions
+
+| Version | Security fixes |
+| :--- | :--- |
+| The newest release | Yes |
+| The newest nightly build | Yes, in the next nightly build |
+| Anything older | No: update first |
+
+There is no stable release yet. Nothing updates itself: watch the repository's releases and advisories.
+
+## Response targets
+
+One person maintains this project in their own time. These are the targets, not a guarantee.
+
+| Step | Target, from the report |
+| :--- | :--- |
+| Answer that it arrived | 7 days |
+| First assessment: confirmed or not, and how severe | 14 days |
+| Fix for critical or high: code from elsewhere runs as root or administrator, or protected traffic or a secret gets out | 30 days |
+| Fix for medium: the same, but it takes an unusual setup or access that the attacker should not easily have | 90 days |
+| Fix for low: hardening and everything else | The next release |
+
+If a target will be missed, the reporter is told. Please keep the report private until the fix is published, or for
+90 days, and agree with us on another date if one is needed.
+
+## How an advisory is handled
+
+1. The report is kept in a draft GitHub security advisory, which only the maintainer and invited people can read.
+2. The fix is prepared privately, with a test, in the advisory's temporary private fork or locally. GitHub runs no
+   workflows there, so `scripts/ci.sh` is run by hand.
+3. The fix is merged and released, noted under **Security** in `CHANGELOG.md`, without details that help an attack before
+   people could update.
+4. The advisory is published with the affected and fixed versions, the severity, ways around it and, if the reporter
+   wants, their name. For a released version, a CVE identifier is requested through GitHub.
 
 ## What is protected, and how
 
