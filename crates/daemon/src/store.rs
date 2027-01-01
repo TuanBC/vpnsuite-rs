@@ -344,12 +344,16 @@ mod tests {
     const FORMAT_1: &str = include_str!("../testdata/format-1/profile.json");
     const ID: &str = "0123456789abcdef";
 
+    /// The directory is made by the store itself: on Windows it refuses one that
+    /// an ordinary user created.
     fn store_with(files: &[(&str, &str)]) -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
+        let profiles = dir.path().join("profiles");
+        Store::open(profiles.clone()).unwrap();
         for (id, content) in files {
-            std::fs::write(dir.path().join(format!("{id}.json")), content).unwrap();
+            std::fs::write(profiles.join(format!("{id}.json")), content).unwrap();
         }
-        let store = Store::open(dir.path().to_owned()).unwrap();
+        let store = Store::open(profiles).unwrap();
         (dir, store)
     }
 
@@ -361,7 +365,7 @@ mod tests {
             assert_eq!((info.name.as_str(), info.server.as_str()), ("work", "vpn.example.com:443"), "{format}");
             assert_eq!((info.options.mtu, info.options.tls13, info.unreadable), (Some(1400), true, None));
             store.rename(ID, "home").unwrap();
-            let written = std::fs::read_to_string(dir.path().join(format!("{ID}.json"))).unwrap();
+            let written = std::fs::read_to_string(dir.path().join("profiles").join(format!("{ID}.json"))).unwrap();
             let written: serde_json::Value = serde_json::from_str(&written).unwrap();
             let before: serde_json::Value = serde_json::from_str(text).unwrap();
             assert_eq!((&written["version"], &written["name"]), (&FORMAT.into(), &"home".into()));
@@ -381,7 +385,7 @@ mod tests {
         }
         let (dir, mut store) = store_with(&[]);
         let (p, _) = store.import("a", "client\nremote h\n").unwrap();
-        let written = std::fs::read(dir.path().join(format!("{}.json", p.id))).unwrap();
+        let written = std::fs::read(dir.path().join("profiles").join(format!("{}.json", p.id))).unwrap();
         let before: Before = serde_json::from_slice(&written).unwrap();
         assert_eq!((before.name.as_str(), before.options), ("a", ProfileOptions::default()));
         assert!(OpenVpnProfile::parse(&before.config).is_ok());
@@ -398,7 +402,8 @@ mod tests {
             ("3333333333333333", unparsable),
         ];
         let (dir, mut store) = store_with(&files);
-        let on_disk = |id: &str| std::fs::read_to_string(dir.path().join(format!("{id}.json"))).unwrap();
+        let on_disk =
+            |id: &str| std::fs::read_to_string(dir.path().join("profiles").join(format!("{id}.json"))).unwrap();
         let list = store.list();
         let seen: Vec<(&str, &str)> =
             list.iter().map(|p| (p.name.as_str(), p.unreadable.as_deref().unwrap())).collect();
