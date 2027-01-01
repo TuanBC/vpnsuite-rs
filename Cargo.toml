@@ -45,7 +45,7 @@ sha2 = "0.11"
 slint = { version = "1.19.1", features = ["software-renderer-path"] }
 slint-build = "1.19.1"
 tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time", "macros", "process", "signal"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation"] }
 zeroize = { version = "1", features = ["derive"] }
 tempfile = "3"
 
