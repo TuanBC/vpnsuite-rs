@@ -80,7 +80,7 @@ made: [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Build
 
-See the commands in [CLAUDE.md](CLAUDE.md). `packaging/linux/build-deb.sh` builds the package.
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to build and test. `packaging/linux/build-deb.sh` builds the package.
 
 Not supported yet: proxies that need a sign-in, SOCKS proxies. Not planned: bridged (tap) and static-key
 profiles, `fragment`, and Blowfish or 3DES encryption.
