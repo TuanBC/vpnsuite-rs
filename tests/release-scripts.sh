@@ -114,6 +114,18 @@ check "  and the ruleset requires it by its name" jq -e \
     'any(.rules[].parameters.required_status_checks[]?; .context == "CI passed")' \
     "$root/.github/rulesets/protect-main.json"
 
+# Releases build everything from scratch: every cache of the package is behind
+# inputs.cache, and the release does not ask for it.
+caches_are_optional() {
+    awk '/^      - / { if (cached && !gated) bad = 1; cached = gated = 0 }
+         /uses: (actions\/cache|Swatinem\/rust-cache)/ { cached = 1; seen = 1 }
+         /^ *(- )?if: .*inputs\.cache/ { gated = 1 }
+         /^  [^ #]/ { if (cached && !gated) bad = 1; cached = gated = 0 }
+         END { exit !seen || bad || (cached && !gated) }' "$root/.github/workflows/package.yml"
+}
+check "every cache of the package is optional" caches_are_optional
+check "  and a release uses none" fails grep -E '^ *cache:' "$root/.github/workflows/release.yml"
+
 # A name made without all the versions would let an engine be reused that other tools built.
 mkdir "$work/tools"
 for tool in g++ cmake ninja rpm; do printf '#!/bin/sh\necho "$0 1.0"\n' >"$work/tools/$tool"; done

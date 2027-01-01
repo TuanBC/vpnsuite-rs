@@ -10,6 +10,10 @@
 # of building it; only for one built from these sources with the same tools, see
 # .github/workflows/package.yml.
 #
+# RPM_CARGO_CACHE=DIR, a directory of this checkout under dist/, keeps cargo's
+# downloads and build directory there for the next time. Only for trying changes:
+# releases build everything from scratch.
+#
 # DOCKER_BUILD_ARGS and DOCKER_RUN_ARGS add arguments to "docker build" and to the
 # container that builds, for example for a proxy.
 set -euo pipefail
@@ -24,6 +28,13 @@ if [[ "${1:-}" == toolchain ]]; then
 fi
 docker build "${build_args[@]}" --tag "$image" tests/rpm
 rm -rf dist/release dist/rpm-test
+if [[ -n "${RPM_CARGO_CACHE:-}" ]]; then
+    # Made here, so that they are not Docker's and owned by root. build.sh gives
+    # what is under dist/ back to the owner of the checkout.
+    mkdir -p "$RPM_CARGO_CACHE/registry" "$RPM_CARGO_CACHE/target"
+    cache="$(cd "$RPM_CARGO_CACHE" && pwd)"
+    run_args+=(--volume "$cache/registry:/root/.cargo/registry" --volume "$cache/target:/build/vpnsuite/target")
+fi
 docker run --rm "${run_args[@]}" --env "ENGINE_REUSE=${ENGINE_REUSE:-}" --volume "$PWD:/src" --workdir /src "$image" tests/rpm/build.sh "$@"
 
 # A system of its own, with systemd and without any network but what the test

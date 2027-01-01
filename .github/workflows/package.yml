@@ -259,11 +259,34 @@ jobs:
         with:
           path: dist/rpm-engine/ovpn3-engine
           key: engine-fedora-${{ steps.tools.outputs.id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/cpp/**', 'scripts/fetch-openvpn3-core.sh', 'scripts/package.sh', 'tests/rpm/Dockerfile', 'tests/rpm/build.sh', 'tests/rpm/run.sh', '.github/workflows/package.yml') }}
+      # Cargo's downloads and build directory of the container, for the same image
+      # and the same libraries. No restore-keys, as for the engine.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo
+        if: inputs.cache
+        with:
+          path: |
+            dist/rpm-cargo/registry
+            dist/rpm-cargo/target
+          key: cargo-fedora-${{ steps.tools.outputs.id }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - name: Build and test the package
         run: tests/rpm/run.sh ${CHANNEL:+"$CHANNEL"}
         env:
           CHANNEL: ${{ inputs.nightly && 'nightly' || '' }}
           ENGINE_REUSE: ${{ steps.engine.outputs.cache-hit == 'true' && '1' || '' }}
+          RPM_CARGO_CACHE: ${{ inputs.cache && 'dist/rpm-cargo' || '' }}
+      # Only what built a package that passed the tests is kept, without the
+      # downloaded tools, which are checked and fetched again.
+      - name: Leave the downloaded tools out of the cache
+        if: inputs.cache && steps.cargo.outputs.cache-hit != 'true'
+        run: rm -rf dist/rpm-cargo/target/tools dist/rpm-cargo/target/security
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: inputs.cache && steps.cargo.outputs.cache-hit != 'true'
+        with:
+          path: |
+            dist/rpm-cargo/registry
+            dist/rpm-cargo/target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
       # Only an engine whose package passed the tests is kept.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: inputs.cache && steps.engine.outputs.cache-hit != 'true'
