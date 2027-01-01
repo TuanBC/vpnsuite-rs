@@ -50,7 +50,8 @@ The service needs `nftables`, which the package depends on. Without a working pa
 
 Upgrading the package does not restart a service that is protecting your traffic (connected, reconnecting, blocked or in a
 timed pause), also when upgrading from a version that had no packet filter yet: the new version starts after you disconnect
-and run `sudo systemctl restart vpnsuite`, or after a reboot. An upgrade while the service is still connecting does not
+and run `sudo systemctl restart vpnsuite`, or after a reboot. Restarting the service while it protects traffic leaves you
+**Blocked** until you connect again or disconnect. An upgrade while the service is still connecting does not
 restart it either. Otherwise the upgrade restarts the service, which also ends a session that is paused without a time.
 
 ### Uninstall
@@ -60,7 +61,7 @@ sudo apt remove vpnsuite     # keeps the imported profiles
 sudo apt purge vpnsuite      # also deletes them
 ```
 
-Removing the package disconnects and puts the network back as it was.
+Removing the package disconnects and puts the network back as it was, also if traffic was blocked.
 
 The group `vpnsuite` and the account `vpnsuite-engine` stay; `sudo groupdel vpnsuite` and `sudo userdel vpnsuite-engine`
 remove them. Saved passwords stay in your keyring.
@@ -287,7 +288,7 @@ connect again. This was tested with a stand-in for the web page, not with a real
   in by itself, and you are **Blocked** until you connect again.
 - **Reconnecting:** the connection dropped and is being re-established. Traffic for the VPN waits; it does not go out
   another way.
-- **Blocked:** the VPN ended without you asking. Traffic that used it is refused, also while you connect again, until the
+- **Blocked:** the VPN ended without you asking, or the service or the computer restarted while it protected you (Linux). Traffic that used it is refused, also while you connect again, until the
   new tunnel is up. See [how to leave it](TROUBLESHOOTING.md#blocked-nothing-gets-through).
 - **Connecting:** unless you were Blocked, traffic still uses your normal network until the tunnel is up.
 
@@ -297,7 +298,9 @@ longer** extends it.
 
 Closing the window leaves the app in the tray. Where the desktop shows no tray icons (GNOME without an extension), or if
 you turn **Stay in the tray** off, closing the window ends the app. **Quit** closes the app only; the VPN stays as it is.
-Stopping the service or shutting down the computer removes the VPN and its protection.
+On Linux, stopping the service or shutting down the computer while the VPN protects your traffic ends the connection but
+keeps the block: after the next start you are **Blocked** until you connect again or disconnect. On Windows it restores
+the normal network.
 
 ### Tray, notifications and settings
 
@@ -311,7 +314,8 @@ No notification button opens unprotected traffic.
 
 **Settings** also has the theme, **Start when I sign in** (not in the portable version) and **Connect the last profile on
 start**; both are off by default. A connection made on start is tried again, with longer waits, until it is up or you
-disconnect; a rejected password or a question ends that. It is not, if the app had to ask you for the sign-in first. The settings are kept in `~/.config/vpnsuite/gui.json` (Linux) or
+disconnect; a rejected password or a question ends that. It is not, if the app had to ask you for the sign-in first. Where
+you are **Blocked** on that same profile, as after a restart, it connects too, and traffic stays blocked until it is up. The settings are kept in `~/.config/vpnsuite/gui.json` (Linux) or
 `%APPDATA%\VPN Suite\gui.json` (Windows). `vpn-gui --hidden` starts in the tray.
 
 Keyboard: Tab and Enter or Space reach the controls, Ctrl+1 to Ctrl+5 change the view, Ctrl+O imports, Ctrl+Q quits, and

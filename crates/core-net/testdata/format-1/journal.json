@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "engine": { "pid": 4242, "started": 123456 },
+  "interface": "vpnsuite0",
+  "pins": [
+    { "dest": "203.0.113.1/32", "target": { "dev": { "dev": "eth0", "gateway": "192.0.2.1" } } }
+  ],
+  "tunnel": [
+    { "dest": "0.0.0.0/1", "target": { "dev": { "dev": "vpnsuite0", "gateway": null } } },
+    { "dest": "0.0.0.0/1", "target": "unreachable" }
+  ],
+  "dns": {
+    "resolv_conf": {
+      "path": "/etc/resolv.conf",
+      "original": { "regular": { "content": "nameserver 192.0.2.53\n", "mode": 420 } }
+    }
+  },
+  "firewall": true
+}

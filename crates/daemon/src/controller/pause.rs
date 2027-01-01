@@ -13,7 +13,12 @@ impl<B: Backend> Controller<B> {
         if dormant && !s.backend.supports_dormant() {
             bail!("only WireGuard connections can stop all traffic while paused");
         }
-        if let Err(e) = self.net.deactivate() {
+        // A timed pause ends in protection, so a restart meanwhile blocks.
+        let paused = match duration_secs {
+            Some(_) => self.net.suspend().and_then(|()| self.net.keep_protection(s.tunnel.as_ref())),
+            None => self.net.deactivate(),
+        };
+        if let Err(e) = paused {
             // Half paused is neither: put the tunnel back.
             if s.pause.is_none()
                 && let Some(tunnel) = &s.tunnel

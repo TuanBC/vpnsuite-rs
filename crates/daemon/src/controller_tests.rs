@@ -28,6 +28,8 @@ struct World {
     /// The system's DNS settings are no longer ours.
     dns_lost: bool,
     firewall: Option<Firewall>,
+    /// As on Windows: a service that ends restores the normal network.
+    forgets: bool,
 }
 
 #[derive(Clone)]
@@ -155,6 +157,9 @@ impl Backend for Net {
     }
     fn local_networks(&self) -> Result<Vec<(IpNet, String)>> {
         Ok(vec![("192.168.1.0/24".parse()?, "eth0".into())])
+    }
+    fn keeps_protection(&self) -> bool {
+        !self.world().forgets
     }
     fn set_firewall(&mut self, firewall: &Firewall) -> Result<()> {
         self.world().firewall = Some(firewall.clone());
@@ -286,6 +291,17 @@ impl Lab {
 
     fn event(&mut self, event: BackendEvent) {
         self.c.backend_event(event);
+    }
+
+    /// The service starts again, over the same files and system.
+    fn restart(&mut self) {
+        let dir = self._dir.path();
+        let manager = NetManager::new(self.net.clone(), dir.join("journal.json"), "tun").unwrap();
+        let store = Store::open(dir.join("profiles")).unwrap();
+        let (tx, _) = mpsc::unbounded_channel();
+        let (events, _) = broadcast::channel(16);
+        self.c = Controller::new(manager, store, Box::new(self.fakes.clone()), "tun".into(), tx, events);
+        self.c.recover();
     }
 
     /// The server's side of a session that comes up with a full tunnel.
@@ -718,15 +734,153 @@ fn the_filter_is_there_exactly_while_traffic_is_held_or_tunneled() {
     assert!(filtered(&lab).is_some(), "a timed pause ran out of session");
 }
 
+/// Stop the service as a signal does, and let a session end.
+fn stop_service(lab: &mut Lab) {
+    lab.c.shut_down();
+    if lab.c.session.is_some() {
+        lab.exit(None);
+    }
+}
+
+fn dns(lab: &Lab) -> Vec<IpAddr> {
+    lab.net.world().dns.clone()
+}
+
 #[tokio::test]
-async fn shutting_down_while_blocked_opens_traffic() {
+async fn shutting_down_while_blocked_keeps_traffic_blocked() {
     let mut lab = Lab::new();
     lab.blocked();
     let (tx, rx) = mpsc::unbounded_channel();
     tx.send(Msg::Shutdown).unwrap();
-    lab.c.run(rx).await;
-    assert!(!lab.net.blocked("9.9.9.9") && lab.net.ours().is_empty());
+    let Lab { c, net, .. } = lab;
+    c.run(rx).await;
+    assert!(net.blocked("9.9.9.9") && net.world().firewall.is_some());
+}
+
+#[test]
+fn a_stopped_service_holds_traffic_and_holds_it_again_when_it_starts() {
+    let mut lab = Lab::new();
+    lab.connected();
+    stop_service(&mut lab);
+    assert!(lab.net.blocked("9.9.9.9") && !lab.open_v6() && lab.net.world().firewall.is_some());
+    assert!(lab.net.blocked("5.5.5.5"), "the server's exception stayed");
+
+    lab.restart();
+    assert_eq!(lab.state(), State::Blocked);
+    let status = lab.c.status();
+    assert_eq!(status.profile_id.as_deref(), Some(lab.profile.as_str()));
+    assert!(status.held && status.last_error.unwrap().contains("restarted"));
+    assert!(lab.net.blocked("9.9.9.9"));
+    lab.tick();
+    assert!(lab.net.blocked("9.9.9.9"));
+
+    // Connecting again stays held, and disconnecting gets out.
+    lab.connected();
+    stop_service(&mut lab);
+    lab.restart();
+    lab.command(Command::Disconnect).unwrap();
+    assert_eq!(lab.state(), State::Disconnected);
+    assert!(lab.open() && lab.net.ours().is_empty());
     assert_eq!(lab.net.world().firewall, None);
+    assert_eq!(dns(&lab), vec![IpAddr::from([192, 168, 1, 1])]);
+    lab.restart();
+    assert_eq!(lab.state(), State::Disconnected);
+    assert!(lab.open());
+}
+
+#[test]
+fn after_a_crash_or_a_reboot_protected_traffic_is_refused() {
+    for rebooted in [false, true] {
+        let mut lab = Lab::new();
+        lab.connected();
+        if rebooted {
+            // Routes, filter and interface are gone; the journal is not.
+            let mut world = lab.net.world();
+            world.routes.retain(|r| !r.ours);
+            world.firewall = None;
+            world.interface = None;
+        }
+        lab.restart();
+        assert_eq!(lab.state(), State::Blocked, "rebooted: {rebooted}");
+        assert!(lab.net.blocked("9.9.9.9") && !lab.open_v6() && lab.net.blocked("5.5.5.5"));
+        assert!(lab.net.world().firewall.is_some());
+        assert!(!lab.net.blocked("192.168.1.7"), "the local network was allowed");
+    }
+}
+
+#[test]
+fn pause_and_disconnect_are_not_undone_by_a_restart() {
+    let mut lab = Lab::new();
+    lab.connected();
+    lab.command(pause(None)).unwrap();
+    lab.restart();
+    assert_eq!(lab.state(), State::Disconnected);
+    assert!(lab.open() && lab.net.ours().is_empty());
+
+    lab.connected();
+    lab.command(pause(None)).unwrap();
+    stop_service(&mut lab);
+    assert!(lab.open() && lab.net.ours().is_empty());
+    lab.restart();
+    assert!(lab.open());
+
+    // A first attempt that has no tunnel yet protects nothing.
+    lab.connect().unwrap();
+    stop_service(&mut lab);
+    lab.restart();
+    assert_eq!(lab.state(), State::Disconnected);
+    assert!(lab.open() && lab.net.ours().is_empty());
+}
+
+#[test]
+fn a_timed_pause_ends_in_protection_also_across_a_restart() {
+    for (crash, extended) in [(false, false), (true, false), (true, true)] {
+        let mut lab = Lab::new();
+        lab.connected();
+        if extended {
+            lab.command(pause(None)).unwrap();
+        }
+        lab.command(pause(Some(600))).unwrap();
+        assert!(lab.open(), "a pause is a pause");
+        if !crash {
+            stop_service(&mut lab);
+            assert!(lab.net.blocked("9.9.9.9"));
+        }
+        lab.restart();
+        assert_eq!(lab.state(), State::Blocked, "crash: {crash}, extended: {extended}");
+        assert!(lab.net.blocked("9.9.9.9") && !lab.open_v6());
+    }
+}
+
+#[test]
+fn a_service_whose_protection_does_not_outlast_it_restores_the_network() {
+    let mut lab = Lab::new();
+    lab.net.world().forgets = true;
+    lab.connected();
+    stop_service(&mut lab);
+    assert!(lab.open() && lab.net.ours().is_empty());
+    lab.restart();
+    lab.blocked();
+    stop_service(&mut lab);
+    assert!(lab.open() && lab.net.ours().is_empty());
+    lab.restart();
+    lab.connected();
+    lab.restart(); // after a crash
+    assert_eq!(lab.state(), State::Disconnected);
+    assert!(lab.open() && lab.net.ours().is_empty());
+}
+
+#[test]
+fn a_block_survives_the_removal_of_its_profile() {
+    let mut lab = Lab::new();
+    lab.blocked();
+    let profile_id = lab.profile.clone();
+    lab.command(Command::RemoveProfile { profile_id }).unwrap();
+    lab.restart();
+    let status = lab.c.status();
+    assert_eq!((status.state, status.profile_id), (State::Blocked, None));
+    lab.command(Command::Disconnect).unwrap();
+    assert!(lab.open() && lab.net.ours().is_empty());
 }
 
 #[test]

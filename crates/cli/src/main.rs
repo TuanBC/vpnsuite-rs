@@ -314,7 +314,9 @@ fn unreachable_advice(kind: std::io::ErrorKind, address: &str, error: &std::io::
          why it failed."
     } else {
         "the VPN service is not running. Check it with `systemctl status vpnsuite`, start it with \
-         `sudo systemctl start vpnsuite`, and see `journalctl -u vpnsuite` if it fails."
+         `sudo systemctl start vpnsuite`, and see `journalctl -u vpnsuite` if it fails. Traffic that the VPN \
+         protected stays blocked meanwhile: `vpnctl disconnect` ends that once the service runs, and if it does not, \
+         `sudo /usr/libexec/vpnsuite/vpn-daemon --recover`."
     };
     format!("cannot reach the VPN service: {advice}\n(address {address}: {error})")
 }
@@ -920,6 +922,10 @@ async fn run(cli: Cli) -> Result<()> {
         Reply::Profiles(list) if list.is_empty() => println!("No profiles. Import one with `vpnctl import FILE`."),
         Reply::Profiles(list) => {
             for p in list {
+                if let Some(why) = &p.unreadable {
+                    println!("{}  {:<30} cannot be used: {why}", p.id, p.name);
+                    continue;
+                }
                 println!("{}  {:<30} {:<9}  {} {}", p.id, p.name, p.kind.label(), p.server, p.transport);
                 if let Some(text) = weak_security(p) {
                     println!("{:18}{text}", "");

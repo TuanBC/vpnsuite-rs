@@ -97,7 +97,10 @@ fn row(p: &ProfileInfo) -> ProfileRow {
         kind: p.kind.label().into(),
         proxy: p.sign_in_proxy.as_deref().unwrap_or_default().into(),
         public_key: p.public_key.as_deref().unwrap_or_default().into(),
-        server: format!("{} · {}", p.server, p.transport).into(),
+        server: match &p.unreadable {
+            Some(why) => format!("Cannot be used: {why}").into(),
+            None => format!("{} · {}", p.server, p.transport).into(),
+        },
         needs_credentials: p.needs_credentials,
         needs_passphrase: p.needs_key_passphrase,
         weakness: caution(p).into(),
@@ -333,10 +336,15 @@ impl Ui {
                     self.message(Kind::Error, &message);
                 }
                 self.show_speed();
+                // Blocked is how a restart finds what was protected. Only the
+                // same profile then: another might protect less.
                 if !std::mem::replace(&mut self.launched, true)
                     && self.settings.connect_on_launch
-                    && self.status.state == State::Disconnected
                     && let Some(id) = &self.settings.last_profile
+                    && (self.status.state == State::Disconnected
+                        || self.status.state == State::Blocked
+                            && !self.status.auth_failed
+                            && self.status.profile_id.as_ref() == Some(id))
                 {
                     self.connect_on_launch(id);
                 }

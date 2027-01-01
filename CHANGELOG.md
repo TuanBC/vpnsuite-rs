@@ -100,6 +100,10 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - Packages for Ubuntu on 64-bit ARM and for Fedora 43, experimental: built and tested by the CI, not yet used on a real
   desktop.
 - The Linux packages are built to be reproducible: without build times or paths of the build machine.
+- Stored profiles, the crash journal and the app's settings carry a format version. A profile that cannot be read, for
+  example one from a newer version, is listed with the reason instead of vanishing, and is left unchanged.
+- `vpn-daemon --recover` and the service's start also put the network back when the crash journal is damaged or from a
+  newer version. systemd restarts the service however often it crashes, with waits of up to a minute.
 - Third-party licence notices in every package, and a bill of materials (SBOM) for the Linux and Windows files.
 - Uninstalling on Windows keeps the imported profiles unless you say otherwise; unattended, `/PURGE` deletes them.
 
@@ -114,6 +118,9 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   a flaw in either could give a server or profile those rights. Replace a copy from an earlier nightly build with the
   installer.
 - A connection that is lost holds traffic back instead of leaking it, also while connecting again.
+- Linux: traffic that the VPN protected stays blocked when the service is stopped, restarted or killed, and after a
+  reboot once the service runs, until you connect again, disconnect or run `vpn-daemon --recover`. Removing the package
+  restores the network. Windows restores the network when the service ends, as before.
 - A saved password is sent only to the servers, certificate authority and HTTP proxy that it was typed for. When
   another user of the VPN service replaces a shared profile or changes its proxy, the app asks again and shows where the
   password would go. A sign-in saved before this is asked for once.

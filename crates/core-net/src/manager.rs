@@ -4,12 +4,13 @@ mod local;
 mod monitor;
 mod nets;
 mod plan;
+mod protection;
 mod resolver;
 mod servers;
 mod tunnel;
 
 use crate::dns::candidates;
-use crate::journal::{Journal, ProcessRef};
+use crate::journal::{Journal, ProcessRef, Protection};
 use crate::path::{direct_route, direct_route_to};
 use crate::{
     Backend, DnsBackup, DnsConfig, Egress, Firewall, Helper, KernelRoute, Route, Server, Target, TunnelConfig, is_local,
@@ -104,14 +105,21 @@ pub struct NetManager<B: Backend> {
     asked_only: HashSet<IpNet>,
     /// Whether the local network stays reachable while traffic is protected.
     allow_local: bool,
+    /// What the user should be told about recovery.
+    notes: Vec<String>,
+    /// The identifier of the profile that protection is for.
+    profile: String,
 }
 
 impl<B: Backend> NetManager<B> {
     /// Call [`Self::recover`] before anything else.
     pub fn new(backend: B, journal_path: PathBuf, dev: &str) -> Result<Self> {
+        let journal = Journal::load(journal_path);
+        let notes = journal.problem.iter().map(|p| format!("{p}; using what is left of it")).collect();
         Ok(Self {
             backend,
-            journal: Journal::load(journal_path)?,
+            journal,
+            notes,
             dev: dev.to_owned(),
             active: None,
             helper: Helper::default(),
@@ -125,7 +133,13 @@ impl<B: Backend> NetManager<B> {
             lookups: Vec::new(),
             asked_only: HashSet::new(),
             allow_local: true,
+            profile: String::new(),
         })
+    }
+
+    /// What there is to tell about recovery since the last call.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
     }
 
     /// Who will speak to the servers, and on which ports (`true` for TCP). Call
@@ -177,6 +191,11 @@ impl<B: Backend> NetManager<B> {
     /// [`Self::hold`].
     pub fn is_protecting(&self) -> bool {
         !self.journal.entries.tunnel.is_empty()
+    }
+
+    /// See [`Backend::keeps_protection`].
+    pub fn keeps_protection(&self) -> bool {
+        self.backend.keeps_protection()
     }
 
     /// See [`Backend::captive_portal`].

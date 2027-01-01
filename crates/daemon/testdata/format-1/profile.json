@@ -1,0 +1,1 @@
+{"version":1,"name":"work","config":"client\nremote vpn.example.com 443 tcp-client\n","options":{"dns":[],"mtu":1400,"transport":null,"server":null,"tls13":true,"proxy":null,"keep_trying":false}}

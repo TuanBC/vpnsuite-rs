@@ -65,6 +65,9 @@ const WAKE_SETTLE: Duration = Duration::from_secs(3);
 const CHANGE_SETTLE: Duration = Duration::from_millis(200);
 const CHANGE_GAP: Duration = Duration::from_millis(500);
 const LOG_FLUSH_DELAY: Duration = Duration::from_millis(100);
+/// Shown after a start that found traffic protected.
+const RESTARTED: &str = "The VPN service was restarted while it protected your traffic, so it is blocked until you connect again or \
+     disconnect";
 
 pub enum Msg {
     Command {
@@ -251,12 +254,33 @@ impl<B: Backend> Controller<B> {
         }
     }
 
-    /// Undo what a crashed predecessor left behind. Runs before serving clients.
+    /// Deal with what an earlier run left behind, also before a reboot: hold
+    /// traffic again if it was protected, else restore the network. Runs before
+    /// serving clients.
     pub fn recover(&mut self) {
-        match self.net.recover() {
+        if let Some((profile, restored)) = self.net.restore_protection() {
+            let gone = || ProfileInfo { name: "unknown profile".into(), ..Default::default() };
+            self.blocked = Some(self.store.info(&profile).cloned().unwrap_or_else(gone));
+            self.last_error = Some(RESTARTED.into());
+            self.log_notes();
+            self.log(Severity::Warning, RESTARTED);
+            if let Err(e) = restored {
+                self.log(Severity::Error, &format!("Traffic is blocked, with errors: {e:#}"));
+            }
+            return;
+        }
+        let recovered = self.net.recover();
+        self.log_notes();
+        match recovered {
             Ok(false) => {}
             Ok(true) => self.log(Severity::Warning, "Recovered from an unclean exit: routes and DNS restored"),
             Err(e) => self.log(Severity::Error, &format!("Recovery incomplete, will retry: {e:#}")),
+        }
+    }
+
+    fn log_notes(&mut self) {
+        for note in self.net.take_notes() {
+            self.log(Severity::Warning, &note);
         }
     }
 
@@ -282,12 +306,7 @@ impl<B: Backend> Controller<B> {
                     Some(Msg::Backend { session, event }) => self.receive(session, event),
                     Some(Msg::NetworkChanged) => self.note_network_change(),
                     Some(Msg::Woke) => self.woke(),
-                    Some(Msg::Shutdown) | None => {
-                        self.shutting_down = true;
-                        if let Err(e) = self.disconnect() {
-                            self.log(Severity::Error, &format!("{e:#}"));
-                        }
-                    }
+                    Some(Msg::Shutdown) | None => self.shut_down(),
                 },
                 () = tokio::time::sleep_until(wake.into()) => {}
             }
@@ -332,6 +351,7 @@ impl<B: Backend> Controller<B> {
                     Ok(_) => self.log(Severity::Info, "Network settings restored"),
                     Err(e) => self.log(Severity::Error, &format!("Cannot restore network settings: {e:#}")),
                 }
+                self.log_notes();
             }
             return;
         };

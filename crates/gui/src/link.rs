@@ -182,8 +182,10 @@ fn unavailable(denied: bool, windows: bool, portable: bool) -> (&'static str, &'
         ),
         (false, false, false) => (
             STOPPED,
-            "It starts with the computer. To start it now, run\n\nsudo systemctl start vpnsuite\n\nIf it fails, see \
-             why with\n\njournalctl -u vpnsuite",
+            "It starts with the computer. To start it now, run\n\nsudo systemctl start vpnsuite\n\nTraffic that the \
+             VPN protected stays blocked until then, and after that until you connect again or disconnect. If the \
+             service does not start, see why with\n\njournalctl -u vpnsuite\n\nTo get the normal network back \
+             without it, run\n\nsudo /usr/libexec/vpnsuite/vpn-daemon --recover",
         ),
     }
 }

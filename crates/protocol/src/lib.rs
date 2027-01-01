@@ -376,7 +376,7 @@ pub struct SignInTo {
     pub fingerprint: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProfileInfo {
     pub id: String,
     pub name: String,
@@ -406,6 +406,11 @@ pub struct ProfileInfo {
     /// OpenVPN: the servers that the VPN's user name and password go to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in_to: Option<Box<SignInTo>>,
+    /// Why the stored profile cannot be used, as when a newer version wrote it.
+    /// It is listed so that it does not vanish; the other fields but `id` and
+    /// `name` then say nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -466,6 +471,24 @@ pub enum Egress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After an update, or a downgrade, the program and the service are of
+    /// different versions until both are restarted.
+    #[test]
+    fn profiles_and_status_of_other_versions_are_understood() {
+        // The fewest fields that any version with this protocol sends.
+        let older = r#"{"id":"a","name":"n","server":"h:1","transport":"UDP",
+            "needs_credentials":false,"needs_key_passphrase":false}"#;
+        let profile: ProfileInfo = serde_json::from_str(older).unwrap();
+        assert_eq!(profile.unreadable, None);
+        let status = r#"{"protocol":2,"state":"blocked","detail":"","profile_id":null,"profile_name":null,
+            "connected_secs":null,"pause_remaining_secs":null,"last_error":null,"auth_failed":false,"session":null}"#;
+        assert_eq!(serde_json::from_str::<Status>(status).unwrap().state, State::Blocked);
+        // A newer one may say more, which an older program passes over.
+        let mut newer = serde_json::to_value(&profile).unwrap();
+        newer["added_later"] = 1.into();
+        assert_eq!(serde_json::from_value::<ProfileInfo>(newer).unwrap(), profile);
+    }
 
     #[test]
     fn requests_round_trip() {

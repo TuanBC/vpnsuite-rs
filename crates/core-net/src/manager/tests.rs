@@ -166,6 +166,16 @@ impl Backend for Fake {
         }
         self.change(|w| w.firewall = None)
     }
+    fn keeps_protection(&self) -> bool {
+        true
+    }
+    fn has_firewall(&self) -> bool {
+        self.0.lock().unwrap().firewall.is_some()
+    }
+    fn remove_stale_interface(&mut self, dev: &str) -> Result<()> {
+        assert_eq!(dev, "tun");
+        self.change(|w| w.interface = None)
+    }
 }
 
 fn ip(s: &str) -> IpAddr {
@@ -263,7 +273,7 @@ fn pause_restores_the_network_but_keeps_the_server_pinned() {
     m.activate(&full()).unwrap();
     m.teardown().unwrap();
     assert_eq!(s.world(), world());
-    assert!(Journal::load(s.journal.clone()).unwrap().entries.is_empty());
+    assert!(Journal::load(s.journal.clone()).entries.is_empty());
 }
 
 /// The heart of crash safety: stop at every possible point and recover.
@@ -1021,7 +1031,9 @@ fn exceptions_for_servers_are_bounded_and_only_for_hosts() {
 fn a_corrupt_journal_is_reported_not_ignored() {
     let s = Setup::new();
     std::fs::write(&s.journal, "{").unwrap();
-    assert!(NetManager::new(s.fake.clone(), s.journal.clone(), "tun").is_err());
+    let mut m = s.manager();
+    assert!(m.take_notes()[0].contains("is damaged"));
+    assert!(m.needs_recovery(), "it is not taken for a clean start");
 }
 
 #[test]
@@ -1050,7 +1062,7 @@ fn what_cannot_be_removed_stays_in_the_journal_for_later() {
     assert!(m.keep_protected(&[]).unwrap_err().to_string().contains("injected failure"));
     assert!(m.release_previous().is_err());
     // A later run finds both and removes them.
-    let entries = Journal::load(s.journal.clone()).unwrap().entries;
+    let entries = Journal::load(s.journal.clone()).entries;
     assert_eq!((entries.pins.len(), entries.interface.as_deref()), (1, Some("tun")));
     s.fake.0.lock().unwrap().changes_left = None;
     assert!(s.manager().recover().unwrap());
@@ -1104,4 +1116,65 @@ fn an_excluded_network_is_astray_only_when_it_does_not_go_outside() {
     config.routes.push("192.0.2.0/26".parse().unwrap());
     m.activate(&config).unwrap();
     assert_eq!(m.excluded_astray().unwrap(), []);
+}
+
+#[test]
+fn a_journal_that_cannot_be_used_still_leaves_nothing_behind() {
+    for (copy, left) in [(true, None), (false, None), (true, Some(3)), (false, Some(3))] {
+        let s = Setup::new();
+        let mut m = s.manager();
+        m.protect(ip("5.5.5.5")).unwrap();
+        m.create_wireguard().unwrap();
+        m.activate(&full()).unwrap();
+        drop(m);
+        // Somebody else's route, with our number but not made by us.
+        s.fake
+            .0
+            .lock()
+            .unwrap()
+            .routes
+            .push(KernelRoute { ours: false, ..kernel("198.18.0.0/15", "eth0", "10.0.0.1", 57) });
+        std::fs::write(&s.journal, "garbage").unwrap();
+        let backup = s.journal.with_extension("json.bak");
+        if !copy {
+            std::fs::write(&backup, "garbage").unwrap();
+        }
+
+        let mut next = s.manager();
+        assert!(next.take_notes()[0].contains("is damaged"));
+        assert!(next.needs_recovery());
+        if let Some(steps) = left {
+            // Cut short, it is known on the next start that work is left.
+            s.fake.0.lock().unwrap().changes_left = Some(steps);
+            assert!(next.recover().is_err());
+            s.fake.0.lock().unwrap().changes_left = None;
+            drop(next);
+            next = s.manager();
+            assert!(next.needs_recovery(), "{copy}");
+        }
+        assert!(next.recover().unwrap());
+        let now = s.world();
+        assert!(s.ours().is_empty() && now.firewall.is_none() && now.interface.is_none(), "{copy} {:?}", s.ours());
+        assert!(now.routes.iter().any(|r| r.metric == 57), "not ours to remove");
+        // The name servers are only known from the copy.
+        let dns = if copy { "10.0.0.1" } else { "10.8.0.1" };
+        assert_eq!(now.dns, [ip(dns)], "{copy}");
+        assert!(!next.needs_recovery() && !next.recover().unwrap());
+        assert!(!s.manager().needs_recovery());
+    }
+}
+
+#[test]
+fn asked_to_recover_it_also_removes_what_is_not_on_record() {
+    let s = Setup::new();
+    let mut m = s.manager();
+    assert!(!m.recover_all().unwrap(), "nothing there");
+    m.activate(&full()).unwrap();
+    drop(m);
+    std::fs::remove_file(&s.journal).unwrap();
+    std::fs::remove_file(s.journal.with_extension("json.bak")).unwrap();
+    let mut next = s.manager();
+    assert!(!next.needs_recovery());
+    assert!(next.recover_all().unwrap());
+    assert!(s.ours().is_empty() && s.world().firewall.is_none());
 }

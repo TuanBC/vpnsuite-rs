@@ -760,6 +760,25 @@ impl Backend for LinuxBackend {
         nft(&format!("table inet {TABLE}\ndelete table inet {TABLE}\n"))
     }
 
+    fn has_firewall(&self) -> bool {
+        list_firewall().is_ok()
+    }
+
+    fn remove_stale_interface(&mut self, dev: &str) -> Result<()> {
+        // A tunnel device goes with its process; only the kernel's WireGuard stays.
+        let links = run("ip", &["-d", "-o", "link", "show"])?;
+        let wireguard = links.lines().filter_map(parse_link).any(|l| l.name == dev && l.kind == "wireguard");
+        if wireguard { self.delete_interface(dev) } else { Ok(()) }
+    }
+
+    fn keeps_protection(&self) -> bool {
+        true
+    }
+
+    fn dns_orphaned(&self) -> bool {
+        has_marker(&self.resolv_conf)
+    }
+
     fn kill(&mut self, process: &ProcessRef) -> Result<()> {
         let running = || {
             process_start(process.pid).is_some_and(|(name, start)| {

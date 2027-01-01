@@ -34,7 +34,8 @@ impl<B: Backend> Controller<B> {
                 profile = Some(&retry.profile);
             }
             if let Some(profile) = profile {
-                status.profile_id = Some(profile.id.clone());
+                // Empty: a block whose profile is gone.
+                status.profile_id = Some(profile.id.clone()).filter(|id| !id.is_empty());
                 status.profile_name = Some(profile.name.clone());
             }
             return status;
