@@ -52,6 +52,20 @@ const MAX_LOCAL_ROUTED: usize = 32;
 /// addresses, multicast and broadcast.
 const LINK: [&str; 5] = ["169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32", "fe80::/10", "ff00::/8"];
 
+/// See [`NetManager::access`].
+pub struct Access {
+    helper: Helper,
+    ports: Vec<(u16, bool)>,
+    local: bool,
+}
+
+impl Access {
+    /// Whether the local network was reachable.
+    pub fn allows_local(&self) -> bool {
+        self.local
+    }
+}
+
 pub struct NetManager<B: Backend> {
     backend: B,
     journal: Journal,
@@ -64,6 +78,8 @@ pub struct NetManager<B: Backend> {
     installed: Option<Firewall>,
     /// At the last look there was no way to any server.
     offline: bool,
+    /// The network moved, and the caller has not been told yet.
+    moved: bool,
     /// The name servers in use before the tunnel changed them.
     resolvers: Vec<IpAddr>,
     /// The search domains of that time.
@@ -89,6 +105,7 @@ impl<B: Backend> NetManager<B> {
             installed: None,
             resolvers: Vec::new(),
             offline: false,
+            moved: false,
             search: Vec::new(),
             lookups: Vec::new(),
             asked_only: HashSet::new(),
@@ -109,6 +126,21 @@ impl<B: Backend> NetManager<B> {
     /// applies from the next change to routes or filter.
     pub fn set_local_access(&mut self, allow: bool) {
         self.allow_local = allow;
+    }
+
+    /// What was last set with [`Self::set_server_access`] and
+    /// [`Self::set_local_access`], to go back to if a new session does not start.
+    pub fn access(&self) -> Access {
+        Access { helper: self.helper.clone(), ports: self.ports.clone(), local: self.allow_local }
+    }
+
+    pub fn restore_access(&mut self, access: Access) {
+        (self.helper, self.ports, self.allow_local) = (access.helper, access.ports, access.local);
+    }
+
+    /// Whether some server still has its way past the tunnel.
+    pub fn has_pins(&self) -> bool {
+        !self.journal.entries.pins.is_empty()
     }
 
     /// The networks on local links to refuse; none if they are allowed.
@@ -781,6 +813,7 @@ impl<B: Backend> NetManager<B> {
         let pins = std::mem::take(&mut self.journal.entries.pins);
         self.journal.entries.pins = self.delete_all(pins, &mut errors);
         self.offline = false;
+        self.moved = false;
         self.journal.entries.engine = None;
         self.finish(errors)
     }
@@ -804,8 +837,10 @@ impl<B: Backend> NetManager<B> {
     }
 
     /// Notice Wi-Fi/LAN switches and repair what the system removed.
+    ///
+    /// A move that is noticed stays due until it has been returned, also if
+    /// applying the tunnel again fails now.
     pub fn check_network(&mut self) -> Result<NetworkChange> {
-        let mut change = NetworkChange::None;
         let (mut pins, mut unreachable) = (0, 0);
         self.open_next_hops()?;
         for pin in self.journal.entries.pins.clone() {
@@ -817,11 +852,10 @@ impl<B: Backend> NetManager<B> {
                 continue; // keep holding traffic until a network returns
             };
             let present = routes.iter().any(|r| r.ours && r.dest == pin.dest);
+            // Before the journal takes the new route, after which it is not news.
+            self.moved |= now != pin;
             if now != pin || !present {
                 self.put_pin(now.clone())?;
-            }
-            if now != pin {
-                change = NetworkChange::Moved;
             }
         }
         // Another network can look just like the one before, with the same
@@ -831,17 +865,23 @@ impl<B: Backend> NetManager<B> {
         if pins > 0 && unreachable == pins {
             self.offline = true;
         } else if std::mem::take(&mut self.offline) {
-            change = NetworkChange::Moved;
+            self.moved = true;
         }
         if let Some(config) = self.active.clone() {
             let dns_lost = self.journal.entries.dns.as_ref().is_some_and(|b| !self.backend.dns_intact(b));
-            if change == NetworkChange::Moved || dns_lost || !self.routes_present()? || self.plan_changed(&config)? {
-                self.try_activate(&config)?;
+            if self.moved || dns_lost || !self.routes_present()? || self.plan_changed(&config)? {
+                if let Err(error) = self.try_activate(&config) {
+                    // The filter is not to wait for the rest to work again.
+                    return Err(match self.sync_firewall() {
+                        Ok(()) => error,
+                        Err(e) => error.context(format!("{e:#}")),
+                    });
+                }
             } else {
                 self.sync_firewall()?;
             }
         }
-        Ok(change)
+        Ok(if std::mem::take(&mut self.moved) { NetworkChange::Moved } else { NetworkChange::None })
     }
 
     /// Whether the network now calls for other routes, as when an interface with

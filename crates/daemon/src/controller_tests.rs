@@ -23,6 +23,10 @@ struct World {
     fail_revert: bool,
     /// Routes can be added only if they refuse the two halves of everything.
     fail_put: bool,
+    /// Fail the next removal of the server's route.
+    fail_unpin: bool,
+    /// The system's DNS settings are no longer ours.
+    dns_lost: bool,
     firewall: Option<Firewall>,
 }
 
@@ -82,6 +86,9 @@ impl Backend for Net {
     }
     fn del_routes(&mut self, routes: &[Route]) -> Result<()> {
         let mut w = self.world();
+        if routes.iter().any(|r| r.dest.prefix_len() == 32) && std::mem::take(&mut w.fail_unpin) {
+            bail!("cannot delete the route");
+        }
         for route in routes {
             let unreachable = route.target == Target::Unreachable;
             w.routes.retain(|r| !(r.ours && r.dest == route.dest && r.unreachable == unreachable));
@@ -122,7 +129,7 @@ impl Backend for Net {
         Ok(())
     }
     fn dns_intact(&self, _: &DnsBackup) -> bool {
-        true
+        !self.world().dns_lost
     }
     fn dns_revert(&mut self, _: &DnsBackup) -> Result<()> {
         if self.world().fail_revert {
@@ -1429,4 +1436,128 @@ fn nothing_is_connected_once_the_service_is_stopping() {
     lab.exit(None);
     assert_eq!(lab.fakes.get().started, 1);
     assert!(lab.open() && lab.state() == State::Disconnected);
+}
+
+/// What the held filter refuses of the local network, and what it lets past.
+fn filter_local(lab: &Lab) -> (Vec<String>, Vec<String>) {
+    let firewall = lab.net.world().firewall.clone().expect("a filter");
+    let local = firewall.local.iter().map(ToString::to_string).collect();
+    let direct = firewall.direct.iter().map(|d| format!("{d:?}")).collect();
+    (local, direct)
+}
+
+/// A second profile, which differs from the first in the local network.
+fn second(lab: &mut Lab, block: bool) -> String {
+    let (other, _) = lab.c.store.import("other", PROFILE).unwrap();
+    let options = ProfileOptions { block_local_network: block, ..Default::default() };
+    lab.c.store.set_options(&other.id, options).unwrap();
+    other.id
+}
+
+/// Blocked after a session that refused the local network.
+fn blocked_without_local_network(lab: &mut Lab) {
+    let options = ProfileOptions { block_local_network: true, ..Default::default() };
+    lab.c.store.set_options(&lab.profile, options).unwrap();
+    lab.blocked();
+    assert!(filter_local(lab).0.iter().any(|n| n == "192.168.1.0/24"));
+}
+
+#[test]
+fn a_connect_that_cannot_start_does_not_open_the_local_network() {
+    let mut lab = Lab::new();
+    blocked_without_local_network(&mut lab);
+    let before = filter_local(&lab);
+    lab.profile = second(&mut lab, false);
+    lab.fakes.get().fail_start = true;
+    assert!(lab.connect().is_err());
+    assert_eq!(filter_local(&lab), before);
+    lab.tick();
+    assert_eq!(filter_local(&lab), before);
+}
+
+#[test]
+fn a_rejected_connect_does_not_open_the_local_network() {
+    let mut lab = Lab::new();
+    blocked_without_local_network(&mut lab);
+    let before = filter_local(&lab);
+    lab.profile = second(&mut lab, false);
+    lab.connect().unwrap();
+    lab.tick();
+    assert_eq!(filter_local(&lab), before, "while connecting");
+    lab.event(BackendEvent::Fatal(Failure { message: "wrong password".into(), credentials: true }));
+    lab.exit(None);
+    assert_eq!(lab.state(), State::Blocked);
+    assert_eq!(filter_local(&lab), before);
+}
+
+#[test]
+fn a_new_tunnel_applies_its_own_local_network_setting() {
+    let mut lab = Lab::new();
+    blocked_without_local_network(&mut lab);
+    lab.profile = second(&mut lab, false);
+    lab.connect().unwrap();
+    lab.come_up();
+    assert_eq!(lab.state(), State::Connected);
+    assert!(filter_local(&lab).0.is_empty(), "{:?}", filter_local(&lab));
+    // And one whose tunnel cannot be set up leaves the stricter one.
+    let mut lab = Lab::new();
+    blocked_without_local_network(&mut lab);
+    lab.profile = second(&mut lab, false);
+    lab.connect().unwrap();
+    lab.net.world().fail_dns = true;
+    lab.come_up();
+    lab.exit(None);
+    assert!(filter_local(&lab).0.iter().any(|n| n == "192.168.1.0/24"), "{:?}", filter_local(&lab));
+}
+
+/// Let the network check of a connected session run.
+fn check(lab: &mut Lab) {
+    lab.c.session.as_mut().unwrap().next_network_check = Instant::now();
+    lab.tick();
+}
+
+#[test]
+fn a_network_move_is_not_lost_when_the_tunnel_cannot_be_applied_again() {
+    let mut lab = Lab::new();
+    lab.connected();
+    for route in &mut lab.net.world().routes {
+        if !route.ours && route.gateway.is_some() {
+            route.gateway = Some("192.168.1.254".parse().unwrap());
+        }
+    }
+    lab.net.world().fail_configure = true;
+    check(&mut lab);
+    assert_eq!(lab.fakes.get().reconnects, 0);
+    lab.net.world().fail_configure = false;
+    check(&mut lab);
+    check(&mut lab);
+    assert_eq!(lab.fakes.get().reconnects, 1);
+}
+
+#[test]
+fn the_filter_comes_back_while_the_tunnel_cannot_be_applied_again() {
+    let mut lab = Lab::new();
+    lab.connected();
+    let mut world = lab.net.world();
+    (world.fail_dns, world.dns_lost, world.firewall) = (true, true, None);
+    drop(world);
+    check(&mut lab);
+    assert!(lab.net.world().firewall.is_some());
+    assert_eq!(lab.state(), State::Connected);
+}
+
+#[test]
+fn a_server_exception_that_did_not_close_is_closed_later() {
+    let mut lab = Lab::new();
+    lab.connected();
+    lab.net.world().fail_unpin = true;
+    lab.exit(Some("the engine crashed"));
+    assert_eq!(lab.state(), State::Blocked);
+    let pinned = |lab: &Lab| lab.net.ours().iter().any(|r| r.starts_with("5.5.5.5/32"));
+    assert!(pinned(&lab), "the removal was to fail");
+    lab.tick();
+    assert!(!pinned(&lab), "{:?}", lab.net.ours());
+    let firewall = lab.net.world().firewall.clone().expect("a filter");
+    assert!(!format!("{firewall:?}").contains("5.5.5.5"), "{firewall:?}");
+    assert!(!lab.open());
 }

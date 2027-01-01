@@ -100,6 +100,9 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - The Windows **portable** version is the exception: there the OpenVPN engine keeps administrator rights, so a flaw in
   it that a server can use would give the server those rights. Use the installer if you can.
 - A connection that is lost holds traffic back instead of leaking it, also while connecting again.
+- Connecting again while traffic is blocked does not open the local network before the new tunnel is there, also if
+  the attempt fails. An exception for the server that could not be removed is removed later, and the packet filter is
+  restored even while the rest of the tunnel cannot be.
 - A packet filter refuses what goes around the tunnel: routes that a network hands out, programs bound to a network card,
   and, in a full tunnel, name lookups to the local network. On Linux, virtual machines and containers bridged onto the
   local network are not filtered: their traffic does not go through this computer. Its rules for the server's address
