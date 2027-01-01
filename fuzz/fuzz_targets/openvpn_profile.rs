@@ -22,7 +22,8 @@ fuzz_target!(|text: &str| {
             "<connection>" => connection = true,
             "</connection>" => connection = false,
             _ => {
-                assert!(!connection || !line.contains(['/', '\\']), "{line:?}");
+                // A quotation mark in an argument is written with a backslash.
+                assert!(!connection || !line.replace("\\\"", "").contains(['/', '\\']), "{line:?}");
                 assert!(!line.starts_with("auth-user-pass "), "{line:?}");
             }
         }
