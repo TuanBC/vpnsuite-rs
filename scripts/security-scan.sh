@@ -17,7 +17,8 @@
 # day, not on the change. The push to main, the weekly run and releases check it.
 #
 # Scanners are downloaded to target/tools and checked against the hashes below, those
-# from PyPI against scripts/requirements/security.txt.
+# from PyPI against scripts/requirements/security.txt. Semgrep's rules are fetched by
+# commit.
 # Every check fails if its scanner covered nothing: silence is not a result.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -105,18 +106,30 @@ check_package() {
     echo "ovpn-engine stands alone"
 }
 
+# The public rules, from one commit of their repository: the same commit, the same
+# scan. The registry that "--config p/..." asks has no versions. To update, set the
+# commit and its date; scripts/check-updates.sh says when it is time.
+SEMGREP_RULES=bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3
+SEMGREP_RULES_DATE=2026-12-14
+
+semgrep_rules() {
+    local dir="$tools/semgrep-rules"
+    # --git-dir: without one here, git would answer for this repository.
+    [[ "$(git --git-dir="$dir/.git" rev-parse -q --verify HEAD 2>/dev/null)" == "$SEMGREP_RULES" ]] && return
+    rm -rf "$dir"
+    git init -q "$dir"
+    git -C "$dir" fetch -q --depth 1 "$github/semgrep/semgrep-rules.git" "$SEMGREP_RULES"
+    git -C "$dir" -c advice.detachedHead=false checkout -q "$SEMGREP_RULES"
+}
+
 check_semgrep() {
     python_tools
-    local report="$reports/semgrep.json" args=() rules
-    for rules in p/default p/rust p/c p/python p/github-actions p/secrets p/security-audit p/command-injection \
-        .semgrep/rules.yml; do
-        args+=(--config "$rules")
-    done
-    # Clippy's undocumented_unsafe_blocks does this job better: it wants a reason
-    # for each block instead of reporting them all.
-    args+=(--exclude-rule rust.lang.security.unsafe-usage.unsafe-usage)
+    semgrep_rules
+    local report="$reports/semgrep.json" rules="$tools/semgrep-rules.json"
     semgrep --validate --metrics=off --config .semgrep/rules.yml --quiet
-    semgrep scan --metrics=off --error --json --output "$report" "${args[@]}" . || {
+    "$tools/venv/bin/python" -I scripts/semgrep-rules.py "$tools/semgrep-rules" .semgrep/rules.yml "$rules"
+    semgrep scan --metrics=off --disable-version-check --error --json --output "$report" \
+        --no-rewrite-rule-ids --config "$rules" . || {
         jq -r '.results[] | "\(.path):\(.start.line) \(.check_id)\n    \(.extra.message)"' "$report"
         jq -r '.errors[] | (.message // .long_msg)' "$report"
         fail "semgrep reported findings or could not run"
@@ -125,7 +138,7 @@ check_semgrep() {
         fail "semgrep did not scan the Rust sources"
     # Files it could not parse were not checked.
     jq -r '.errors[] | "note: \(.path // ""): \(.message)"' "$report" | cut -c1-200
-    echo "semgrep: $(jq '.paths.scanned | length' "$report") files, no findings"
+    echo "semgrep: $(jq '.paths.scanned | length' "$report") files, rules of $SEMGREP_RULES_DATE, no findings"
 }
 
 download_trivy() {
@@ -169,6 +182,13 @@ check_dependencies() {
 check_workflows() {
     python_tools
     zizmor --offline --quiet .github
+    download actionlint 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 \
+        "$github/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
+    # Without ShellCheck, actionlint would skip the scripts in the workflows silently.
+    command -v shellcheck >/dev/null || fail "shellcheck is not installed"
+    local files=(.github/workflows/*.yml)
+    actionlint -shellcheck=shellcheck -pyflakes= "${files[@]}"
+    echo "actionlint: ${#files[@]} workflows"
 }
 
 check_cpp() {
