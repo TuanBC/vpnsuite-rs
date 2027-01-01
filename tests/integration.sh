@@ -1063,6 +1063,7 @@ wg_listed() {
         --pidfile "$work/web2.pid" >"$work/web2.log" 2>&1 &
     web2=$!
     check "lists: two web addresses answer directly" until_true 5 from other 10.80.1.2
+    check "  also for a program that picks the adapter" bound 203.0.113.81
 
     ctl options wg --outside 203.0.113.80/32 >/dev/null
     check "an address outside the VPN, connects" ctl connect wg
@@ -1095,16 +1096,18 @@ wg_listed() {
     check "    the rest" never_direct 3 other
     check "      for the adapter too" not bound 203.0.113.81
     check "    what is listed stays reachable" equal "$(listed)" 10.80.1.2
-    ctl connect wrongkey --no-wait >/dev/null
-    check "    connecting again, without an answer, keeps it blocked" never_direct 3 other
+    check "    connecting again is accepted" ctl connect wrongkey --no-wait
+    check "      and without an answer keeps it blocked" never_direct 3 other
+    check "      and it was this attempt" equal "$(ctl --json status | jq -r .profile_name)" wrongkey
     ctl disconnect >/dev/null
     check "  disconnect restores everything" clean
 
     # The VPN's name server does not leave the tunnel, however it is listed, and
     # the VPN server does not go into it.
     for profile in 10.8.0.0/24 198.51.100.10/32; do
-        ctl options wg --outside "$profile" >/dev/null
+        check "$profile can be listed outside" ctl options wg --outside "$profile"
         check "with $profile outside, connects" ctl connect wg
+        check "  the list is in force" status_says "$profile stay outside"
         check "  the tunnel works" equal "$(other)" 10.8.4.2
         check "  the name server answers through it" equal "$(lookup)" 10.8.0.1
         check "  reached through the tunnel" bash -c "ip netns exec ovl-client ip route get 10.8.0.1 | grep -q vpnsuite0"
@@ -1145,14 +1148,16 @@ wg_listed() {
     check "    blocks the listed address" never_direct 3 other
     check "      for the adapter too" not bound 203.0.113.81
     check "    and nothing else" equal "$(listed)" 10.80.1.2
-    ctl connect wrongkey --no-wait >/dev/null
-    check "  connecting again keeps it blocked" never_direct 3 other
+    check "  connecting again is accepted" ctl connect wrongkey --no-wait
+    check "    and keeps it blocked" never_direct 3 other
+    check "    and it was this attempt" equal "$(ctl --json status | jq -r .profile_name)" wrongkey
     ctl disconnect >/dev/null
     check "  disconnect restores everything" clean
 
     # The VPN server's address in the list must not send the tunnel into itself.
-    ctl options wg --only 203.0.113.81/32,198.51.100.10/32 >/dev/null
+    check "the server's own address can be listed" ctl options wg --only 203.0.113.81/32,198.51.100.10/32
     check "with the server's own address listed, connects" ctl connect wg
+    check "  the list is in force" status_says "198.51.100.10/32"
     check "  the tunnel works" equal "$(other)" 10.8.4.2
     ctl disconnect >/dev/null
     check "  disconnect restores everything" clean
@@ -1163,6 +1168,7 @@ wg_listed() {
             --pidfile "$work/web2v6.pid" >"$work/web2v6.log" 2>&1 &
         web2v6=$!
         check "IPv6 lists: works directly" until_true 10 from other6 fd80:1::2
+        check "  also for a program that picks the adapter" bound '[2001:db8:80::81]'
         ctl options wg --only none --outside 2001:db8:80::80/128 >/dev/null
         check "  an address outside, connects" ctl connect wg
         check "    it is reached directly" equal "$(listed6)" fd80:1::2
@@ -1504,9 +1510,14 @@ restart_evil() { # NAME
 }
 no_secret_kept() { # SECRET...
     local secret command
-    for command in status profiles logs; do ctl --json "$command" >"$work/said.$command" 2>&1; done
+    for command in status profiles logs; do
+        ctl --json "$command" >"$work/said.$command" 2>&1 || { echo "cannot read $command"; return 1; }
+    done
+    grep -q . "$work/said.logs" || { echo "the logs are empty"; return 1; }
     for secret in "$@"; do
-        ! grep -rqF -- "$secret" "$work/daemon.log" "$work"/said.* "$work/state" || { echo "kept: $secret"; return 1; }
+        grep -rqF -- "$secret" "$work/daemon.log" "$work"/said.* "$work/state"
+        # 1: searched everything and found nothing.
+        case $? in 1) ;; 0) echo "kept: $secret"; return 1 ;; *) echo "cannot search"; return 1 ;; esac
     done
 }
 
@@ -1557,6 +1568,7 @@ test_codes() {
     check "    nothing leaks" equal "$(web)" ""
     watch_direct
     check "  a wrong code from blocked" refused static test 999999
+    check "    the server got it" equal "$(sent 999999)" 2
     check "    stays blocked" equal "$(state)" blocked
     check "  a new code connects from blocked" sign_in static test 100002
     check "    through the tunnel" via_server
@@ -1594,6 +1606,7 @@ test_codes() {
     ctl disconnect >/dev/null
     check "  disconnect restores everything" clean
     check "  a wrong answer is refused" refused dynamic test 999998
+    check "    by the server" equal "$(sent 999998)" 1
     check "    leaving the network alone" clean
     ctl connect dynamic -u test --password-stdin --no-wait <<<test >/dev/null
     check "  without an answer the question stays" until_true 15 asked
@@ -1624,6 +1637,7 @@ test_codes() {
     ctl disconnect >/dev/null
     check "  disconnect restores everything" clean
     check "  a wrong answer is refused" refused text test 999997
+    check "    by the server" equal "$(sent 999997)" 1
     check "    leaving the network alone" clean
     connect full
     crash_engine
@@ -1638,7 +1652,8 @@ test_codes() {
     check "  disconnect restores everything" clean
 
     # Codes of six digits, long enough not to appear by chance.
-    check "no code in logs, status or files" no_secret_kept 100001 100002 100003 100004 100005 100006 100007 100008
+    check "no code in logs, status or files" no_secret_kept 100001 100002 100003 100004 100005 100006 100007 100008 \
+        999996 999997 999998 999999
     pkill -TERM -f "openvpn --config $work/"
 }
 
@@ -1675,7 +1690,8 @@ test_pkcs12() {
     check "  and said" wrong_bundle_passphrase
     check "  leaving the network alone" clean
     check "  also when it is to be retried" bash -c "
-        ! printf 'test\nwrong\n' | ip netns exec ovl-client timeout 60 '$bin/vpnctl' connect modern -u test --password-stdin --retry >/dev/null 2>&1"
+        ! printf 'test\nwrong\n' | ip netns exec ovl-client timeout 60 '$bin/vpnctl' connect modern -u test --password-stdin --retry >/dev/null 2>'$work/err'"
+    check "    for the passphrase" wrong_bundle_passphrase
     sleep 3
     check "    which it is not" equal "$(state)" disconnected
     for name in modern rc2 empty; do
@@ -1704,6 +1720,7 @@ test_pkcs12() {
     until_true 5 is state blocked
     watch_direct
     check "a wrong passphrase from blocked" refused modern test wrong-passphrase
+    check "  and said" wrong_bundle_passphrase
     check "  stays blocked" equal "$(state)" blocked
     check "  the right one connects" sign_in modern test "$pass"
     check "  through the tunnel" in_tunnel
@@ -1726,6 +1743,7 @@ test_pkcs12() {
     bundle_profile chain keep-ca
     bundle_profile alone keep-ca
     check "without the authority in between, the server refuses" refused alone test "$pass"
+    check "  the certificate" grep -q "VERIFY ERROR.*CN=ovl-lab-client" "$lab_dir/logs/server-full.log"
     ctl disconnect >/dev/null
     check "  leaving nothing" clean
     check "with it in the bundle, beside the profile's CA: connects" sign_in chain test "$pass"
