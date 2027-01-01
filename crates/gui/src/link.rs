@@ -11,8 +11,8 @@ use tokio::sync::mpsc;
 use vpnsuite_protocol::profile::inline_external_files;
 use vpnsuite_protocol::transport::{self, Client};
 use vpnsuite_protocol::{
-    Challenge, Command, Credentials, Event, LeakReport, LogLine, ProfileInfo, ProfileKind, Reply, Sample, ServerMsg,
-    State, Status,
+    Challenge, Command, Credentials, Event, LeakReport, LogLine, ProfileInfo, ProfileKind, ProfileOptions, Reply,
+    Sample, ServerMsg, State, Status,
 };
 
 const RETRY: Duration = Duration::from_secs(2);
@@ -52,6 +52,11 @@ pub enum ToLink {
     ExportLogs(String),
     SaveDiagnostics,
     LeakCheck,
+    /// Store a profile's settings, and say whether that worked.
+    SetOptions {
+        profile_id: String,
+        options: ProfileOptions,
+    },
     /// Try to reach the service again now.
     Retry,
     Notify(Note),
@@ -87,6 +92,8 @@ pub enum ToUi {
         saved: bool,
     },
     Leak(Result<LeakReport, String>),
+    /// The answer to [`ToLink::SetOptions`].
+    OptionsSaved(Result<(), String>),
     /// Whether the desktop shows tray icons.
     TrayHost(bool),
     Answered(Answer),
@@ -243,6 +250,7 @@ struct Session {
     pending: Option<Pending>,
     imports: HashMap<u64, Importing>,
     leak: Option<u64>,
+    options: Option<u64>,
     profiles: HashSet<String>,
 }
 
@@ -441,6 +449,10 @@ async fn session(
                     ToLink::ExportLogs(text) => export(text, deliver.clone()),
                     ToLink::SaveDiagnostics => diagnostics(deliver.clone()),
                     ToLink::LeakCheck => state.leak = Some(client.send(Command::LeakCheck).await.map_err(lost)?),
+                    ToLink::SetOptions { profile_id, options } => {
+                        let command = Command::SetProfileOptions { profile_id, options };
+                        state.options = Some(client.send(command).await.map_err(lost)?);
+                    }
                     ToLink::Retry => {}
                     ToLink::Notify(note) => notify(note),
                 }
@@ -462,7 +474,10 @@ async fn answered(
             if state.pending.as_ref().is_some_and(|p| p.request == id) {
                 state.pending = None;
             }
-            if state.leak == Some(id) {
+            if state.options == Some(id) {
+                state.options = None;
+                deliver(ToUi::OptionsSaved(Err(capitalize(&e))));
+            } else if state.leak == Some(id) {
                 state.leak = None;
                 deliver(ToUi::Leak(Err(capitalize(&e))));
             } else if let Some(mut importing) = importing {
@@ -490,6 +505,10 @@ async fn answered(
         Reply::LeakCheck(report) => {
             state.leak = None;
             deliver(ToUi::Leak(Ok(report)));
+        }
+        Reply::Ok if state.options == Some(id) => {
+            state.options = None;
+            deliver(ToUi::OptionsSaved(Ok(())));
         }
         // Commands the UI sends without waiting.
         Reply::Ok | Reply::Status(_) => {}

@@ -113,6 +113,24 @@ export global AppState {
     // Not needed to answer a question that ended the session
     in property <bool> ask-password: true;
 
+    // The page for a profile's own settings
+    in-out property <bool> editing;
+    in property <ProfileRow> editing-for;
+    in-out property <string> option-dns;
+    in-out property <string> option-mtu;
+    in-out property <int> option-protocol; // 0 as the profile says, 1 UDP, 2 TCP
+    in-out property <string> option-server;
+    in-out property <bool> option-tls13;
+    in-out property <string> option-proxy;
+    in-out property <bool> option-keep-trying;
+    in-out property <bool> option-block-local;
+    in property <string> option-error;
+    in property <bool> option-saving;
+    callback edit-options(string); // the profile's id
+    callback save-options();
+    callback reset-options();
+    callback close-options();
+
     callback connect(ProfileRow);
     callback submit-credentials();
     callback cancel-credentials();

@@ -14,8 +14,8 @@ use std::time::Instant;
 use vpnsuite_protocol::redact::Redactor;
 use vpnsuite_protocol::time::{iso8601, time_of_day};
 use vpnsuite_protocol::{
-    Challenge, Command, Credentials, Egress, Event, Ipv6Mode, LeakReport, LogLine, MAX_PAUSE_SECS, ProfileInfo, Sample,
-    Secret, State, Status, web_host,
+    Challenge, Command, Credentials, Egress, Event, Ipv6Mode, LeakReport, LogLine, MAX_PAUSE_SECS, ProfileInfo,
+    ProfileOptions, Sample, Secret, State, Status, Transport, web_host,
 };
 
 const MAX_LOGS: usize = 5000;
@@ -316,6 +316,7 @@ impl Ui {
                 }
             }
             ToUi::Unavailable { title, message } => {
+                self.state().set_editing(false);
                 self.state().set_service_available(false);
                 self.state().set_service_title(title.into());
                 self.state().set_service_message(message.into());
@@ -369,6 +370,14 @@ impl Ui {
                 state.set_leak_summary(summary.into());
                 state.set_leak_report(report.into());
                 state.set_leak_bad(bad);
+            }
+            ToUi::OptionsSaved(result) => {
+                let state = self.state();
+                state.set_option_saving(false);
+                match result {
+                    Ok(()) => state.set_editing(false),
+                    Err(e) => state.set_option_error(e.into()),
+                }
             }
             ToUi::TrayHost(found) => {
                 self.tray_host = found;
@@ -441,6 +450,69 @@ impl Ui {
                 self.state().set_asking(false);
             }
             _ => {}
+        }
+    }
+
+    /// Open the page for a profile's settings; with no id, for the profile in use.
+    fn edit_options(&mut self, id: &str) {
+        let id = if id.is_empty() { self.status.profile_id.clone() } else { Some(id.to_owned()) };
+        let Some(profile) = self.profiles.iter().find(|p| Some(&p.id) == id.as_ref()) else { return };
+        let o = &profile.options;
+        let state = self.state();
+        state.set_editing_for(row(profile));
+        let dns: Vec<_> = o.dns.iter().map(ToString::to_string).collect();
+        state.set_option_dns(dns.join(", ").into());
+        state.set_option_mtu(o.mtu.map(|m| m.to_string()).unwrap_or_default().into());
+        state.set_option_protocol(match o.transport {
+            None => 0,
+            Some(Transport::Udp) => 1,
+            Some(Transport::Tcp) => 2,
+        });
+        state.set_option_server(o.server.as_deref().unwrap_or_default().into());
+        state.set_option_tls13(o.tls13);
+        state.set_option_proxy(o.proxy.as_deref().unwrap_or_default().into());
+        state.set_option_keep_trying(o.keep_trying);
+        state.set_option_block_local(o.block_local_network);
+        state.set_option_error(SharedString::new());
+        state.set_option_saving(false);
+        state.set_editing(true);
+    }
+
+    /// What the page says, or what is wrong with it.
+    fn entered_options(&self) -> Result<ProfileOptions, String> {
+        let state = self.state();
+        let text = |t: SharedString| Some(t.trim().to_owned()).filter(|t| !t.is_empty());
+        let dns = state.get_option_dns();
+        let dns = dns.split([',', ' ', ';']).filter(|s| !s.is_empty());
+        let dns = dns.map(|s| s.parse().map_err(|_| format!("\"{s}\" is not an IP address")));
+        let mtu = text(state.get_option_mtu()).map(|m| m.parse().map_err(|_| "The MTU must be a number".to_owned()));
+        let options = ProfileOptions {
+            dns: dns.collect::<Result<_, _>>()?,
+            mtu: mtu.transpose()?,
+            transport: match state.get_option_protocol() {
+                1 => Some(Transport::Udp),
+                2 => Some(Transport::Tcp),
+                _ => None,
+            },
+            server: text(state.get_option_server()),
+            tls13: state.get_option_tls13(),
+            proxy: text(state.get_option_proxy()),
+            keep_trying: state.get_option_keep_trying(),
+            block_local_network: state.get_option_block_local(),
+        };
+        options.check().map_err(link::capitalize)?;
+        Ok(options)
+    }
+
+    fn save_options(&mut self, options: Result<ProfileOptions, String>) {
+        let profile_id = self.state().get_editing_for().id.to_string();
+        match options {
+            Ok(options) => {
+                self.state().set_option_error(SharedString::new());
+                self.state().set_option_saving(true);
+                self.request(ToLink::SetOptions { profile_id, options });
+            }
+            Err(e) => self.state().set_option_error(e.into()),
         }
     }
 
@@ -708,6 +780,15 @@ pub fn wire(window: &AppWindow) {
             }
         });
     });
+    state.on_edit_options(|id| act(|ui| ui.edit_options(&id)));
+    state.on_save_options(|| {
+        act(|ui| {
+            let options = ui.entered_options();
+            ui.save_options(options);
+        });
+    });
+    state.on_reset_options(|| act(|ui| ui.save_options(Ok(ProfileOptions::default()))));
+    state.on_close_options(|| act(|ui| ui.state().set_editing(false)));
     state.on_submit_credentials(|| {
         with_ui(|ui| {
             let window = ui.window.clone_strong(); // so `ui` stays free to change

@@ -438,6 +438,52 @@ fn enter_goes_through_every_field_of_the_sign_in() {
 }
 
 #[test]
+fn the_settings_of_a_profile_are_shown_checked_and_saved() {
+    let (window, mut rx) = lab(Settings::default());
+    window.window().set_size(slint::LogicalSize::new(400., 2000.));
+    let state = window.global::<AppState>();
+    let mut a = profile("a", "work", false);
+    a.options = ProfileOptions { mtu: Some(1400), block_local_network: true, ..Default::default() };
+    snapshot(vec![a], Status::default());
+    settle();
+    sent(&mut rx);
+    state.invoke_edit_options("a".into());
+    settle();
+    assert!(state.get_editing() && labelled(&window, "Name servers"));
+    assert_eq!((state.get_option_mtu().as_str(), state.get_option_block_local()), ("1400", true));
+
+    // What cannot be right is said here, and nothing is sent.
+    for (dns, mtu) in [("router", ""), ("127.0.0.1", ""), ("", "9"), ("", "big")] {
+        state.set_option_dns(dns.into());
+        state.set_option_mtu(mtu.into());
+        state.invoke_save_options();
+        assert!(!state.get_option_error().is_empty() && sent(&mut rx).is_empty(), "{dns} {mtu}");
+    }
+    state.set_option_dns("10.0.0.1, 10.0.0.2".into());
+    state.set_option_mtu("".into());
+    state.set_option_protocol(2);
+    state.invoke_save_options();
+    let requests = sent(&mut rx);
+    let [ToLink::SetOptions { profile_id, options }] = &requests[..] else { panic!("not sent") };
+    assert_eq!((profile_id.as_str(), options.dns.len(), options.mtu), ("a", 2, None));
+    assert_eq!((options.transport, options.block_local_network), (Some(Transport::Tcp), true));
+
+    // A refusal of the service keeps the page open; success closes it.
+    update(ToUi::OptionsSaved(Err("No".into())));
+    assert!(state.get_editing() && state.get_option_error() == "No" && !state.get_option_saving());
+    state.invoke_reset_options();
+    let requests = sent(&mut rx);
+    assert!(matches!(&requests[..], [ToLink::SetOptions { options, .. }] if options.is_default()));
+    update(ToUi::OptionsSaved(Ok(())));
+    assert!(!state.get_editing());
+
+    state.invoke_edit_options("a".into());
+    settle();
+    press(&window, Key::Escape);
+    assert!(!state.get_editing() && sent(&mut rx).is_empty(), "Escape leaves it");
+}
+
+#[test]
 fn a_wrong_passphrase_is_said_in_plain_words() {
     let (window, _rx) = lab(Settings::default());
     update(ToUi::Message(Kind::Error, "PKey::parse_pem: error:1C800064:Provider routines::bad decrypt".into()));

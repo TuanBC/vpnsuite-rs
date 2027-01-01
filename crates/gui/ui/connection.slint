@@ -148,6 +148,12 @@ component SessionCard inherits Card {
 
         if AppState.profile-weakness != "": Weakness { text: AppState.profile-weakness; }
 
+        if AppState.session-profile != "" || AppState.phase == Phase.blocked: ActionButton {
+            text: "Settings of this profile";
+            height: 34px;
+            clicked => { AppState.edit-options(""); }
+        }
+
         if AppState.question-waiting: ActionButton {
             text: "Answer the VPN's question";
             primary: true;
@@ -308,6 +314,11 @@ component ProfileCard inherits Card {
         if root.profile.weakness != "": Weakness { text: root.profile.weakness; }
         if root.mode == 1: VerticalLayout {
             spacing: 6px;
+            ActionButton {
+                text: "Settings";
+                height: 34px;
+                clicked => { root.mode = 0; AppState.edit-options(root.profile.id); }
+            }
             ActionButton {
                 text: "Rename";
                 height: 34px;

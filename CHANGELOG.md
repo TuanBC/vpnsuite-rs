@@ -16,7 +16,7 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - Sign-in with a browser (`WEB_AUTH`, `OPEN_URL`, pending authentication): the app shows the server's page and opens it
   only when you ask, `vpnctl connect` prints it. Tested against an OpenVPN 2.6 server with a stand-in for the web page,
   not with a real identity provider; on Windows it is built only.
-- Settings per profile, with `vpnctl options` (not yet in the app): own DNS servers and MTU; for OpenVPN also UDP or
+- Settings per profile, in the app (**…** → **Settings**) and with `vpnctl options`: own DNS servers and MTU; for OpenVPN also UDP or
   TCP, one of the profile's servers, TLS 1.3 or newer, an HTTP proxy, and not giving up a first connection.
 - A setting per profile to block the local network while connected (`vpnctl options NAME --local-network block`).
   DHCP and IPv6 neighbor discovery keep working; by default the local network stays reachable, as before. Tested on

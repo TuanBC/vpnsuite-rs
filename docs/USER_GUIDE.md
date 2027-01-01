@@ -126,8 +126,9 @@ certificate. The profile is still used.
 
 ### Settings of a profile
 
-A profile can have settings of its own, on top of what it says itself. They are set on the command line (the app has no
-page for them yet) and apply from the next connect:
+A profile can have settings of its own, on top of what it says itself. In the app, choose **Settings** under the profile's
+**…** button (for the profile in use: **Settings of this profile**). They apply from the next connect. On the command
+line:
 
 ```bash
 vpnctl options office                                   # show them
