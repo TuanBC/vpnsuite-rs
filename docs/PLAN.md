@@ -83,22 +83,24 @@ with a lab proxy). The app's page for these settings is **built**: tested on the
 
 Importing a profile from an `https` address is **built**: unit tests against a server in the test process; no public
 server was tried, and the app's dialog was not used in a running window. Lists of networks kept outside the VPN, or alone
-inside it, are **done** on Linux (group `routing`, IPv6 in a virtual machine); **open:** WireGuard and Windows.
+inside it, are **done** on Linux (group `routing`, IPv6 in a virtual machine); WireGuard is covered by group `wireguard`;
+**open:** Windows.
 
 One-time codes (`static-challenge`, the dynamic challenge `CRV1`, and `CR_TEXT` questions during sign-in) are **built**. On
 2026-12-31 the daemon, `vpnctl` and the engine passed a session of each kind with an OpenVPN 2.6 server, run by hand on
 Linux, and the app's dialogs were checked against a stand-in for the daemon. With `static-challenge ... concat` the code is
 part of the password; the engine does not let OpenVPN 3 send it again when the server refuses its session token (checked by
-hand with the engine alone against an OpenVPN 2.6 server with `auth-gen-token`). **Open:** a group in
-`tests/integration.sh`.
+hand with the engine alone against an OpenVPN 2.6 server with `auth-gen-token`). The group `codes` of
+`tests/integration.sh` covers each kind, and the session token, with an OpenVPN 2.6 server. Without a session token, OpenVPN 3
+signs in again with the used code after a lost session; the server refuses it and the session ends Blocked.
 
 PKCS#12 bundles are **built**. The client puts the file into the profile as `<pkcs12>`, and the engine helper, which has no
 privileges, turns it into PEM in memory. Checked by hand on 2026-12-31 with bundles from OpenSSL 3 (AES, and RC2 with
 `-legacy`) against an OpenVPN 2.6 server; the AES one also with the Windows build under Wine. The MinGW build used under Wine
 has OpenSSL without the legacy provider, so it cannot read RC2 bundles. The released engine is built with MSVC and vcpkg,
 whose static OpenSSL has that provider built in, going by its build files: RC2 bundles should work there, but that is not
-built or tested here. **Open:** a group in `tests/integration.sh`; a bundle with
-intermediate certificates.
+built or tested here. The group `pkcs12` of `tests/integration.sh` covers bundles with AES, RC2 and an empty passphrase, and
+one with an intermediate certificate, on Linux.
 
 ### Old OpenVPN profiles
 
