@@ -18,8 +18,15 @@ mkdir -p "$out"
 
 scripts/build-tools.sh
 export PATH="$PWD/target/tools:$PATH"
-cmake -S engine -B engine/build/engine -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build engine/build/engine
+# ENGINE_REUSE=1: the engine there was built earlier from these sources, see
+# .github/workflows/package.yml.
+if [[ "${ENGINE_REUSE:-}" == 1 ]]; then
+    [[ -x engine/build/engine/ovpn3-engine ]] || { echo "there is no engine to reuse" >&2; exit 1; }
+    engine/build/engine/ovpn3-engine --version
+else
+    cmake -S engine -B engine/build/engine -G Ninja -DCMAKE_BUILD_TYPE=Release
+    cmake --build engine/build/engine
+fi
 cargo auditable build --locked --release --workspace
 cargo auditable build --locked --release -p ovpn-engine --example connect # tested like the rest
 TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}" OUT_DIR="$out" VERSION="$VPNSUITE_VERSION" packaging/linux/build-deb.sh
