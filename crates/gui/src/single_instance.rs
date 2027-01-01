@@ -1,4 +1,6 @@
 //! One window per user: a second start hands its files to the first and ends.
+//! Another user may have taken the socket or pipe name first, so the files are
+//! only sent to, and taken from, this user.
 
 use std::path::PathBuf;
 
@@ -42,8 +44,12 @@ pub fn acquire(files: &[PathBuf], deliver: impl Fn(Vec<PathBuf>) + Send + 'stati
 fn acquire_at(path: &std::path::Path, files: &[PathBuf], deliver: impl Fn(Vec<PathBuf>) + Send + 'static) -> bool {
     use std::io::{Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
+    use vpnsuite_protocol::same_user;
     let hand_over = || {
         let Ok(mut running) = UnixStream::connect(path) else { return false };
+        if !same_user::peer_is_me(&running) {
+            return false; // somebody else listens there
+        }
         let _ = running.write_all(&encode(files));
         true
     };
@@ -71,7 +77,7 @@ fn acquire_at(path: &std::path::Path, files: &[PathBuf], deliver: impl Fn(Vec<Pa
     if let Ok(listener) = UnixListener::bind(path) {
         std::thread::spawn(move || {
             let _held = lock; // for as long as the program runs
-            for stream in listener.incoming().flatten() {
+            for stream in listener.incoming().flatten().filter(same_user::peer_is_me) {
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                 let mut bytes = Vec::new();
                 let _ = stream.take(MAX_HANDOVER).read_to_end(&mut bytes);
@@ -84,28 +90,41 @@ fn acquire_at(path: &std::path::Path, files: &[PathBuf], deliver: impl Fn(Vec<Pa
 
 #[cfg(windows)]
 pub fn acquire(files: &[PathBuf], deliver: impl Fn(Vec<PathBuf>) + Send + 'static) -> bool {
+    match vpnsuite_protocol::same_user::own_pipe_name("vpnsuite-gui") {
+        Ok(name) => acquire_at(&name, files, deliver),
+        Err(_) => true,
+    }
+}
+
+#[cfg(windows)]
+fn acquire_at(name: &str, files: &[PathBuf], deliver: impl Fn(Vec<PathBuf>) + Send + 'static) -> bool {
+    use std::io::{ErrorKind, Write};
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+    use tokio::io::AsyncReadExt;
+    use vpnsuite_protocol::same_user::{create_own_pipe, open_own_pipe};
     const ERROR_NO_DATA: i32 = 232;
-    let name = format!(r"\\.\pipe\vpnsuite-gui-{}", std::env::var("USERNAME").unwrap_or_default());
+    let name = name.to_owned();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
     // `Err` says whether to run; `Ok` is the pipe of the first copy.
     let first = runtime.block_on(async {
         for _ in 0..40 {
-            if let Ok(mut running) = ClientOptions::new().open(&name) {
-                let _ = running.write_all(&encode(files)).await;
-                let _ = running.flush().await;
-                return Err(false);
+            match open_own_pipe(&name) {
+                Ok(mut running) => {
+                    let _ = running.write_all(&encode(files));
+                    return Err(false);
+                }
+                // Somebody else's: no handing over, but this user still gets a window.
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => return Err(true),
+                Err(_) => {}
             }
             // Made here, not in the thread, so that of several started at once
             // only one succeeds and the others find it.
-            if let Ok(server) = ServerOptions::new().first_pipe_instance(true).create(&name) {
+            if let Ok(server) = create_own_pipe(&name, true) {
                 return Ok(server);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        Err(false) // there is one, too busy to answer
+        Err(true) // it does not answer: better a second window than none
     });
     let mut server = match first {
         Ok(server) => server,
@@ -120,7 +139,7 @@ pub fn acquire(files: &[PathBuf], deliver: impl Fn(Vec<PathBuf>) + Send + 'stati
                     Err(e) => e.raw_os_error() == Some(ERROR_NO_DATA),
                 };
                 // The next instance first, so that there is always one.
-                let Ok(next) = ServerOptions::new().create(&name) else { return };
+                let Ok(next) = create_own_pipe(&name, false) else { return };
                 let pipe = std::mem::replace(&mut server, next);
                 if connected {
                     let mut bytes = Vec::new();
@@ -135,12 +154,24 @@ pub fn acquire(files: &[PathBuf], deliver: impl Fn(Vec<PathBuf>) + Send + 'stati
     true
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
+    #[cfg(windows)]
+    #[test]
+    fn a_second_start_hands_over_its_files_through_the_pipe() {
+        let program = format!("vpnsuite-gui-test-{}", std::process::id());
+        let name = vpnsuite_protocol::same_user::own_pipe_name(&program).unwrap();
+        let (tx, rx) = channel();
+        assert!(acquire_at(&name, &[], move |files| tx.send(files).unwrap()));
+        assert!(!acquire_at(&name, &[r"C:\a b.ovpn".into()], |_| {}));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), [PathBuf::from(r"C:\a b.ovpn")]);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_second_start_hands_over_its_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -155,6 +186,7 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn of_several_started_at_once_one_stays() {
         for round in 0..20 {
@@ -190,6 +222,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_socket_left_behind_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
@@ -198,6 +231,7 @@ mod tests {
         assert!(acquire_at(&path, &[], |_| {}));
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_absolute_paths_are_taken() {
         assert_eq!(decode(b"x\n/a\n\n../b\n"), [PathBuf::from("/a")]);

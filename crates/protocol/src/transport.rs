@@ -63,34 +63,11 @@ async fn open(address: &str) -> io::Result<Stream> {
 /// administrators, though.
 #[cfg(windows)]
 fn check_server(pipe: &std::fs::File) -> io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
-    use windows_sys::Win32::Security::{
-        IsWellKnownSid, OWNER_SECURITY_INFORMATION, WinBuiltinAdministratorsSid, WinLocalSystemSid,
-    };
-    let (mut owner, mut descriptor) = (null_mut(), null_mut());
-    // SAFETY: the pipe is open. The owner points into the descriptor, which is
-    // ours to free afterwards.
-    let trusted = unsafe {
-        let code = GetSecurityInfo(
-            pipe.as_raw_handle(),
-            SE_KERNEL_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            &mut owner,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            &mut descriptor,
-        );
-        if code != 0 {
-            return Err(io::Error::from_raw_os_error(code.cast_signed()));
-        }
-        let trusted = [WinLocalSystemSid, WinBuiltinAdministratorsSid].iter().any(|k| IsWellKnownSid(owner, *k) != 0);
-        LocalFree(descriptor);
-        trusted
-    };
+    use windows_sys::Win32::Security::{IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid};
+    let trusted = crate::same_user::owner(pipe, |owner| {
+        // SAFETY: `owner` passes a valid SID.
+        [WinLocalSystemSid, WinBuiltinAdministratorsSid].iter().any(|k| unsafe { IsWellKnownSid(owner, *k) } != 0)
+    })?;
     if trusted { Ok(()) } else { Err(io::Error::other("another program poses as the VPN Suite service")) }
 }
 

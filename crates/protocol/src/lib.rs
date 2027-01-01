@@ -8,6 +8,7 @@ pub mod crash;
 pub mod options;
 pub mod profile;
 pub mod redact;
+pub mod same_user;
 pub mod time;
 pub mod transport;
 
