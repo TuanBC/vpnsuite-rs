@@ -150,8 +150,17 @@ impl<B: Backend> Controller<B> {
                 }
             }
         } else if self.holding() {
-            if let Egress::Direct(dev) = &ipv4 {
+            // A split tunnel leaves the rest alone, unless nothing is held at all,
+            // which must be said.
+            if let Egress::Direct(dev) = &ipv4
+                && (!self.net.is_protecting() || self.net.refuses(PROBE_V4))
+            {
                 problems.push(format!("traffic should be blocked, but leaves through {dev}"));
+            }
+            if let Egress::Direct(dev) = &ipv6
+                && self.net.refuses(PROBE_V6)
+            {
+                problems.push(format!("IPv6 traffic should be blocked, but leaves through {dev}"));
             }
         } else if !self.net.is_active() {
             if ipv4 == Egress::Tunnel || ipv6 == Egress::Tunnel {
@@ -159,6 +168,24 @@ impl<B: Backend> Controller<B> {
             }
             if self.net.needs_recovery() && self.session.is_none() {
                 problems.push("some network settings have not been restored yet".into());
+            }
+        }
+        if (self.net.is_active() || self.holding()) && self.net.filter_missing()? {
+            problems.push(
+                "the packet filter is missing or changed: the local network, where it is blocked, and programs that \
+                 choose the network card themselves are not held"
+                    .into(),
+            );
+        }
+        if self.net.is_active() {
+            for (net, dev, way) in self.net.excluded_astray()? {
+                let way = match way {
+                    None => "into the tunnel".to_owned(),
+                    Some(vpnsuite_core_net::Egress::Dev(other)) => format!("through {}", printable(&other)),
+                    Some(vpnsuite_core_net::Egress::Unreachable) => "nowhere".to_owned(),
+                };
+                let dev = printable(&dev);
+                problems.push(format!("{net} is to be reached through {dev} outside the VPN, but goes {way}"));
             }
         }
         Ok(LeakReport { ipv4, ipv6, dns, problems })

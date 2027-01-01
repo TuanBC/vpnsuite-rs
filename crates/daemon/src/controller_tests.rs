@@ -399,6 +399,32 @@ fn disconnecting_while_blocked_opens_traffic() {
     assert!(lab.net.ours().is_empty());
 }
 
+fn leaks(lab: &mut Lab) -> Vec<String> {
+    match lab.c.command(Command::LeakCheck).unwrap() {
+        Reply::LeakCheck(report) => report.problems,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_leak_check_looks_at_ipv6_and_the_filter_while_holding() {
+    let mut lab = Lab::new();
+    lab.blocked();
+    assert_eq!(leaks(&mut lab), Vec::<String>::new());
+    lab.net.world().firewall = None;
+    assert!(leaks(&mut lab).iter().any(|p| p.contains("packet filter")));
+    lab.net.world().routes.retain(|r| !(r.ours && r.dest.addr().is_ipv6()));
+    lab.net.world().routes.push(KernelRoute {
+        dest: "::/0".parse().unwrap(),
+        dev: "eth0".into(),
+        gateway: None,
+        metric: 100,
+        unreachable: false,
+        ours: false,
+    });
+    assert!(leaks(&mut lab).iter().any(|p| p.starts_with("IPv6 traffic should be blocked")));
+}
+
 #[test]
 fn a_first_connect_that_fails_leaves_the_network_alone() {
     let mut lab = Lab::new();

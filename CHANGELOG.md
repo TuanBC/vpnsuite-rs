@@ -9,6 +9,8 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 
 - Desktop VPN client for OpenVPN (OpenVPN 3 Core) and WireGuard, with a **Pause** button that keeps the session signed
   in. Graphical program `vpn-gui` and command line `vpnctl`.
+- `vpnctl leak-check` also says when IPv6 should be blocked and is not, when the packet filter is missing or changed,
+  and when a network that is to stay outside the VPN does not.
 - The app's window can be used at its smallest size: it scrolls where the content is longer, and Rename, Delete and
   the sign-in work from the keyboard. Looked at on a virtual X display on Linux only.
 - Import a profile from an `https://` address, in the app (**Import from a link**) and with `vpnctl import URL`. The
