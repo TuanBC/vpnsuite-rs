@@ -141,3 +141,5 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - Passwords and keys are wiped from more of the memory they pass through, the service and its helpers write no core
   dumps on Linux, and the Windows setup tells the system to keep the service and the engine out of its error reports
   (not the portable version, which changes no such setting).
+- What the OpenVPN engine or a library of it prints to standard error is only written to the log, never read as a
+  message of the engine.

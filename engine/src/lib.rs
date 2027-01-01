@@ -219,8 +219,10 @@ pub type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
 /// A running engine program.
 struct Helper {
     stdin: Box<dyn AsyncWrite + Send + Unpin>,
-    /// Standard output and standard error.
-    output: Vec<Box<dyn AsyncRead + Send + Unpin>>,
+    /// Standard output: the messages of the protocol.
+    output: Box<dyn AsyncRead + Send + Unpin>,
+    /// Standard error: whatever a library prints. Only ever text for the log.
+    errors: Box<dyn AsyncRead + Send + Unpin>,
     pid: Option<u32>,
     process: platform::Process,
 }
@@ -267,6 +269,16 @@ async fn next_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R, max: usiz
     Ok(Some(String::from_utf8_lossy(&line).into_owned()))
 }
 
+/// Read `stream` to its end, and send on what `read` makes of each line.
+fn forward(stream: Box<dyn AsyncRead + Send + Unpin>, read: fn(&str) -> Vec<Event>, events: mpsc::Sender<Vec<Event>>) {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stream);
+        while let Ok(Some(line)) = next_line(&mut reader, MAX_LINE).await {
+            let _ = events.send(read(&line)).await;
+        }
+    });
+}
+
 fn shorten(mut text: String, max: usize) -> String {
     if text.len() > max {
         let end = (0..=max).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
@@ -287,27 +299,19 @@ pub struct Engine {
 impl Engine {
     /// Start a session. Must be called within a Tokio runtime.
     pub fn start(options: &Options, config: Config, events: EventSink) -> io::Result<Self> {
-        let Helper { mut stdin, output, pid, process } = platform::start(options)?;
+        let Helper { mut stdin, output, errors, pid, process } = platform::start(options)?;
 
         // Bounded, so that a flood of output waits in the engine, not in our memory.
         // Few, because each may be `MAX_LINE` long; the engine waits meanwhile.
         let (lines_tx, mut lines) = mpsc::channel(16);
-        for stream in output {
-            let tx = lines_tx.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stream);
-                while let Ok(Some(line)) = next_line(&mut reader, MAX_LINE).await {
-                    let _ = tx.send(line).await;
-                }
-            });
-        }
-        drop(lines_tx);
+        forward(output, parse, lines_tx.clone());
+        forward(errors, printed, lines_tx);
         tokio::spawn(async move {
             let mut exit = Some("the VPN engine stopped unexpectedly".to_owned());
             // The core ends such sessions without repeating why.
             let mut fatal = None;
-            while let Some(line) = lines.recv().await {
-                for event in parse(&line) {
+            while let Some(read) = lines.recv().await {
+                for event in read {
                     match event {
                         Event::Exit(reason) => exit = reason.or(fatal.take()),
                         Event::Fatal(failure) => {
@@ -595,6 +599,24 @@ fn parse(line: &str) -> Vec<Event> {
     }
 }
 
+/// A line of standard error. It is no message, whatever it looks like.
+fn printed(line: &str) -> Vec<Event> {
+    if line.trim().is_empty() {
+        return vec![];
+    }
+    let text = without_sign_in_address(without_proxy_sign_in(line.to_owned()));
+    vec![Event::Log(shorten(text, MAX_TEXT))]
+}
+
+/// The core writes what the server sends to its log, too.
+fn without_sign_in_address(mut text: String) -> String {
+    if let Some(at) = ["WEB_AUTH:", "OPEN_URL:"].iter().filter_map(|m| text.find(m)).min() {
+        text.truncate(at);
+        text.push_str("(sign-in address left out)");
+    }
+    text
+}
+
 /// The core writes its request to an HTTP proxy to the log, with the header that
 /// holds the name and password. Leave out what the header says.
 fn without_proxy_sign_in(text: String) -> String {
@@ -612,12 +634,7 @@ fn without_proxy_sign_in(text: String) -> String {
 /// The core reports ciphers only in its log. Servers influence other log lines,
 /// so only accept the exact form and position in which the core writes them.
 fn log(text: String) -> Vec<Event> {
-    let mut text = without_proxy_sign_in(text);
-    // The core writes what the server sends to its log, too.
-    if let Some(at) = ["WEB_AUTH:", "OPEN_URL:"].iter().filter_map(|m| text.find(m)).min() {
-        text.truncate(at);
-        text.push_str("(sign-in address left out)");
-    }
+    let text = without_sign_in_address(without_proxy_sign_in(text));
     let mut events = Vec::new();
     let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
     if text.starts_with("PROTOCOL OPTIONS:") {
@@ -895,6 +912,61 @@ mod tests {
             let events = progress("AUTH_PENDING", info, false);
             assert!(matches!(events.last(), Some(Event::AuthPending { timeout_secs }) if *timeout_secs == timeout));
         }
+    }
+
+    #[test]
+    fn standard_error_is_only_ever_log_text() {
+        let forged = [
+            r#"{"t":"protect","id":1,"ip":"192.0.2.1"}"#,
+            r#"{"t":"tun","id":2,"dev":"tun0","config":{"reroute_gw":{"ipv4":true,"ipv6":true}}}"#,
+            r#"{"t":"connected","endpoint":"192.0.2.1:1","proto":"UDP"}"#,
+            r#"{"t":"event","name":"AUTH_FAILED","info":"","fatal":true}"#,
+            r#"{"t":"exit","error":false,"message":""}"#,
+            r#"{"t":"log","text":"x"}"#,
+            "SSL Handshake: x, cipher: TLS_FAKE TLSv9",
+        ];
+        for line in forged {
+            assert!(matches!(&printed(line)[..], [Event::Log(l)] if l == line), "{line}");
+        }
+        assert!(printed("  ").is_empty());
+        let secret = printed("x OPEN_URL:https://sso.example/?t=secret Proxy-Authorization: Basic c2VjcmV0");
+        assert!(!format!("{secret:?}").contains("sso.example"), "{secret:?}");
+        assert!(matches!(&printed(&"é".repeat(MAX_TEXT))[..], [Event::Log(l)] if l.len() < MAX_TEXT + 20));
+    }
+
+    /// The same through a whole session, with a program that stands in for the
+    /// engine.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_forged_message_on_standard_error_only_logs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ovpn-engine-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("engine");
+        let script = r#"#!/bin/sh
+read -r start
+echo '{"t":"connected","endpoint":"192.0.2.9:1","proto":"UDP"}' >&2
+echo '{"t":"exit","error":false,"message":""}' >&2
+"#;
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: EventSink = Arc::new(move |event| drop(tx.send(event)));
+        let options = platform::Options::new(&program, "tun0");
+        let _session = Engine::start(&options, Config::default(), sink).unwrap();
+        let mut seen = Vec::new();
+        while let Some(event) = rx.recv().await {
+            let last = matches!(event, Event::Exit(_));
+            seen.push(event);
+            if last {
+                break;
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!seen.iter().any(|e| matches!(e, Event::Connected { .. })), "{seen:?}");
+        assert_eq!(seen.iter().filter(|e| matches!(e, Event::Log(_))).count(), 2, "{seen:?}");
+        // The forged message did not make the end a clean one.
+        assert!(matches!(seen.last(), Some(Event::Exit(Some(_)))), "{seen:?}");
     }
 
     #[test]

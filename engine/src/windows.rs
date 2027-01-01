@@ -372,7 +372,8 @@ pub fn start(options: &Options) -> io::Result<Helper> {
     let file = |handle: OwnedHandle| tokio::fs::File::from_std(handle.into());
     Ok(Helper {
         stdin: Box::new(file(stdin.into())),
-        output: vec![Box::new(file(stdout.into())), Box::new(file(stderr.into()))],
+        output: Box::new(file(stdout.into())),
+        errors: Box::new(file(stderr.into())),
         pid: Some(pid),
         process,
     })

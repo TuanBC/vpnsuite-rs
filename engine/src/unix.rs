@@ -42,10 +42,8 @@ pub fn start(options: &Options) -> io::Result<Helper> {
         command.spawn().map_err(|e| Error::new(e.kind(), format!("cannot start {}: {e}", program.display())))?;
     Ok(Helper {
         stdin: Box::new(child.stdin.take().ok_or_else(|| Error::other("engine has no stdin"))?),
-        output: vec![
-            Box::new(child.stdout.take().ok_or_else(|| Error::other("engine has no stdout"))?),
-            Box::new(child.stderr.take().ok_or_else(|| Error::other("engine has no stderr"))?),
-        ],
+        output: Box::new(child.stdout.take().ok_or_else(|| Error::other("engine has no stdout"))?),
+        errors: Box::new(child.stderr.take().ok_or_else(|| Error::other("engine has no stderr"))?),
         pid: child.id(),
         process: Process(child),
     })
