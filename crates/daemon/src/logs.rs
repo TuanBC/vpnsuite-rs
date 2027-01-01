@@ -15,6 +15,13 @@ const PAGE_BYTES: usize = 128 * 1024;
 /// A log file that reaches this is set aside, and this many old ones are kept.
 const FILE_BYTES: u64 = 1024 * 1024;
 const OLD_FILES: usize = 2;
+/// Before every line for the journal. Much of it is a server's words, and
+/// systemd takes `<0>` and the like at the start of a line as its priority.
+const PREFIX: &str = "| ";
+
+fn journal_line(message: &str) -> String {
+    format!("{PREFIX}{message}")
+}
 
 #[derive(Default)]
 pub struct Logs {
@@ -94,7 +101,7 @@ impl Logs {
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let message: String = printable(line.trim_end()).chars().take(MAX_LINE).collect();
             self.next_seq += 1;
-            eprintln!("{message}"); // the system journal
+            eprintln!("{}", journal_line(&message)); // the system journal
             if let Some(file) = self.file.take() {
                 match file.write(&format!("{} {severity:?}: {message}\n", utc(unix_ms))) {
                     Ok(file) => self.file = Some(file),
@@ -187,6 +194,17 @@ mod tests {
         (0..2500).for_each(|i| logs.push(0, Severity::Info, &format!("{i} {}", "x".repeat(1000))));
         assert!(std::fs::metadata(&path).unwrap().len() <= FILE_BYTES);
         assert!(std::fs::read_to_string(&path).unwrap().lines().last().unwrap().contains(" 2499 x"));
+    }
+
+    #[test]
+    fn no_line_can_set_its_own_priority() {
+        let mut logs = Logs::default();
+        logs.push(1, Severity::Info, "server said:\n<0>panic\r\n<2>more");
+        let lines: Vec<String> = logs.after(0).iter().map(|l| journal_line(&l.message)).collect();
+        assert_eq!(lines, ["| server said:", "| <0>panic", "| <2>more"]);
+        // The unit tells systemd not to look for a priority at all.
+        let unit = include_str!("../../../packaging/linux/vpnsuite.service");
+        assert!(unit.lines().any(|l| l == "SyslogLevelPrefix=no"));
     }
 
     #[test]

@@ -151,3 +151,4 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - A server's sign-in page is offered only if it is `https`, unless you allow `http` for the profile, and never if its
   address is this computer or a link-local one.
 - Before a profile from a link is saved, every server it names is shown, with its proxy, name servers and routes.
+- Text from a server can no longer set the priority of a line in the system journal.

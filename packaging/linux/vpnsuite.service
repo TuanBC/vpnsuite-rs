@@ -17,6 +17,8 @@ RestartSec=1
 RestartSteps=6
 RestartMaxDelaySec=60
 KillMode=control-group
+# What the daemon writes holds servers' words: "<0>" at the start of a line is text.
+SyslogLevelPrefix=no
 # The second one holds the control socket of user-space WireGuard.
 RuntimeDirectory=vpnsuite wireguard
 RuntimeDirectoryMode=0755
