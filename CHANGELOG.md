@@ -18,6 +18,9 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   not with a real identity provider; on Windows it is built only.
 - Settings per profile, with `vpnctl options` (not yet in the app): own DNS servers and MTU; for OpenVPN also UDP or
   TCP, one of the profile's servers, TLS 1.3 or newer, an HTTP proxy, and not giving up a first connection.
+- A setting per profile to block the local network while connected (`vpnctl options NAME --local-network block`).
+  DHCP and IPv6 neighbor discovery keep working; by default the local network stays reachable, as before. Tested on
+  Linux (IPv4); on Windows it is built only.
 - HTTP proxy for OpenVPN over TCP, from the profile's `http-proxy` or the setting. Proxies that need a sign-in are refused,
   and SOCKS proxies are not supported.
 - WireGuard tries the next address of a server name that has several, when one does not answer.

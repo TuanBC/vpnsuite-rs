@@ -183,6 +183,9 @@ pub struct Firewall {
     /// Refuse name lookups that pass the tunnel by.
     pub block_dns: bool,
     pub helper: Helper,
+    /// The local network, where the user wants it refused; empty if it stays
+    /// reachable. Only DHCP and neighbor discovery still get there.
+    pub local: Vec<IpNet>,
     /// Linux: interfaces to containers and virtual machines on this computer.
     /// What goes there to a private address, lookups included, stays inside.
     pub inside: Vec<String>,

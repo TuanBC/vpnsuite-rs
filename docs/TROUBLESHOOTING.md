@@ -180,6 +180,8 @@ in Windows Credential Manager a generic credential named after the profile's ide
 The packet filter refuses what would go around the tunnel. `vpnctl status` and `vpnctl leak-check` name routes that lead
 past it.
 
+- **Nothing on the local network answers:** the profile may block it. `vpnctl options NAME` shows "Local net blocked";
+  `vpnctl options NAME --local-network allow` undoes that, from the next connect.
 - **Names do not resolve in a full tunnel** and the status says the VPN sent no name server: servers on your local network,
   such as your router, are refused. Add `dhcp-option DNS <address>` (OpenVPN) or `DNS = <address>` (WireGuard) to the
   profile and import it again.

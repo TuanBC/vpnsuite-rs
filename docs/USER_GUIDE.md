@@ -136,12 +136,17 @@ vpnctl options office --proto tcp --tls13               # OpenVPN only
 vpnctl options office --server backup.example.com:443   # one of the profile's servers
 vpnctl options office --proxy proxy.example.com:3128    # HTTP proxy, TCP only
 vpnctl options office --keep-trying                     # no one-minute limit for the first connection
+vpnctl options office --local-network block             # refuse printers and other local devices; "allow" undoes it
 vpnctl options office --reset                           # remove them all
 ```
 
 - **`--dns`** (up to four) replaces the servers that the VPN sends. They are reached **through the tunnel**, also in a split
   tunnel, so they must be reachable over the VPN. With WireGuard their addresses must be within `AllowedIPs`.
 - **`--mtu`** is between 1280 and 9000.
+- **`--local-network block`** is for networks you do not trust: while connected, no other machine on the local network,
+  the router included, can be reached. The computer still gets its address (DHCP) and IPv6 neighbor discovery works. In a
+  split tunnel, a name server on the local network is refused as well, so names may not resolve. Pause or disconnect to
+  reach local devices.
 - **`--proto`** uses this protocol for every server of the profile, on the same ports. The server has to offer it.
 
 ### HTTP proxies

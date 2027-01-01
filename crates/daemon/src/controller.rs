@@ -542,7 +542,7 @@ impl<B: Backend> Controller<B> {
             return;
         }
         let new: Vec<String> = found.iter().filter(|i| !s.intrusions.contains(i)).map(intrusion).collect();
-        s.details.warnings.retain(|w| w == NO_NAME_SERVER || w == ALL_LOOKUPS);
+        s.details.warnings.retain(|w| w == NO_NAME_SERVER || w == ALL_LOOKUPS || w == LOCAL_LOOKUPS);
         s.details.warnings.extend(found.iter().map(intrusion));
         s.intrusions = found;
         for message in new {
@@ -831,6 +831,7 @@ impl<B: Backend> Controller<B> {
         }
         let ports = servers.iter().map(|(_, port, tcp)| (*port, *tcp)).collect();
         self.net.set_server_access(self.tunnels.helper(&profile), ports);
+        self.net.set_local_access(!info.options.block_local_network);
         let literals = servers.iter().filter_map(|(host, ..)| host.parse().ok()).collect();
         let backend = match self.tunnels.start(profile, &credentials, events) {
             Ok(backend) => backend,
@@ -1123,6 +1124,11 @@ impl<B: Backend> Controller<B> {
                     s.backend.ack(id, false);
                     self.log(Severity::Error, &message);
                     return;
+                }
+                let split = s.tunnel.as_ref().is_some_and(|t| !t.full_ipv4);
+                let refused = s.profile.options.block_local_network && split;
+                if refused && !s.details.warnings.iter().any(|w| w == LOCAL_LOOKUPS) {
+                    s.details.warnings.push(LOCAL_LOOKUPS.into());
                 }
                 if result.is_ok() && takes_all_lookups(&self.net, s.tunnel.as_ref()) {
                     s.details.warnings.push(ALL_LOOKUPS.into());
@@ -1518,6 +1524,10 @@ const ALL_LOOKUPS: &str = "This system has no systemd-resolved, so all name look
 /// The network wants a sign-in first; only a hint, as the system says so.
 const PORTAL: &str = "This network seems to want a sign-in on a web page first: open any page in your browser, sign \
     in, then connect again";
+
+/// A split tunnel that refuses the local network, where name servers often are.
+const LOCAL_LOOKUPS: &str = "The local network is blocked, as this profile's settings ask. A name server on it \
+    cannot be reached, so names that the VPN does not answer may not resolve.";
 
 /// A full tunnel refuses name lookups outside itself, so it needs a server inside.
 const NO_NAME_SERVER: &str = "The VPN sent no name server. Name servers on the local network are refused while \

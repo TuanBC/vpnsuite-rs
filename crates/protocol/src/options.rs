@@ -34,6 +34,10 @@ pub struct ProfileOptions {
     pub proxy: Option<String>,
     /// Do not give up a first connection after a while.
     pub keep_trying: bool,
+    /// Refuse the local network while connected. Addresses (DHCP) and IPv6
+    /// neighbor discovery keep working. By default it stays reachable.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub block_local_network: bool,
 }
 
 /// `host:port`, with an IPv6 address in brackets.

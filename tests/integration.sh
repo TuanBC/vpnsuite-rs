@@ -1261,6 +1261,16 @@ VERIFY
     kill "${evils[@]}" 2>/dev/null
 }
 
+lan_ping() { client ping -c1 -W1 "$@" >/dev/null 2>&1; } # ADDRESS [ping options]
+# A DHCP client's request, unicast to the router as for a renewal.
+dhcp_passes() {
+    client python3 -I -c 'import socket
+s = socket.socket(type=socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"eth0")
+s.bind(("", 68))
+s.sendto(b"x", ("10.80.1.1", 67))'
+}
+
 # What the user sets for a profile, and an HTTP proxy.
 test_options() {
     local proxy
@@ -1300,6 +1310,35 @@ test_options() {
     check "  still connected" until_true 10 is state connected
     ctl disconnect >/dev/null
     check "  disconnect restores everything" clean
+
+    # The local network: 10.80.1.50 is another machine on it, like a printer.
+    ip -n ovl-gw1 addr add 10.80.1.50/24 dev "$(ip -n ovl-gw1 -o -4 addr show | awk '$4=="10.80.1.1/24"{print $2}')"
+    original="$(snapshot)"
+    check "by default the local network stays reachable" connect full
+    check "  another machine on it answers" lan_ping 10.80.1.50
+    ctl disconnect >/dev/null
+    check "the local network can be blocked" ctl options full --local-network block
+    check "  is shown" bash -c "ip netns exec ovl-client '$bin/vpnctl' options full | grep -q 'Local net *blocked'"
+    check "  connects" connect full
+    check "  traffic uses the tunnel" in_tunnel
+    check "  another machine on it does not answer" not lan_ping 10.80.1.50
+    check "  nor to a program that picks the adapter" not lan_ping 10.80.1.50 -I eth0
+    check "  nor does the router itself" not lan_ping 10.80.1.1
+    check "  and there is no route to it" bash -c "! ip netns exec ovl-client ip route get 10.80.1.50"
+    check "  a DHCP request still gets out" dhcp_passes
+    check "  no leaks" ctl leak-check
+    check "  pause opens it" ctl pause
+    check "    so the machine answers" lan_ping 10.80.1.50
+    check "  resume closes it" ctl resume
+    check "    again" not lan_ping 10.80.1.50
+    pkill -KILL -x ovpn3-engine
+    check "  a crashed engine keeps it closed" until_true 5 is state blocked
+    check "    for the adapter too" not lan_ping 10.80.1.50 -I eth0
+    check "    and still lets DHCP out" dhcp_passes
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+    check "  which can be undone" bash -c "ip netns exec ovl-client '$bin/vpnctl' options full --local-network allow &&
+        ip netns exec ovl-client '$bin/vpnctl' options full | grep -q 'No settings'"
 
     # The same from the profile itself, by name.
     echo "proxy.test 198.51.100.13" >"$lab_dir/records"

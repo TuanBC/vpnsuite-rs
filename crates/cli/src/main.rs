@@ -160,6 +160,24 @@ struct Changes {
     /// Do not give up a first connection after a minute
     #[arg(long)]
     keep_trying: bool,
+    /// Whether the local network stays reachable while connected (the default).
+    /// DHCP and IPv6 neighbor discovery work either way
+    #[arg(long, value_name = "allow|block", value_parser = parse_local)]
+    local_network: Option<Local>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Local {
+    Allow,
+    Block,
+}
+
+fn parse_local(text: &str) -> Result<Local, String> {
+    match text {
+        "allow" => Ok(Local::Allow),
+        "block" => Ok(Local::Block),
+        _ => Err("use allow or block".into()),
+    }
 }
 
 fn parse_transport(text: &str) -> Result<Transport, String> {
@@ -183,6 +201,9 @@ impl Changes {
         new.proxy = self.proxy.or(new.proxy);
         new.tls13 |= self.tls13;
         new.keep_trying |= self.keep_trying;
+        if let Some(local) = self.local_network {
+            new.block_local_network = local == Local::Block;
+        }
         (self.reset || new != *old).then_some(new)
     }
 }
@@ -205,6 +226,7 @@ fn print_options(o: &ProfileOptions) {
     show("TLS", o.tls13.then(|| "1.3 or newer".into()));
     show("Proxy", o.proxy.clone());
     show("Retry", o.keep_trying.then(|| "keep trying".into()));
+    show("Local net", o.block_local_network.then(|| "blocked".into()));
 }
 
 fn parse_duration(text: &str) -> Result<u64> {

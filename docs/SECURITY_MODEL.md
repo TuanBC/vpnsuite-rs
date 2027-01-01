@@ -65,7 +65,8 @@ Details that matter:
   user id or socket mark, on Windows by program path. **WireGuard on Windows is the exception:** its driver sends from the
   kernel, so any program can reach that address on that UDP port.
 - **Directly connected private and link-local networks**, such as your printer. A public range that the network declares
-  to be local goes through a full tunnel. In a full tunnel, name lookups to local addresses are refused.
+  to be local goes through a full tunnel. In a full tunnel, name lookups to local addresses are refused. A profile can be
+  set to refuse the local network; see below.
 - Networks that the server or profile **excludes**. The app shows them under "Outside the VPN".
 - On Linux, private addresses of **containers and virtual machines** on this computer, and private networks that **another
   tunnel** (a tun or WireGuard interface, such as another VPN) leads to. Name lookups to the latter are refused in a full
@@ -74,6 +75,23 @@ Details that matter:
   local network.
 - Loopback, DHCP, IPv6 neighbor discovery, and on Linux local multicast and broadcast. On Windows a full tunnel refuses
   multicast and broadcast to the local network, so discovering and casting to devices does not work there.
+
+## Blocking the local network
+
+A profile's settings can refuse the local network while it is connected, paused connections aside. The networks on the
+computer's own links get refusing routes, in parts that beat the connected network's own route, and the packet filter
+refuses them and link-local, multicast and broadcast addresses, also to programs bound to a network card. What still gets
+there is DHCP and IPv6 neighbor discovery, and the VPN's own traffic if the server is on the local network. The router
+keeps a route, so that what goes through it works, but the filter refuses traffic to the router itself.
+
+- A network that the VPN routes into the tunnel uses the tunnel, also if the local network has the same addresses.
+  Networks that the server or profile excludes do not open the local network again.
+- Containers, virtual machines and other tunnels on this computer are not the local network. On Windows, virtual adapters
+  (Hyper-V, WSL) are not told apart yet and are treated as local.
+- The filter holds what this computer sends and forwards. Datagrams that other machines send to it still arrive.
+- A DHCP client that renews with an ordinary socket from a server that is not the router cannot reach it, and falls back
+  to broadcasting when the lease nears its end.
+- In a split tunnel, a name server on the local network is refused too.
 
 ## Differences between the platforms
 

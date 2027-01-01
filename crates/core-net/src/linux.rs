@@ -140,12 +140,16 @@ fn ruleset(firewall: &Firewall) -> Result<String> {
     for (net, dev) in firewall.direct.iter().filter(|(_, dev)| plain_name(dev)) {
         rules.push(format!(r#"oifname "{dev}" {} daddr {net} accept"#, family(net.addr().is_ipv6())));
     }
-    rules.push("ip daddr { 169.254.0.0/16, 224.0.0.0/24, 239.0.0.0/8, 255.255.255.255 } accept".into());
-    rules.push("ip6 daddr { fe80::/10, ff02::/16 } accept".into());
+    // Refused with the local network, if the user wants that; what the link
+    // needs has been accepted above.
+    if firewall.local.is_empty() {
+        rules.push("ip daddr { 169.254.0.0/16, 224.0.0.0/24, 239.0.0.0/8, 255.255.255.255 } accept".into());
+        rules.push("ip6 daddr { fe80::/10, ff02::/16 } accept".into());
+    }
     let mut sets = String::new();
     for v6 in [false, true] {
-        let nets: Vec<String> =
-            firewall.refused.iter().filter(|n| n.addr().is_ipv6() == v6).map(ToString::to_string).collect();
+        let nets = firewall.refused.iter().chain(&firewall.local);
+        let nets: Vec<String> = nets.filter(|n| n.addr().is_ipv6() == v6).map(ToString::to_string).collect();
         if nets.is_empty() {
             continue;
         }
@@ -781,6 +785,7 @@ mod tests {
             lookups: vec!["192.168.1.1".parse().unwrap()],
             block_dns: true,
             helper: Helper { uid: Some(990), program: None },
+            local: Vec::new(),
             inside: vec!["cni0".into(), "cali1".into(), "x\"y".into()],
             bridges: vec!["br0".into(), "x\"y".into()],
         };
@@ -808,6 +813,27 @@ mod tests {
         let split = Firewall { block_dns: false, ..firewall.clone() };
         assert!(!ruleset(&split).unwrap().contains("53, 853"));
         assert!(ruleset(&Firewall { tunnel: "a*".into(), ..firewall }).is_err());
+    }
+
+    #[test]
+    fn a_blocked_local_network_keeps_only_what_the_link_needs() {
+        let net = |s: &str| s.parse::<IpNet>().unwrap();
+        let firewall = Firewall {
+            tunnel: "vpnsuite0".into(),
+            local: vec![net("192.168.1.0/24"), net("224.0.0.0/4"), net("fe80::/10"), net("ff00::/8")],
+            ..Firewall::default()
+        };
+        let script = ruleset(&firewall).unwrap();
+        let position = |part: &str| script.find(part).unwrap_or_else(|| panic!("no {part} in {script}"));
+        let refused = position("ip daddr @refused4 reject");
+        position("ip6 daddr @refused6 reject");
+        position("elements = { 192.168.1.0/24, 224.0.0.0/4 }");
+        position("elements = { fe80::/10, ff00::/8 }");
+        for needed in ["udp sport 68 udp dport 67 accept", "udp sport 546 udp dport 547 accept", "nd-neighbor-solicit"]
+        {
+            assert!(position(needed) < refused, "{needed}");
+        }
+        assert!(!script.contains("fe80::/10, ff02::/16 } accept") && !script.contains("224.0.0.0/24"), "{script}");
     }
 
     #[test]

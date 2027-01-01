@@ -247,7 +247,9 @@ pub fn fence(
     };
     for ipv6 in [false, true] {
         let rows = || rows.iter().filter(|r| r.is_ipv6() == ipv6);
-        if !rows().any(Row::guard) {
+        let local: Vec<IpNet> =
+            firewall.iter().flat_map(|f| &f.local).filter(|n| n.addr().is_ipv6() == ipv6).copied().collect();
+        if !rows().any(Row::guard) && local.is_empty() {
             continue;
         }
         for (directions, conditions) in essentials(ipv6) {
@@ -272,8 +274,20 @@ pub fn fence(
                 }
             } else if row.ours() && !(host && firewall.is_some_and(|f| f.lookups.contains(&dest.addr()))) {
                 add(ipv6, &BOTH, true, weight + 2, &only_there);
-            } else if is_local_network(row) && is_usable(row, interfaces) {
+            } else if is_local_network(row)
+                && is_usable(row, interfaces)
+                && !local.iter().any(|net| net.contains(&dest))
+            {
                 add(ipv6, &BOTH, true, weight, &only_there);
+            }
+        }
+        // The local network, where the user wants it refused: on every adapter
+        // but the tunnel's.
+        for &net in &local {
+            let weight = u64::from(net.prefix_len()) * 4;
+            add(ipv6, &BOTH, false, weight + 1, &[Condition::Remote(net)]);
+            if let Some(luid) = tunnel {
+                add(ipv6, &BOTH, true, weight + 2, &[Condition::Remote(net), Condition::Interface(luid)]);
             }
         }
     }
@@ -689,6 +703,21 @@ mod tests {
             helper: Helper { uid: None, program: program.then(|| "engine.exe".into()) },
             ..Firewall::default()
         }
+    }
+
+    #[test]
+    fn a_blocked_local_network_is_refused_but_for_what_the_link_needs() {
+        let mut firewall = firewall(false, false);
+        firewall.local =
+            ["192.168.1.0/24", "224.0.0.0/4", "255.255.255.255/32", "fe80::/10"].map(|n| n.parse().unwrap()).into();
+        let filters = fence(&full_tunnel(), &interfaces(), Some(&firewall), Some(TUN), 0);
+        assert!(!allowed(&filters, ETH, "192.168.1.20", None));
+        assert!(!allowed(&filters, ETH, "224.0.0.251", Some((5353, 5353))));
+        assert!(allowed(&filters, ETH, "255.255.255.255", Some((68, 67))), "DHCP");
+        assert!(allowed(&filters, TUN, "192.168.1.20", None), "the tunnel may carry the same addresses");
+        assert!(filters.iter().any(|f| f.inbound && !f.permit && f.ipv6), "also from the local network");
+        // Neighbor solicitation.
+        assert!(verdict(&filters, ETH, "fe80::1", Some((58, 135, 0)), false));
     }
 
     #[test]
