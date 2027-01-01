@@ -154,6 +154,9 @@ vpnctl options office --reset                           # remove them all
 
 - **`--dns`** (up to four) replaces the servers that the VPN sends. They are reached **through the tunnel**, also in a split
   tunnel, so they must be reachable over the VPN. With WireGuard their addresses must be within `AllowedIPs`.
+- **The VPN's name servers** are reached through the VPN, also where the local network has the same addresses. So is the
+  VPN's own subnet where it is the same as the local network's: other machines there are then not reached at those
+  addresses while connected.
 - **`--mtu`** is between 1280 and 9000.
 - **`--local-network block`** is for networks you do not trust: while connected, no other machine on the local network,
   the router included, can be reached. That also ends a remote login to this computer from the local network, such as
@@ -168,6 +171,7 @@ vpnctl options office --reset                           # remove them all
 A network that only lets you out through a proxy needs an OpenVPN server on TCP. Give the proxy with
 `vpnctl options NAME --proxy HOST:PORT` (add `--proto tcp` if the profile says UDP), or as `http-proxy HOST PORT` in the
 profile. SOCKS proxies are not supported. While connected, only the VPN itself can reach the proxy outside the tunnel.
+Details and `vpnctl status` show the VPN server as the proxy is asked for it, by name or address.
 
 **A proxy that asks for a user name and password:** if the profile says so (`http-proxy HOST PORT auto`, or `basic`,
 `digest`, `ntlm`, `stdin`), VPN Suite asks for them when connecting, beside those of the VPN. Otherwise say so in the
@@ -276,9 +280,10 @@ vpnctl leak-check
 
 It reports where IPv4, IPv6 and DNS traffic would go, and fails if something goes around the tunnel. It also reports routes
 that lead past the tunnel, as a hostile local network may push them (TunnelVision), and public addresses that the network
-claims to be local; the filter holds that traffic. If the VPN supplies no DNS servers, your usual settings stay, but in a
-full tunnel a server on your local network is refused: add `dhcp-option DNS <address>` (OpenVPN) or `DNS = <address>`
-(WireGuard) to the profile and import it again.
+claims to be local; the filter holds that traffic. A local network with public IPv6 addresses is named there too: that
+is usual, and only means that its machines are not reached directly at those addresses. If the VPN supplies no DNS
+servers, your usual settings stay, but in a full tunnel a server on your local network is refused: set **Name servers** in
+the profile's settings (or `vpnctl options NAME --dns ADDRESS`) and connect again.
 
 ### Logs
 

@@ -66,7 +66,8 @@ Details that matter:
   kernel, so any program can reach that address on that UDP port.
 - **Directly connected private and link-local networks**, such as your printer. A public range that the network declares
   to be local goes through a full tunnel. In a full tunnel, name lookups to local addresses are refused. A profile can be
-  set to refuse the local network; see below.
+  set to refuse the local network; see below. The VPN's name servers, and a VPN subnet that is the same as a local
+  network, go through the tunnel all the same.
 - Networks that the server or profile **excludes**. The app shows them under "Outside the VPN".
 - On Linux, private addresses of **containers and virtual machines** on this computer, and private networks that **another
   tunnel** (a tun or WireGuard interface, such as another VPN) leads to. Name lookups to the latter are refused in a full

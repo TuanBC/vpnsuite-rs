@@ -111,14 +111,16 @@ impl<B: Backend> NetManager<B> {
         self.allow_local = allow;
     }
 
-    /// The networks on local links to refuse; none if they are allowed. Those
-    /// to containers, virtual machines and other tunnels are not the local
-    /// network. Link-local ones are left to the filter: routes to them would
-    /// get in the way of neighbor discovery and DHCPv6.
+    /// The networks on local links to refuse; none if they are allowed.
     fn local_nets(&self) -> Result<Vec<IpNet>> {
-        if self.allow_local {
-            return Ok(Vec::new());
-        }
+        if self.allow_local { Ok(Vec::new()) } else { self.link_nets() }
+    }
+
+    /// The networks on local links. Those to containers, virtual machines and
+    /// other tunnels are not the local network. Link-local ones are left to the
+    /// filter: routes to them would get in the way of neighbor discovery and
+    /// DHCPv6.
+    fn link_nets(&self) -> Result<Vec<IpNet>> {
         let others = self.backend.neighbors(&self.dev)?;
         let apart = |dev: &str| others.inside.iter().any(|d| d == dev) || others.routed.iter().any(|(_, d)| d == dev);
         let mut nets = Vec::new();
@@ -155,7 +157,13 @@ impl<B: Backend> NetManager<B> {
     /// neighbor. Refusing routes to it have to go before anything can be routed
     /// through it; the filter refuses the router's own addresses all the same.
     fn open_next_hops(&mut self) -> Result<()> {
-        let local = self.local_nets()?;
+        // Also where the local network is allowed: the VPN's name servers and
+        // subnet may have routes in it, which a router of another network now
+        // needs out of the way. Only private ones; refused public ones stay.
+        let mut local = self.link_nets()?;
+        if self.allow_local {
+            local.retain(is_local);
+        }
         if local.is_empty() {
             return Ok(());
         }
@@ -597,12 +605,18 @@ impl<B: Backend> NetManager<B> {
         // A connected network beats everything less specific, so its refusal
         // comes in parts of it. One that the server routes into the tunnel goes
         // there instead. Later entries win.
-        let local = self.local_nets()?;
-        let hops = if local.is_empty() { Vec::new() } else { self.next_hops()? };
+        let links = self.link_nets();
+        // Refusing them needs to know them; allowing them does not.
+        let links = if self.allow_local { links.unwrap_or_default() } else { links? };
+        let local = if self.allow_local { &[][..] } else { &links[..] };
+        let hops = if links.is_empty() { Vec::new() } else { self.next_hops()? };
         let subnets = config.addresses.iter().filter(|a| a.prefix_len() < a.max_prefix_len());
         let in_local = |dest: &IpNet| local.iter().any(|net| net.contains(dest));
-        // The VPN's name servers where the local network has the same addresses.
-        let servers = config.dns.servers.iter().map(|&ip| IpNet::from(ip)).filter(in_local);
+        // The VPN's name servers where the local network has the same addresses,
+        // whether it is allowed or not: a system without a resolver per link
+        // would ask the local network for them, which a full tunnel refuses.
+        let on_link = |dest: &IpNet| links.iter().any(|net| net.contains(dest));
+        let servers = config.dns.servers.iter().map(|&ip| IpNet::from(ip)).filter(on_link);
         // What the VPN's side needs in the tunnel: its routes, its own subnet and those.
         let theirs: Vec<IpNet> = servers
             .clone()
@@ -618,7 +632,19 @@ impl<B: Backend> NetManager<B> {
                 plan.extend(parts.map(refuse));
             }
         }
-        plan.extend(servers.filter(|s| ipv6 || s.addr().is_ipv4()).map(into_tunnel));
+        // An allowed local network that is the VPN's own subnet as well: the
+        // link's route could win over an equal one, so in parts, which also
+        // leave the routers alone.
+        let mut taken: Vec<IpNet> = servers.clone().filter(|s| ipv6 || s.addr().is_ipv4()).collect();
+        plan.extend(taken.iter().copied().map(into_tunnel));
+        if self.allow_local {
+            let same = subnets.clone().map(IpNet::trunc).filter(|s| links.contains(s));
+            for net in same.filter(|s| ipv6 || s.addr().is_ipv4()) {
+                let parts = around(net, &hops);
+                taken.extend(&parts);
+                plan.extend(parts.into_iter().map(into_tunnel));
+            }
+        }
         if config.full_ipv4 {
             plan.extend(halves(false).map(into_tunnel));
         }
@@ -678,7 +704,9 @@ impl<B: Backend> NetManager<B> {
         let guarded = |r: &&Route| matches!(&r.target, Target::Dev { dev, .. } if *dev == config.dev);
         // Except over a router in a refused local network: `open_next_hops` takes
         // such a route away again at every look. The filter refuses it there.
-        let leads_home = |r: &&Route| !(in_local(&r.dest) && hops.iter().any(|hop| r.dest.contains(hop)));
+        let leads_home = |r: &&Route| {
+            !((in_local(&r.dest) || taken.contains(&r.dest)) && hops.iter().any(|hop| r.dest.contains(hop)))
+        };
         let guards = unique.iter().filter(guarded).filter(leads_home);
         let guards = guards.map(|r| Route { dest: r.dest, target: Target::Unreachable });
         let mut all: Vec<Route> = guards.collect();
@@ -1318,6 +1346,33 @@ mod tests {
 
         m.teardown().unwrap();
         assert!(s.ours().is_empty() && s.fake.0.lock().unwrap().firewall.is_none());
+    }
+
+    #[test]
+    fn an_allowed_local_network_yields_the_vpns_name_servers_and_subnet() {
+        let s = Setup::new();
+        let lan = |net: &str| KernelRoute { gateway: None, ..kernel(net, "eth0", "10.0.0.1", 0) };
+        {
+            let mut w = s.fake.0.lock().unwrap();
+            // The VPN's subnet is on the link too, and another network there
+            // holds the second name server, which is also a router.
+            w.routes.extend([lan("10.8.0.0/24"), lan("10.0.0.0/24")]);
+            w.routes.push(kernel("0.0.0.0/0", "eth0", "10.0.0.1", 100));
+        }
+        let mut m = s.manager();
+        m.protect(ip("5.5.5.5")).unwrap();
+        let mut config = full();
+        config.dns.servers = vec![ip("10.8.0.1"), ip("10.0.0.1")];
+        m.activate(&config).unwrap();
+
+        let ours = s.ours();
+        let has = |route: &str| ours.iter().any(|r| r == route);
+        assert!(has("10.8.0.1/32 tun") && has("10.0.0.1/32 tun"), "{ours:?}");
+        assert!(has("10.8.0.0/25 tun") && has("10.8.0.128/25 tun"), "{ours:?}");
+        assert!(!has("10.0.0.1/32 block"), "a route through that router can still be added: {ours:?}");
+        assert!(!ours.iter().any(|r| r.starts_with("10.0.0.") && r != "10.0.0.1/32 tun"), "the rest stays: {ours:?}");
+        m.teardown().unwrap();
+        assert!(s.ours().is_empty());
     }
 
     #[test]

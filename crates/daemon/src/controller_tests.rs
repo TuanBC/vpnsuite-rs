@@ -5,7 +5,8 @@ use std::net::Ipv4Addr;
 use std::sync::{Mutex, MutexGuard};
 use vpnsuite_backend::{BackendEvent, Failure};
 use vpnsuite_core_net::{
-    DnsBackup, DnsConfig, DnsServer, Egress as Way, FileState, Firewall, IpNet, KernelRoute, ProcessRef, Route, Target,
+    DnsBackup, DnsConfig, DnsServer, Egress as Way, FileState, Firewall, Intrusion, IpNet, KernelRoute, ProcessRef,
+    Route, Target,
 };
 
 /// What the fake network holds, and what it is told to fail at.
@@ -712,6 +713,14 @@ fn a_full_tunnel_without_a_name_server_warns() {
     let split = TunnelConfig { full_ipv4: false, dns: DnsConfig::default(), ..full() };
     lab.event(BackendEvent::Tunnel { id: 5, config: Box::new(split) });
     assert!(warnings(&lab).is_empty());
+}
+
+#[test]
+fn a_public_ipv6_prefix_on_the_link_is_not_called_a_claim() {
+    let found = |net: &str| intrusion(&Intrusion { net: net.parse().unwrap(), dev: "eth0".into(), claimed: true });
+    let v6 = found("2001:db8:1::/64");
+    assert!(v6.contains("as many networks do") && !v6.contains("claims"), "{v6}");
+    assert!(found("192.0.2.0/24").contains("claims the public addresses 192.0.2.0/24"));
 }
 
 #[test]
