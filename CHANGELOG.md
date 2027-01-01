@@ -143,3 +143,5 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   (not the portable version, which changes no such setting).
 - What the OpenVPN engine or a library of it prints to standard error is only written to the log, never read as a
   message of the engine.
+- Inside a `<connection>` block of a profile only the settings of one server's connection are kept, and none with a
+  path.

@@ -86,6 +86,24 @@ const ALLOWED: &[&str] = &[
     "verify-x509-name",
 ];
 
+/// The directives that may also stand in a `<connection>` block: those that say
+/// how to reach one server. None of their arguments is a path.
+const IN_CONNECTION: &[&str] = &[
+    "connect-retry",
+    "connect-timeout",
+    "explicit-exit-notify",
+    "float",
+    "link-mtu",
+    "mssfix",
+    "nobind",
+    "port",
+    "proto",
+    "remote",
+    "rport",
+    "server-poll-timeout",
+    "tun-mtu",
+];
+
 /// Dropped without a warning: common, harmless, and handled by the daemon.
 const IGNORED: &[&str] = &[
     "block-outside-dns",
@@ -316,13 +334,35 @@ fn parse_items(text: &str) -> Result<Vec<Item>, ProfileError> {
             }
         }
         items.push(if tag == "connection" {
-            let entries = body.iter().map(|l| tokenize(l)).collect::<Result<Vec<_>, _>>().map_err(at)?;
-            Item::Connection(entries.into_iter().filter(|t| !t.is_empty()).collect())
+            Item::Connection(connection_entries(&body).map_err(at)?)
         } else {
             Item::Inline { tag: tag.to_owned(), lines: body }
         });
     }
     Ok(items)
+}
+
+/// The lines of a `<connection>` block. Of a block inside it only the tag is
+/// kept, as `<tag>`: what it holds, which may be a key, must not be read as
+/// directives and named in warnings.
+fn connection_entries(body: &[String]) -> Result<Vec<Vec<String>>, ProfileError> {
+    let mut entries = Vec::new();
+    let mut lines = body.iter();
+    while let Some(line) = lines.next() {
+        let Some(tag) = opening_tag(line) else {
+            let tokens = tokenize(line)?;
+            if !tokens.is_empty() {
+                entries.push(tokens);
+            }
+            continue;
+        };
+        let close = format!("</{tag}>");
+        if !lines.by_ref().any(|l| l.trim_start().starts_with(&close)) {
+            return err(format!("<{tag}> is never closed"));
+        }
+        entries.push(vec![format!("<{tag}>")]);
+    }
+    Ok(entries)
 }
 
 fn render_items(items: &[Item]) -> String {
@@ -565,11 +605,22 @@ impl Profile {
                 Item::Connection(entries) => {
                     let mut kept = Vec::new();
                     for tokens in entries {
-                        if tokens[0] == "http-proxy" {
+                        let name = tokens[0].trim_start_matches('<').trim_end_matches('>');
+                        if name == "http-proxy" {
                             return err("\"http-proxy\" is only supported outside <connection> blocks");
                         }
-                        if keep(&tokens, &mut dropped)? {
+                        if let Some(reason) = refusal(name) {
+                            return err(reason);
+                        }
+                        if !keep(&tokens, &mut dropped)? {
+                            continue;
+                        }
+                        // None of these takes a path, so none may look like one.
+                        let path = tokens[1..].iter().any(|argument| argument.contains(['/', '\\']));
+                        if IN_CONNECTION.contains(&name) && !path {
                             kept.push(tokens);
+                        } else {
+                            dropped.insert(format!("{name} in <connection>"));
                         }
                     }
                     items.push(Item::Connection(kept));
@@ -1387,6 +1438,33 @@ mod tests {
         for fine in ["cipher AES-128-CBC\n", "cipher BF-CBC\ndata-ciphers AES-256-GCM:BF-CBC\n", ""] {
             assert!(parse(fine).1.is_empty(), "{fine}");
         }
+    }
+
+    #[test]
+    fn a_connection_block_holds_less_than_the_profile() {
+        let block = |inside: &str| parse(&format!("<connection>\nremote two.example 443\n{inside}</connection>\n"));
+        for (line, name) in [
+            ("auth-user-pass /etc/shadow\n", "auth-user-pass"),
+            ("auth-user-pass\n", "auth-user-pass"),
+            ("route 10.0.0.0 255.0.0.0\n", "route"),
+            ("verify-x509-name /etc/x name\n", "verify-x509-name"),
+            ("float /etc/shadow\n", "float"),
+            ("proto C:\\\\x\n", "proto"),
+        ] {
+            let (profile, warnings) = block(line);
+            assert!(!profile.render().contains(line.trim()) && !profile.render().contains("/etc"), "{line}");
+            assert_eq!(warnings, [format!("ignored: {name} in <connection>")], "{line}");
+        }
+        // A key in a block of its own is not read line by line into warnings.
+        let (profile, warnings) = block(
+            "<tls-crypt>\n-----BEGIN OpenVPN Static key V1-----\n0a1b\n-----END OpenVPN Static key V1-----\n</tls-crypt>\n",
+        );
+        assert!(!profile.render().contains("0a1b"));
+        assert_eq!(warnings, ["ignored: <tls-crypt>"]);
+        assert!(Profile::parse(&format!("{BASE}<connection>\n<secret>\n</secret>\n</connection>\n")).is_err());
+        let all = "proto tcp\nrport 443\nconnect-timeout 5\nmssfix 1400\nnobind\nfloat\n";
+        let (profile, warnings) = block(all);
+        assert!(warnings.is_empty() && profile.render().contains(all), "{warnings:?}");
     }
 
     #[test]

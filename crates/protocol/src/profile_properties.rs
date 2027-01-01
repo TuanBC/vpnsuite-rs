@@ -80,6 +80,7 @@ fn block() -> impl Strategy<Value = String> {
         prop_oneof![
             line(),
             Just("remote b.example 443 tcp".to_owned()),
+            Just("auth-user-pass /etc/shadow".to_owned()),
             Just("-----BEGIN CERTIFICATE-----".to_owned()),
             Just("-----END CERTIFICATE-----".to_owned()),
             Just("# OVPN_ACCESS_SERVER_USERNAME=x".to_owned()),
@@ -96,7 +97,13 @@ fn block() -> impl Strategy<Value = String> {
 fn profile() -> impl Strategy<Value = String> {
     // The proxy's arguments are checked, so chance alone would rarely write one.
     let proxy = prop::sample::select(&["http-proxy p.example 3128", "http-proxy 192.0.2.7 80 none"][..]);
-    let part = prop_oneof![16 => line(), 2 => block(), 1 => proxy.prop_map(str::to_owned)];
+    let connection = prop::sample::select(
+        &[
+            "<connection>\nremote b.example 443\nauth-user-pass /etc/shadow\nfloat /x\n</connection>",
+            "<connection>\nremote b.example\nproto tcp\nroute 10.0.0.0/8\n</connection>",
+        ][..],
+    );
+    let part = prop_oneof![16 => line(), 2 => block(), 1 => proxy.prop_map(str::to_owned), 1 => connection.prop_map(str::to_owned)];
     (prop::collection::vec(part, 0..20), any::<bool>()).prop_map(|(parts, remote)| {
         let base = if remote { "client\nremote a.example 1194\n" } else { "" };
         format!("{base}{}\n", parts.join("\n"))
@@ -130,6 +137,20 @@ fn check(text: &str) -> Result<(), TestCaseError> {
         prop_assert!(!FORBIDDEN.contains(&name.as_str()), "{name:?} in {rendered:?}");
     }
     prop_assert!(rendered.lines().all(|l| l.len() <= MAX_LINE && !l.contains("OVPN_")));
+    // Nor a path: not in a `<connection>` block, nor after "auth-user-pass".
+    let mut connection = false;
+    for line in rendered.lines() {
+        match line {
+            "<connection>" => connection = true,
+            "</connection>" => connection = false,
+            _ if connection => {
+                let tokens = tokenize(line).expect("a line that cannot be read");
+                prop_assert!(IN_CONNECTION.contains(&tokens[0].as_str()), "{tokens:?}");
+                prop_assert!(tokens[1..].iter().all(|a| !a.contains(['/', '\\'])), "{tokens:?}");
+            }
+            _ => prop_assert!(!line.starts_with("auth-user-pass "), "{line:?}"),
+        }
+    }
     // A further argument of the proxy could name a file with a password.
     for tokens in rendered.lines().filter(|l| l.starts_with("http-proxy ")).filter_map(|l| tokenize(l).ok()?.into()) {
         prop_assert!(tokens.len() == 3 || tokens[3..] == ["none"], "{tokens:?}");
