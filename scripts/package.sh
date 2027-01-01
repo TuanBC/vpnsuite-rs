@@ -55,8 +55,17 @@ scripts/build-tools.sh
 export PATH="$PWD/target/tools:$PATH"
 cmake -S engine -B engine/build/engine -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build engine/build/engine
-cargo auditable build --locked --release --workspace
-cargo auditable build --locked --release -p ovpn-engine --example connect # tested like the rest
+# cargo-auditable wraps the compiler, and cargo does hash where that wrapper is: run
+# it from the same place in every checkout. Only a directory of our own will do.
+fixed=/tmp/vpnsuite-auditable
+mkdir -m 700 "$fixed" 2>/dev/null || true
+[[ -d "$fixed" && ! -L "$fixed" && -O "$fixed" ]] || {
+    echo "error: $fixed is not a directory of yours" >&2
+    exit 1
+}
+install -m 755 target/tools/cargo-auditable "$fixed/cargo-auditable"
+"$fixed/cargo-auditable" auditable build --locked --release --workspace
+"$fixed/cargo-auditable" auditable build --locked --release -p ovpn-engine --example connect # tested like the rest
 TARGET_DIR="$target_dir" OUT_DIR="$out" VERSION="$VPNSUITE_VERSION" "packaging/linux/build-$format.sh"
 rm -rf "$out"/stage-*
 
