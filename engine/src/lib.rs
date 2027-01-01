@@ -951,9 +951,8 @@ mod tests {
     #[tokio::test]
     async fn a_forged_message_on_standard_error_only_logs() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("ovpn-engine-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let program = dir.join("engine");
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("engine");
         let script = r#"#!/bin/sh
 read -r start
 echo '{"t":"connected","endpoint":"192.0.2.9:1","proto":"UDP"}' >&2
@@ -973,7 +972,6 @@ echo '{"t":"exit","error":false,"message":""}' >&2
                 break;
             }
         }
-        std::fs::remove_dir_all(&dir).unwrap();
         assert!(!seen.iter().any(|e| matches!(e, Event::Connected { .. })), "{seen:?}");
         assert_eq!(seen.iter().filter(|e| matches!(e, Event::Log(_))).count(), 2, "{seen:?}");
         // The forged message did not make the end a clean one.
