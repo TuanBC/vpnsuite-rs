@@ -213,7 +213,8 @@ Stopping the service or shutting down the computer removes the VPN and its prote
 The tray menu connects (the last profile, another one, which switches to it, or again after a block), pauses, resumes, disconnects and quits.
 While blocked, its **Stop blocking (unprotected)** is the same as **Use the normal connection**.
 
-Notifications say when the connection is lost (with a button to connect again), when reconnecting takes long, when a timed
+Notifications say when the connection is lost (with a button to connect again), when it cannot be made and your traffic
+stays unprotected, when it ends during a pause without a time, when reconnecting takes long, when a timed
 pause is about to end or has ended, and every half hour while a pause without an end goes on. **Settings** turns them off.
 No notification button opens unprotected traffic.
 

@@ -1314,3 +1314,26 @@ fn a_retry_from_blocked_keeps_traffic_blocked() {
     lab.command(Command::Disconnect).unwrap();
     assert!(lab.open() && lab.state() == State::Disconnected);
 }
+
+#[test]
+fn a_session_that_ends_unasked_always_says_so() {
+    // Also where traffic stays open, and the engine gives no reason.
+    for paused in [false, true] {
+        let mut lab = Lab::new();
+        match paused {
+            true => {
+                lab.connected();
+                lab.command(pause(None)).unwrap();
+            }
+            false => lab.connect().unwrap(),
+        }
+        lab.exit(None);
+        assert_eq!(lab.state(), State::Disconnected);
+        assert!(lab.c.status().last_error.is_some(), "paused: {paused}");
+    }
+    let mut lab = Lab::new();
+    lab.connected();
+    lab.command(Command::Disconnect).unwrap();
+    lab.exit(None);
+    assert!(lab.c.status().last_error.is_none());
+}

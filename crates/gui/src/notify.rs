@@ -69,6 +69,8 @@ pub struct Watcher {
     state: State,
     reconnecting_since: Option<Duration>,
     told_slow: bool,
+    /// Told that an attempt that goes on has failed at least once.
+    told_retrying: bool,
     pause: Option<Pause>,
 }
 
@@ -104,11 +106,31 @@ impl Watcher {
         if status.state != State::Reconnecting {
             self.told_slow = false;
         }
+        // The service goes on trying after a failure: one word about all of it.
+        if status.state != State::Connecting {
+            self.told_retrying = false;
+        } else if status.last_error.is_some() && !status.held && !std::mem::replace(&mut self.told_retrying, true) {
+            return note(
+                "The VPN cannot connect yet",
+                "Your traffic is not protected. It goes on trying until it is connected.",
+                None,
+            );
+        }
         if status.state == previous {
             return None;
         }
+        // Not where the server asks something: the app shows the question.
+        let failed = status.last_error.is_some() && status.challenge.is_none();
 
         match (previous, status.state) {
+            (State::Connecting, State::Disconnected) if failed => {
+                note("The VPN could not connect", "Your traffic is not protected.", None)
+            }
+            (State::Paused, State::Disconnected) if failed => note(
+                "The VPN ended during your pause",
+                "It cannot resume. Your traffic is not protected until you connect again.",
+                None,
+            ),
             (State::Paused, State::Blocked) => note(
                 "The VPN could not resume",
                 "Your traffic is blocked, so that nothing gets out unprotected.",
@@ -439,6 +461,46 @@ mod tests {
         assert!(w.tick(secs(1800)).unwrap().body.contains("30 min"));
         assert_eq!(w.tick(secs(1801)), None);
         assert!(w.tick(secs(3600)).unwrap().body.contains("1 h"));
+    }
+
+    fn failed(state: State, held: bool) -> Status {
+        Status { last_error: Some("no answer".into()), held, ..status(state, None) }
+    }
+
+    #[test]
+    fn a_failure_that_leaves_traffic_unprotected_is_told() {
+        let cannot = "The VPN could not connect";
+        let mut w = Watcher::default();
+        w.status(&status(State::Connecting, None), secs(0));
+        assert_eq!(titles([w.status(&failed(State::Disconnected, false), secs(1))]), [cannot]);
+        assert_eq!(w.status(&failed(State::Disconnected, false), secs(2)), None);
+        // Given up by the user, there is no reason to tell.
+        w.status(&status(State::Connecting, None), secs(3));
+        assert_eq!(w.status(&status(State::Disconnected, None), secs(4)), None);
+        // While it is retried, once; then once more when it is given up.
+        w.status(&status(State::Connecting, None), secs(10));
+        let first = w.status(&failed(State::Connecting, false), secs(11));
+        assert_eq!(titles([first]), ["The VPN cannot connect yet"]);
+        assert_eq!(w.status(&status(State::Connecting, None), secs(13)), None);
+        assert_eq!(w.status(&failed(State::Connecting, false), secs(14)), None);
+        assert_eq!(titles([w.status(&failed(State::Disconnected, false), secs(15))]), [cannot]);
+        // Held traffic is not unprotected.
+        w.status(&status(State::Connecting, None), secs(20));
+        assert_eq!(w.status(&failed(State::Connecting, true), secs(21)), None);
+    }
+
+    #[test]
+    fn a_session_lost_during_an_open_ended_pause_is_told() {
+        let mut w = Watcher::default();
+        w.status(&status(State::Connected, None), secs(0));
+        w.status(&status(State::Paused, None), secs(1));
+        assert_eq!(w.status(&status(State::Disconnecting, None), secs(2)), None);
+        let note = w.status(&failed(State::Disconnected, false), secs(3));
+        assert_eq!(titles([note]), ["The VPN ended during your pause"]);
+        assert_eq!(w.tick(secs(4000)), None);
+        // Disconnecting during one is the user's own doing.
+        w.status(&status(State::Paused, None), secs(5000));
+        assert_eq!(w.status(&status(State::Disconnected, None), secs(5001)), None);
     }
 
     #[test]

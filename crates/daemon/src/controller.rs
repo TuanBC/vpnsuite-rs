@@ -1185,6 +1185,10 @@ impl<B: Backend> Controller<B> {
         self.retry.take_if(|_| give_up);
         self.last_error = s.error.or(if s.stopping.is_some() { None } else { reason });
         self.auth_failed = s.auth_failed;
+        // One that ends unasked is news, also where the engine gives no reason.
+        if !s.wanted && next.is_none() {
+            self.last_error.get_or_insert_with(|| "The VPN connection ended".into());
+        }
         // Not for held traffic: then nothing gets through, portal or not.
         let unreached = s.connected.is_none() && !s.wanted && !s.held && !s.auth_failed;
         if unreached
@@ -1207,7 +1211,6 @@ impl<B: Backend> Controller<B> {
                 None => s.held || s.connected.is_some() && self.net.is_protecting(),
             };
         if keep_blocked {
-            self.last_error.get_or_insert_with(|| "The VPN connection ended".into());
             if s.pause.is_some() {
                 self.log(Severity::Error, "The VPN ended during a timed pause: traffic is blocked from now on");
             }
