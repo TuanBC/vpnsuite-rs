@@ -679,6 +679,9 @@ leaks_resolved() {
     step "systemd-resolved restarted" "$HELD"
     kill "$resolved"
     wait "$resolved" 2>/dev/null
+    # It reads back what it saved about each link, which would hide a daemon that
+    # does nothing: as where that is gone.
+    rm -rf /run/systemd/resolve/netif
     check "it starts again" resolved_run
     check "the VPN's settings are back" until_true 5 vpn_dns_set
     local_lookups

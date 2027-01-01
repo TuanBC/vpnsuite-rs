@@ -90,10 +90,23 @@ fn apply_to_link(dev: &str, dns: &DnsConfig, full_tunnel: bool) -> Result<()> {
     Ok(())
 }
 
+/// The output of resolvectl with the lines that it wrapped, which are indented,
+/// joined to the ones they continue.
+fn unwrapped(output: &str) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for line in output.lines() {
+        match lines.last_mut() {
+            Some(last) if line.starts_with(char::is_whitespace) => *last += line,
+            _ => lines.push(line.to_owned()),
+        }
+    }
+    lines
+}
+
 /// The name servers in the output of `resolvectl dns`, those of `tunnel` aside.
 fn parse_link_servers(output: &str, tunnel: &str) -> Vec<IpAddr> {
     let mut found = Vec::new();
-    for line in output.lines() {
+    for line in unwrapped(output) {
         let Some((head, servers)) = line.split_once(':') else { continue };
         let link = head.split_once('(').map(|(_, name)| name.trim_end_matches(')'));
         if link == Some(tunnel) || link.is_none() && head != "Global" {
@@ -514,7 +527,7 @@ fn links_for_all_domains(output: &str) -> Vec<String> {
         let (name, domains) = line.split_once("):")?;
         domains.split_whitespace().any(|d| d == "~.").then(|| Some(name.split_once('(')?.1.to_owned()))?
     };
-    output.lines().filter_map(link).collect()
+    unwrapped(output).iter().filter_map(|line| link(line)).collect()
 }
 
 fn snapshot(path: &Path) -> Result<FileState> {
@@ -1080,6 +1093,9 @@ mod tests {
         let text = "Global: 9.9.9.9#dns.example\nLink 2 (eth0): 10.80.1.1 [2001:db8::1]:853 fe80::1%eth0\n\
                     Link 3 (vpnsuite0): 10.8.0.1\nLink 4 (wlan0):\n";
         assert_eq!(ips(parse_link_servers(text, "vpnsuite0")), ["9.9.9.9", "10.80.1.1", "2001:db8::1", "fe80::1"]);
+        // As resolvectl wraps a list that does not fit in a line.
+        let wrapped = "Link 2 (eth0): 10.80.1.1\n        2001:db8::1\nLink 3 (vpnsuite0): 10.8.0.1\n        10.8.0.2\n";
+        assert_eq!(ips(parse_link_servers(wrapped, "vpnsuite0")), ["10.80.1.1", "2001:db8::1"]);
         let nmcli = "IP4.DNS[1]:10.80.2.1\nIP6.DNS[1]:fd00\\:\\:1\nIP4.DNS[2]:\n";
         assert_eq!(ips(parse_nmcli_servers(nmcli)), ["10.80.2.1", "fd00::1"]);
         assert!(!leaves_the_computer(&STUB) && !leaves_the_computer(&"fe80::1".parse().unwrap()));
@@ -1088,7 +1104,8 @@ mod tests {
 
     #[test]
     fn finds_every_link_that_claims_all_domains() {
-        let text = "Global:\nLink 2 (eth0): lan\nLink 3 (vpnsuite0): ~. corp.example\nLink 4 (wg0): ~.\n";
+        let text =
+            "Global:\nLink 2 (eth0): lan\nLink 3 (vpnsuite0): ~. corp.example\nLink 4 (wg0): a.example\n        ~.\n";
         assert_eq!(links_for_all_domains(text), ["vpnsuite0", "wg0"]);
     }
 
