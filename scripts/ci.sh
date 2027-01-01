@@ -24,6 +24,7 @@ left_out=()
 step cargo fmt --all -- --check
 step cargo clippy --locked --workspace --all-targets -- -D warnings
 step cargo test --locked --workspace
+step env RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --document-private-items
 step tests/release-scripts.sh
 if rustup target list --installed | grep -qx x86_64-pc-windows-gnu; then
     step cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings

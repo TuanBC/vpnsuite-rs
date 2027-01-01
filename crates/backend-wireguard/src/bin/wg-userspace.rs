@@ -5,6 +5,10 @@
 //! listen port below 1024 if there is one, and gives up all privileges before it
 //! has a key or a peer.
 
+// A panic here takes down what protects the traffic: errors are returned instead.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::panic, clippy::todo, clippy::dbg_macro))]
+#![forbid(unsafe_code)]
+
 #[cfg(unix)]
 use {
     boringtun::device::{DeviceConfig, DeviceHandle},
