@@ -655,6 +655,10 @@ impl<B: Backend> Controller<B> {
     }
 
     fn connect(&mut self, profile_id: &str, credentials: Credentials, retry: bool) -> Result<()> {
+        // Else a switch would start a session while the last one is waited for.
+        if self.shutting_down {
+            bail!("the service is stopping");
+        }
         // Before anything else: settings that no longer suit must change nothing.
         let (info, profile) = self.prepare(profile_id, &credentials)?;
         if self.session.is_some() {
@@ -742,7 +746,8 @@ impl<B: Backend> Controller<B> {
             bail!("a session of this profile is already active; disconnect first");
         }
         // One that the user is ending already ends as they asked.
-        let hold = !s.wanted && (s.connected.is_some() || s.held);
+        // The tunnel can carry traffic before the session says it is connected.
+        let hold = !s.wanted && (s.connected.is_some() || s.held || self.net.is_protecting());
         let mut blocked = Ok(());
         if hold {
             s.held = true;

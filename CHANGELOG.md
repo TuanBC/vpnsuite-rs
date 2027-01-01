@@ -57,7 +57,7 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - A saved password is stored only after the server has accepted it.
 - Choosing another profile while connected or paused switches to it (app, tray and `vpnctl connect`), holding
   traffic in between; a switch that fails ends Blocked.
-- The connection that the app makes on start, and `vpnctl connect --retry` (used by the example systemd unit), are tried
+- The connection that the app makes on start with a saved sign-in or none, and `vpnctl connect --retry` (used by the example systemd unit), are tried
   again with longer waits until they are up or you disconnect.
 - A notification when the VPN cannot connect and traffic stays unprotected, and when it ends during a pause without a
   time.

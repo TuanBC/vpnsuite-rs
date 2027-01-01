@@ -1394,3 +1394,30 @@ fn waking_while_blocked_repairs_the_block() {
     lab.c.woke();
     assert!(!lab.open() && lab.net.world().firewall.is_some());
 }
+
+#[test]
+fn switching_while_a_tunnel_is_set_up_but_not_yet_connected_holds_traffic() {
+    let mut lab = Lab::new();
+    let (_, connect) = other(&mut lab);
+    lab.connect().unwrap();
+    lab.event(BackendEvent::Protect { id: 1, ip: "5.5.5.5".parse().unwrap() });
+    lab.event(BackendEvent::Tunnel { id: 2, config: Box::new(full()) });
+    assert!(!lab.open() && lab.state() == State::Connecting);
+    lab.command(connect).unwrap();
+    lab.exit(None);
+    assert!(!lab.open(), "what was protected went direct");
+    assert_eq!(lab.state(), State::Connecting);
+}
+
+#[test]
+fn nothing_is_connected_once_the_service_is_stopping() {
+    let mut lab = Lab::new();
+    let (_, connect) = other(&mut lab);
+    lab.connected();
+    lab.c.shutting_down = true;
+    lab.command(Command::Disconnect).unwrap();
+    assert!(lab.command(connect).is_err());
+    lab.exit(None);
+    assert_eq!(lab.fakes.get().started, 1);
+    assert!(lab.open() && lab.state() == State::Disconnected);
+}
