@@ -1004,6 +1004,16 @@ test_attacks() {
     check "a server cannot forge the cipher" bash -c "ip netns exec ovl-client '$bin/vpnctl' --json status | jq -e '.session.control_cipher | startswith(\"TLS_\")'"
     ctl disconnect >/dev/null
 
+    # A server that turns message authentication off, which the profile never asked for.
+    PROFILE_LINES=("cipher AES-256-CBC")
+    evil noauth 1304 'push "redirect-gateway def1"' "data-ciphers AES-256-CBC" "cipher AES-256-CBC" "auth none" \
+        'push "auth NONE"'
+    PROFILE_LINES=()
+    check "a server cannot turn authentication off" bash -c \
+        "! echo x | ip netns exec ovl-client '$bin/vpnctl' connect noauth -u x --password-stdin 2>'$work/err'"
+    check "  with the reason" grep -q "allow-weak" "$work/err"
+    check "  and nothing is changed" clean
+
     # A server that pushes more routes than any network has.
     lines=('push "redirect-gateway def1"')
     for ((i = 0; i < 900; i++)); do lines+=("push \"route 11.$((i / 256)).$((i % 256)).0 255.255.255.0\""); done

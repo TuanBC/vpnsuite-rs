@@ -76,6 +76,8 @@ pub enum BackendEvent {
     },
     Cipher {
         data: Option<String>,
+        /// What authenticates the data, where the data cipher does not itself.
+        digest: Option<String>,
         control: Option<String>,
     },
     Stats(Stats),

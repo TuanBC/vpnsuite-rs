@@ -147,7 +147,7 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   path.
 - A profile that turns off encryption, message authentication or the check of certificates' signatures no longer
   connects unless you allow it for that profile (`vpnctl options NAME --security allow-weak`, or its Settings in the
-  app). `--security strict` asks for modern settings. A profile that may send a proxy's password unencrypted says so.
+  app). The same holds where the server turns one of these off. `--security strict` asks for modern settings. A profile that may send a proxy's password unencrypted says so.
 - A server's sign-in page is offered only if it is `https`, unless you allow `http` for the profile, and never if its
   address is this computer or a link-local one.
 - Before a profile from a link is saved, every server it names is shown, with its proxy, name servers and routes.

@@ -42,8 +42,8 @@ use vpnsuite_backend::{BackendEvent, EventSink, Progress, TunnelSession};
 use vpnsuite_core_net::{Backend, Intrusion, IpNet, NetManager, NetworkChange, TunnelConfig, is_local};
 use vpnsuite_protocol::{
     Command, Credentials, DnsEgress, Egress, Event, Ipv6Mode, LeakReport, MAX_LOG_DETAIL_SECS, MAX_PAUSE_SECS,
-    PROTOCOL_VERSION, ProfileInfo, ProfileOptions, Reply, SessionDetails, Severity, State, Status, VERSION, printable,
-    sign_in_host,
+    PROTOCOL_VERSION, ProfileInfo, ProfileOptions, Reply, Security, SessionDetails, Severity, State, Status, VERSION,
+    printable, sign_in_host,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);

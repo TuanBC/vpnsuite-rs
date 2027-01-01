@@ -116,7 +116,7 @@ fn translate(event: Event) -> Option<BackendEvent> {
         Event::Connected { endpoint, server, transport } => {
             BackendEvent::Connected { endpoint, transport, servers: server.into_iter().collect() }
         }
-        Event::Cipher { data, control } => BackendEvent::Cipher { data, control },
+        Event::Cipher { data, digest, control } => BackendEvent::Cipher { data, digest, control },
         Event::Stats { received, sent } => {
             BackendEvent::Stats(Stats { rx_bytes: received, tx_bytes: sent, last_handshake_secs: None })
         }

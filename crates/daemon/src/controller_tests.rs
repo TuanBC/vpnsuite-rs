@@ -1175,6 +1175,29 @@ fn a_sign_in_page_without_https_needs_to_be_allowed() {
 }
 
 #[test]
+fn a_server_cannot_turn_the_protection_off_unless_allowed() {
+    let stopped = |security, data: &str, digest: Option<&str>| {
+        let mut lab = Lab::new();
+        let options = ProfileOptions { security, ..Default::default() };
+        lab.c.store.set_options(&lab.profile, options).unwrap();
+        lab.connect().unwrap();
+        let (data, digest) = (Some(data.to_owned()), digest.map(str::to_owned));
+        lab.event(BackendEvent::Cipher { data, digest, control: None });
+        lab.fakes.get().stopped == 1
+    };
+    for (data, digest) in [("AES-256-CBC", Some("none")), ("none", Some("SHA256"))] {
+        assert!(stopped(Security::Standard, data, digest), "{data}");
+        assert!(stopped(Security::Strict, data, digest), "{data}");
+        assert!(!stopped(Security::AllowWeak, data, digest), "{data}");
+    }
+    assert!(!stopped(Security::Standard, "AES-256-CBC", Some("SHA1")));
+    assert!(stopped(Security::Strict, "AES-256-CBC", Some("SHA256")));
+    for aead in ["AES-128-GCM", "CHACHA20-POLY1305"] {
+        assert!(!stopped(Security::Strict, aead, None), "{aead}");
+    }
+}
+
+#[test]
 fn a_browser_sign_in_does_not_open_held_traffic() {
     let mut lab = Lab::new();
     lab.blocked();

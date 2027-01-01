@@ -193,7 +193,7 @@ vpnctl options office --reset                           # remove them all
   addresses while connected.
 - **`--mtu`** is between 1280 and 9000.
 - **`--security`** (**Security** in the app) has three values. `standard`, the default, refuses the profiles named
-  above, under import. `strict` asks for TLS 1.2 or newer, strong certificates, a server
+  above, under import, and a connection on which the server turns encryption or message authentication off. `strict` asks for TLS 1.2 or newer, strong certificates, a server
   certificate marked for servers and AEAD data ciphers (AES-GCM, ChaCha20-Poly1305), and never sends a proxy's password
   unencrypted; old servers then do not connect. `allow-weak` connects with whatever the profile asks for, as far as
   OpenVPN 3 can: it has nothing weaker than `tls-cert-profile legacy`, which is used for `insecure`.

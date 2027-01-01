@@ -773,7 +773,13 @@ impl Profile {
         let mut add = |name: &str, value: &str| self.items.push(Item::Directive(vec![name.into(), value.into()]));
         add("tls-version-min", minimum);
         add("tls-cert-profile", certificates);
-        if !self.checks_server() {
+        // A name to look for is not a purpose: only these say what the server's
+        // certificate is for, or which one it is.
+        let marked = self.value("remote-cert-tls") == Some("server")
+            || self.has("remote-cert-eku")
+            || self.has("peer-fingerprint")
+            || self.has_inline("peer-fingerprint");
+        if !marked {
             self.items.push(Item::Directive(vec!["remote-cert-tls".into(), "server".into()]));
         }
         for item in &mut self.items {
@@ -1613,6 +1619,12 @@ mod tests {
         }
         assert!(!rendered.contains("cipher") && !profile.needs_legacy_ciphers(), "{rendered}");
         assert!(profile.weaknesses().is_empty() && profile.check_security(Security::Strict).is_ok());
+        // A check of the name alone does not say that it is a server's certificate.
+        for check in ["verify-x509-name server name\n", "remote-cert-tls client\n"] {
+            let (mut profile, _) = parse(check);
+            profile.apply(&strict).unwrap();
+            assert_eq!(profile.value("remote-cert-tls"), Some("server"), "{check}");
+        }
         // Nothing that the profile asks for is lowered.
         let (mut profile, _) = parse("tls-version-min 1.3\ntls-cert-profile suiteb\n");
         profile.apply(&strict).unwrap();

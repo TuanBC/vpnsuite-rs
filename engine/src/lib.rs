@@ -135,6 +135,8 @@ pub enum Event {
     },
     Cipher {
         data: Option<String>,
+        /// What authenticates the data, where the data cipher does not itself.
+        digest: Option<String>,
         control: Option<String>,
     },
     /// The server wants the user to sign in on a web page. The address is the
@@ -639,15 +641,18 @@ fn log(text: String) -> Vec<Event> {
     let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
     if text.starts_with("PROTOCOL OPTIONS:") {
         let line = text.lines().find_map(|l| l.strip_prefix("  data channel: cipher "));
-        let cipher = line.and_then(|l| l.split(',').next()).filter(|c| c.chars().all(name));
-        events.extend(cipher.map(|c| Event::Cipher { data: Some(c.to_owned()), control: None }));
+        let mut fields = line.unwrap_or_default().split(", ");
+        let cipher = fields.next().filter(|c| !c.is_empty() && c.chars().all(name));
+        let digest = fields.next().and_then(|f| f.strip_prefix("digest ")).filter(|d| d.chars().all(name));
+        let digest = digest.map(str::to_owned);
+        events.extend(cipher.map(|c| Event::Cipher { data: Some(c.to_owned()), digest, control: None }));
     }
     if text.starts_with("SSL Handshake: ") {
         // "..., cipher: TLS_AES_256_GCM_SHA384   TLSv1.3 Kx=any ...". The last one,
         // because the name in the certificate comes before it.
         let words = text.rsplit_once(", cipher: ").map(|(_, c)| c.split_whitespace().take(2).collect::<Vec<_>>());
         let words = words.filter(|w| w.iter().all(|w| w.chars().all(name)));
-        events.extend(words.map(|w| Event::Cipher { data: None, control: Some(w.join(" ")) }));
+        events.extend(words.map(|w| Event::Cipher { data: None, digest: None, control: Some(w.join(" ")) }));
     }
     events.push(Event::Log(text));
     events
@@ -852,7 +857,7 @@ mod tests {
     fn a_server_cannot_forge_the_cipher() {
         let ciphers = |text: &str| {
             let find = |e| match e {
-                Event::Cipher { data, control } => data.or(control),
+                Event::Cipher { data, control, .. } => data.or(control),
                 _ => None,
             };
             log(text.to_owned()).into_iter().find_map(find)
@@ -862,6 +867,12 @@ mod tests {
         assert_eq!(ciphers("PROTOCOL OPTIONS:\n  data channel: cipher AES-256-GCM, peer-id 0").unwrap(), "AES-256-GCM");
         assert_eq!(ciphers("OPTIONS:\n0 [setenv-safe] [SSL Handshake: , cipher: FAKE TLSv9]"), None);
         assert_eq!(ciphers("OPTIONS:\n  data channel: cipher FAKE, x"), None);
+        let digest = |line: &str| match &log(format!("PROTOCOL OPTIONS:\n  data channel: {line}"))[0] {
+            Event::Cipher { digest, .. } => digest.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(digest("cipher AES-256-CBC, digest none, peer-id 0").as_deref(), Some("none"));
+        assert_eq!(digest("cipher AES-256-GCM, peer-id 0"), None);
     }
 
     #[test]
