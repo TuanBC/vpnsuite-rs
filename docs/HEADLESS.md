@@ -47,6 +47,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now vpnsuite-connect@office
 ```
 
+The name after `@` is the profile's name, as it is (`vpnsuite-connect@office-berlin`). For a name that a unit cannot carry,
+such as one with a space, choose any name and put `VPN_PROFILE=the profile` into its `.env` file.
+
 Know what this does and does not do:
 
 - The password is stored on the computer. Anybody who is root, or can read the disk without encryption, can read it.
