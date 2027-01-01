@@ -4,16 +4,16 @@
 #   cargo build --release && cmake --build engine/build/engine
 #
 #   tests/integration.sh             every group, in parallel, each in its own lab
-#   tests/integration.sh GROUP...    some of: basics package pause network crash blocked filter attacks old ipv6 wireguard signin options
+#   tests/integration.sh GROUP...    some of: basics package pause network crash blocked filter attacks old ipv6 wireguard signin options routing
 #
 # VPNSUITE_STRICT=1 (the CI): a skipped check, or a group that checked nothing, fails.
 set -uo pipefail
 
-groups=(basics package pause network crash blocked filter attacks old ipv6 wireguard signin options)
+groups=(basics package pause network crash blocked filter attacks old ipv6 wireguard signin options routing)
 if [[ -z "${VPNSUITE_IN_LAB:-}" ]]; then
     (($#)) && groups=("$@")
     for group in "${groups[@]}"; do
-        [[ "$group" =~ ^(basics|package|pause|network|crash|blocked|filter|attacks|old|ipv6|wireguard|signin|options)$ ]] ||
+        [[ "$group" =~ ^(basics|package|pause|network|crash|blocked|filter|attacks|old|ipv6|wireguard|signin|options|routing)$ ]] ||
             { echo "unknown group: $group" >&2; exit 2; }
     done
     out="$(mktemp -d)"
@@ -1527,6 +1527,174 @@ test_options() {
     check "  without the proxy, it does not connect" bash -c "
         ! echo vpn | ip netns exec ovl-client timeout 90 '$bin/vpnctl' connect proxied -u vpn --password-stdin"
     check "  and nothing is left" clean
+}
+
+# The two web addresses of the routing tests, as this computer reaches them.
+listed() { client curl -s -m 2 --noproxy '*' http://203.0.113.80/; }
+other() { client curl -s -m 2 --noproxy '*' http://203.0.113.81/; }
+listed6() { client curl -s -m 2 --noproxy '*' 'http://[2001:db8:80::80]/'; }
+other6() { client curl -s -m 2 --noproxy '*' 'http://[2001:db8:80::81]/'; }
+# Whether a program that binds to the network card gets an answer from there.
+bound() { client curl -s -m 2 --noproxy '*' --interface eth0 "http://$1/" >/dev/null; }
+from() { [[ "$("$1")" == $2* ]]; } # COMMAND PREFIX_OF_ITS_OUTPUT
+# Ask for a while, and fail if an answer ever comes over a normal connection.
+never_direct() { # SECONDS COMMAND
+    local end=$(($(now_ms) + $1 * 1000)) seen
+    while (($(now_ms) < end)); do
+        seen="$("$2")"
+        case "$seen" in 10.80.* | fd80:*) echo "answered from $seen"; return 1 ;; esac
+        sleep 0.05
+    done
+}
+status_says() { ctl status | grep -q "$1"; }
+
+# Networks that the user keeps outside the VPN, or alone inside it.
+test_routing() {
+    local web2 web2v6="" ipv6=0 reset=(full split six)
+    [[ -e /proc/net/if_inet6 ]] && ipv6=1
+    ip -n ovl-inet addr add 203.0.113.81/32 dev lo
+    ip netns exec ovl-inet python3 -I "$root/tests/lab/helpers/web.py" --bind 203.0.113.81 \
+        --pidfile "$work/web2.pid" >"$work/web2.log" 2>&1 &
+    web2=$!
+    check "two web addresses answer directly" until_true 5 from other 10.80.1.2
+    original="$(snapshot)"
+
+    check "a network outside and one inside cannot both be listed" \
+        not ctl options full --outside 192.0.2.0/24 --only 198.51.100.0/24
+    check "  nor all of the Internet" not ctl options full --outside 0.0.0.0/0
+
+    check "a network can be kept outside the VPN" ctl options full --outside 203.0.113.80
+    check "  and is shown" bash -c "ip netns exec ovl-client '$bin/vpnctl' options full | grep -q 'Outside VPN *203.0.113.80/32'"
+    check "  connects" connect full
+    check "  it is reached directly" equal "$(listed)" 10.80.1.2
+    check "    also by a program that picks the adapter" bound 203.0.113.80
+    check "  the rest uses the tunnel" from other 10.8.0.
+    check "    and nothing else gets out past it" not bound 203.0.113.81
+    check "  DNS uses the tunnel" equal "$(lookup)" 10.8.0.1
+    check "  the user is told" status_says "203.0.113.80/32 stay outside"
+    check "  no leaks" ctl leak-check
+    check "  pause" ctl pause
+    check "    sends the rest direct" from other 10.80.1.2
+    check "  resume" ctl resume
+    check "    and back" from other 10.8.0.
+    check "  a crashed engine blocks" crash_engine
+    check "    the rest" never_direct 3 other
+    check "    for the adapter too" not bound 203.0.113.81
+    check "    what is listed stays reachable" equal "$(listed)" 10.80.1.2
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+
+    # Outside wins over a more specific route of the server.
+    ctl options split --outside 203.0.113.80/32 >/dev/null
+    check "outside a network that the server routes into the tunnel, connects" connect split
+    check "  it is reached directly" equal "$(listed)" 10.80.1.2
+    check "  the rest of the server's network uses the tunnel" from other 10.8.2.
+    ctl disconnect >/dev/null
+
+    # The VPN's name server does not leave the tunnel, however it is listed.
+    ctl options full --outside 10.8.0.0/24 >/dev/null
+    check "with the VPN's own addresses listed outside, connects" connect full
+    check "  its name server is still reached through it" bash -c "ip netns exec ovl-client ip route get 10.8.0.1 | grep -q vpnsuite0"
+    check "  and answers" equal "$(lookup)" 10.8.0.1
+    ctl disconnect >/dev/null
+
+    check "only one network through the VPN" ctl options full --outside none --only 203.0.113.81/32
+    check "  connects" connect full
+    check "  it uses the tunnel" from other 10.8.0.
+    check "    and cannot be reached past it" not bound 203.0.113.81
+    check "  everything else is direct" equal "$(listed)" 10.80.1.2
+    check "  the VPN's name server is reached through it" until_true 5 is lookup 10.8.0.1
+    check "  the user is told" status_says "only 203.0.113.81/32 go through"
+    check "  no leaks" ctl leak-check
+    ctl pause >/dev/null
+    check "  pause opens it" from other 10.80.1.2
+    ctl resume >/dev/null
+    check "  resume closes it" from other 10.8.0.
+    "$lab" uplink eth0 down >/dev/null 2>&1
+    check "  a change of network never sends it direct" never_direct 5 other
+    check "  and it is back in the tunnel" until_true 30 from other 10.8.0.
+    "$lab" uplink eth0 up >/dev/null 2>&1
+    check "  also on the way back" never_direct 5 other
+    check "    in the tunnel" until_true 30 from other 10.8.0.
+    check "  a crashed engine" crash_engine
+    check "    blocks the listed network" never_direct 3 other
+    check "      for the adapter too" not bound 203.0.113.81
+    check "    and nothing else" equal "$(listed)" 10.80.1.2
+    "$lab" stop-server full >/dev/null 2>&1
+    ctl connect full -u test --password-stdin --no-wait <<<test >/dev/null
+    check "  connecting again keeps it blocked" never_direct 3 other
+    "$lab" start-server full >/dev/null 2>&1
+    check "    until the server answers" until_true 40 from other 10.8.0.
+    ctl disconnect >/dev/null
+    check "  disconnect restores everything" clean
+
+    # What the profile itself keeps outside gives way to the user's list.
+    (cat "$lab_dir/profiles/full.ovpn"; echo "route 203.0.113.81 255.255.255.255 net_gateway") >"$work/except.ovpn"
+    ctl import "$work/except.ovpn" >/dev/null
+    ctl options except --only 203.0.113.0/24 >/dev/null
+    check "only a network of which the profile excludes a part, connects" connect except
+    check "  the part uses the tunnel all the same" from other 10.8.0.
+    ctl disconnect >/dev/null
+    ctl remove except >/dev/null
+
+    # A blocked local network is not opened by listing it.
+    ip -n ovl-gw1 addr add 10.80.1.50/24 dev "$(ip -n ovl-gw1 -o -4 addr show | awk '$4=="10.80.1.1/24"{print $2}')"
+    ctl options full --only none --outside 10.80.0.0/16 --local-network block >/dev/null
+    check "the local network, blocked and listed outside, connects" connect full
+    check "  it stays blocked" not lan_ping 10.80.1.50
+    check "    for the adapter too" not lan_ping 10.80.1.50 -I eth0
+    ctl disconnect >/dev/null
+    ctl options full --reset >/dev/null
+
+    if ((ipv6)); then
+        ip -n ovl-inet -6 addr add 2001:db8:80::81/128 dev lo nodad
+        ip netns exec ovl-inet python3 -I "$root/tests/lab/helpers/web.py" --bind 2001:db8:80::81 \
+            --pidfile "$work/web2v6.pid" >"$work/web2v6.log" 2>&1 &
+        web2v6=$!
+        check "IPv6 works directly" until_true 10 from other6 fd80:1::2
+
+        ctl options six --outside 2001:db8:80::80/128 >/dev/null
+        check "an IPv6 address outside a dual-stack tunnel, connects" connect six
+        check "  it is reached directly" equal "$(listed6)" fd80:1::2
+        check "  the rest uses the tunnel" from other6 fd08:3::
+        check "    and does not get past it" not bound '[2001:db8:80::81]'
+        check "  no leaks" ctl leak-check
+        ctl disconnect >/dev/null
+
+        ctl options six --outside none --only 2001:db8:80::81/128 >/dev/null
+        check "only an IPv6 address through the VPN, connects" connect six
+        check "  it uses the tunnel" from other6 fd08:3::
+        check "    and cannot be reached past it" not bound '[2001:db8:80::81]'
+        check "  other IPv6 is direct" equal "$(listed6)" fd80:1::2
+        check "  and IPv4" equal "$(listed)" 10.80.1.2
+        check "  no leaks" ctl leak-check
+        check "  a crashed engine" crash_engine
+        check "    blocks it" never_direct 3 other6
+        check "      for the adapter too" not bound '[2001:db8:80::81]'
+        ctl disconnect >/dev/null
+
+        ctl options full --only 2001:db8:80::81/128 >/dev/null
+        check "an IPv6 address alone in a VPN without IPv6, connects" connect full
+        check "  it is not sent direct" never_direct 2 other6
+        check "    nor by the adapter" not bound '[2001:db8:80::81]'
+        check "  which is said" status_says "no way to 2001:db8:80::81/128"
+        ctl disconnect >/dev/null
+
+        ctl options full --only none --outside 2001:db8:80::80/128 >/dev/null
+        check "an IPv6 address outside a full IPv4 tunnel, connects" connect full
+        check "  it is reached directly" equal "$(listed6)" fd80:1::2
+        check "  other IPv6 stays blocked" equal "$(other6)" ""
+        check "    for the adapter too" not bound '[2001:db8:80::81]'
+        ctl disconnect >/dev/null
+        check "  disconnect restores everything" clean
+    else
+        skip "this kernel has no IPv6: listed IPv6 networks are not checked"
+    fi
+    local profile
+    for profile in "${reset[@]}"; do ctl options "$profile" --reset >/dev/null; done
+    kill "$web2" ${web2v6:+"$web2v6"}
+    wait "$web2" ${web2v6:+"$web2v6"} 2>/dev/null
+    check "and nothing is left" clean
 }
 
 echo "== $group"

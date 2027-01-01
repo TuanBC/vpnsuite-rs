@@ -1,6 +1,6 @@
 use crate::dns::candidates;
 use crate::journal::{Journal, ProcessRef};
-use crate::path::direct_route;
+use crate::path::{direct_route, direct_route_to};
 use crate::{
     Backend, DnsBackup, DnsConfig, Egress, Firewall, Helper, KernelRoute, Route, Server, Target, TunnelConfig, is_local,
 };
@@ -727,9 +727,7 @@ impl<B: Backend> NetManager<B> {
             if local.iter().any(|net| net.contains(dest)) || !self.allow_local && link_local(dest) {
                 continue;
             }
-            if let Some(direct) = direct_route(table(dest.addr().is_ipv6())?, &self.dev, dest.network()) {
-                plan.push(Route { dest: dest.trunc(), ..direct });
-            }
+            plan.extend(direct_route_to(table(dest.addr().is_ipv6())?, &self.dev, *dest));
         }
         // Later entries win: exclusions over pushed routes over the halves. And
         // a pushed route must never capture the VPN server's own address.

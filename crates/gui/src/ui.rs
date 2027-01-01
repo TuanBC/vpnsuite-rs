@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 use vpnsuite_fetch::Downloaded;
+use vpnsuite_protocol::options::{IpNet, parse_network};
 use vpnsuite_protocol::redact::Redactor;
 use vpnsuite_protocol::time::{iso8601, time_of_day};
 use vpnsuite_protocol::{
@@ -99,8 +100,20 @@ fn row(p: &ProfileInfo) -> ProfileRow {
         server: format!("{} · {}", p.server, p.transport).into(),
         needs_credentials: p.needs_credentials,
         needs_passphrase: p.needs_key_passphrase,
-        weakness: link::weak_security(p).unwrap_or_default().into(),
+        weakness: caution(p).into(),
     }
+}
+
+/// Why the profile protects less than usual, by itself or by its settings.
+fn caution(p: &ProfileInfo) -> String {
+    let routing = if !p.options.only_inside.is_empty() {
+        Some("Only the networks listed in its settings use this VPN; the rest is not protected.")
+    } else if !p.options.outside_vpn.is_empty() {
+        Some("Some networks stay outside this VPN, unprotected, as its settings say.")
+    } else {
+        None
+    };
+    link::weak_security(p).into_iter().chain(routing.map(String::from)).collect::<Vec<_>>().join("\n")
 }
 
 fn log_row(l: &LogLine) -> LogRow {
@@ -556,6 +569,9 @@ impl Ui {
         state.set_option_proxy_sign_in(o.proxy_sign_in);
         state.set_option_keep_trying(o.keep_trying);
         state.set_option_block_local(o.block_local_network);
+        let nets = |list: &[IpNet]| list.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+        state.set_option_outside(nets(&o.outside_vpn).into());
+        state.set_option_only(nets(&o.only_inside).into());
         state.set_option_error(SharedString::new());
         state.set_option_saving(false);
         state.set_editing(true);
@@ -583,6 +599,8 @@ impl Ui {
             proxy_sign_in: state.get_option_proxy_sign_in(),
             keep_trying: state.get_option_keep_trying(),
             block_local_network: state.get_option_block_local(),
+            outside_vpn: entered_networks(&state.get_option_outside())?,
+            only_inside: entered_networks(&state.get_option_only())?,
         };
         options.check().map_err(link::capitalize)?;
         Ok(options)
@@ -829,6 +847,12 @@ impl Ui {
             .collect();
         redactor.redact(&text)
     }
+}
+
+/// Networks as typed into a field: separated by commas or spaces.
+fn entered_networks(text: &str) -> Result<Vec<IpNet>, String> {
+    let words = text.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty());
+    words.map(|w| parse_network(w).ok_or_else(|| format!("\"{w}\" is not a network such as 192.0.2.0/24"))).collect()
 }
 
 fn details(status: &Status, handshake_secs: Option<u64>) -> Vec<DetailRow> {

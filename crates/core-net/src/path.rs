@@ -12,6 +12,15 @@ pub fn direct_route(routes: &[KernelRoute], tunnel_dev: &str, ip: IpAddr) -> Opt
         .map(|r| Route { dest: IpNet::from(ip), target: Target::Dev { dev: r.dev.clone(), gateway: r.gateway } })
 }
 
+/// [`direct_route`] for a whole network: by the route that covers all of it,
+/// where there is one, and not one to a part, such as the local link at its start.
+pub fn direct_route_to(routes: &[KernelRoute], tunnel_dev: &str, net: IpNet) -> Option<Route> {
+    let covering: Vec<KernelRoute> = routes.iter().filter(|r| r.dest.contains(&net)).cloned().collect();
+    let found = direct_route(&covering, tunnel_dev, net.network())
+        .or_else(|| direct_route(routes, tunnel_dev, net.network()))?;
+    Some(Route { dest: net.trunc(), ..found })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -49,5 +58,12 @@ mod tests {
         assert_eq!(dev_of(&routes, "10.8.0.1").unwrap().0, "eth0");
         assert_eq!(dev_of(&routes, "2001:db8::1"), None);
         assert_eq!(dev_of(&routes[3..], "5.5.5.5"), None);
+
+        // A network wider than the local link that starts where it does.
+        let wide = direct_route_to(&routes, "tun", "10.1.0.0/16".parse().unwrap()).unwrap();
+        assert_eq!(wide.target, Target::Dev { dev: "eth0".into(), gateway: Some("10.1.0.1".parse().unwrap()) });
+        assert_eq!(wide.dest.to_string(), "10.1.0.0/16");
+        let own = direct_route_to(&routes, "tun", "10.1.0.0/25".parse().unwrap()).unwrap();
+        assert_eq!(own.target, Target::Dev { dev: "eth0".into(), gateway: None });
     }
 }

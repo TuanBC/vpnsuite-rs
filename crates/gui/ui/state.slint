@@ -142,6 +142,8 @@ export global AppState {
     in-out property <bool> option-proxy-sign-in;
     in-out property <bool> option-keep-trying;
     in-out property <bool> option-block-local;
+    in-out property <string> option-outside; // networks kept outside the VPN
+    in-out property <string> option-only; // if any, the only ones inside it
     in property <string> option-error;
     in property <bool> option-saving;
     callback replace(ProfileRow);

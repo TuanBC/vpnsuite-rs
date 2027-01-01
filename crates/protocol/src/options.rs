@@ -1,10 +1,13 @@
 //! What a user sets for one profile, on top of what the profile says.
 
+pub use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
 /// More name servers than a system asks anyway.
 pub const MAX_DNS_SERVERS: usize = 4;
+/// Networks of one list of [`ProfileOptions`].
+pub const MAX_NETWORKS: usize = 64;
 /// Below this, IPv6 does not work on the interface; above it, nothing carries it.
 pub const MTU_RANGE: std::ops::RangeInclusive<u16> = 1280..=9000;
 
@@ -42,6 +45,32 @@ pub struct ProfileOptions {
     /// neighbor discovery keep working. By default it stays reachable.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub block_local_network: bool,
+    /// Networks that stay outside the VPN, unprotected, whatever the server
+    /// routes. The VPN's own name servers stay inside.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outside_vpn: Vec<IpNet>,
+    /// If any: only these networks go through the VPN, with its name servers
+    /// and its own subnet. Everything else stays outside, unprotected.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub only_inside: Vec<IpNet>,
+}
+
+/// A network as `address/length`, or a single address.
+pub fn parse_network(text: &str) -> Option<IpNet> {
+    let text = text.trim();
+    text.parse::<IpNet>().ok().or_else(|| text.parse::<IpAddr>().ok().map(IpNet::from)).map(|net| net.trunc())
+}
+
+/// Whether `net` may be listed: an ordinary network, of at least this length.
+fn listable(net: &IpNet, shortest_v4: u8, shortest_v6: u8) -> bool {
+    let address = net.network();
+    let link_local = match address {
+        IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    };
+    let shortest = if address.is_ipv4() { shortest_v4 } else { shortest_v6 };
+    net.prefix_len() >= shortest
+        && !(address.is_loopback() || address.is_unspecified() || address.is_multicast() || link_local)
 }
 
 /// `host:port`, with an IPv6 address in brackets.
@@ -95,6 +124,21 @@ impl ProfileOptions {
         if self.proxy.as_ref().is_some_and(|p| host_port(p).is_none()) {
             return Err("give the proxy as host:port");
         }
+        if !self.outside_vpn.is_empty() && !self.only_inside.is_empty() {
+            return Err("list networks either to keep outside the VPN or as the only ones inside it, not both");
+        }
+        if self.outside_vpn.len() > MAX_NETWORKS || self.only_inside.len() > MAX_NETWORKS {
+            return Err("at most 64 networks");
+        }
+        // Wider ones would leave little or nothing of the VPN.
+        if !self.outside_vpn.iter().all(|net| listable(net, 8, 16)) {
+            return Err(
+                "a network outside the VPN is at least /8 (IPv6: /16), and not loopback, link-local or multicast",
+            );
+        }
+        if !self.only_inside.iter().all(|net| listable(net, 3, 3)) {
+            return Err("a network inside the VPN is at least /3, and not loopback, link-local or multicast");
+        }
         Ok(())
     }
 }
@@ -115,5 +159,22 @@ mod tests {
         assert_eq!(host_port("[fd00::1]:3128"), Some(("fd00::1", 3128)));
         assert_eq!(host_port("proxy.example:8080"), Some(("proxy.example", 8080)));
         assert!(ProfileOptions::default().check().is_ok() && ProfileOptions::default().is_default());
+
+        let nets = |list: &[&str]| list.iter().map(|n| parse_network(n).unwrap()).collect::<Vec<_>>();
+        let outside = |list: &[&str]| ProfileOptions { outside_vpn: nets(list), ..Default::default() };
+        let only = |list: &[&str]| ProfileOptions { only_inside: nets(list), ..Default::default() };
+        for net in ["0.0.0.0/0", "10.0.0.0/7", "::/0", "2000::/3", "127.0.0.1", "169.254.1.1", "224.0.0.1", "fe80::1"] {
+            bad(outside(&[net]));
+        }
+        for net in ["0.0.0.0/0", "0.0.0.0/1", "::/0", "::1", "ff02::1"] {
+            bad(only(&[net]));
+        }
+        assert!(outside(&["10.0.0.0/8", "203.0.113.7", "2001:db8::/32"]).check().is_ok());
+        assert!(only(&["10.1.2.3/16", "2000::/3"]).check().is_ok());
+        bad(ProfileOptions { only_inside: nets(&["10.0.0.0/8"]), ..outside(&["192.168.0.0/16"]) });
+        bad(outside(&["10.0.0.1"; 65]));
+        assert_eq!(parse_network(" 10.1.2.3/16 ").unwrap().to_string(), "10.1.0.0/16");
+        assert_eq!(parse_network("2001:db8::1").unwrap().prefix_len(), 128);
+        assert!(parse_network("example.com").is_none() && parse_network("10.0.0.0/33").is_none());
     }
 }

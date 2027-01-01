@@ -81,6 +81,10 @@ passes against an OpenVPN 2.6 server with a stand-in for the page; no real ident
 button was not clicked in a running window. Settings per profile and HTTP proxies are **done** on Linux (group `options`,
 with a lab proxy). The app's page for these settings is **built**: tested on the testing backend of Slint.
 
+Importing a profile from an `https` address is **built**: unit tests against a server in the test process; no public
+server was tried, and the app's dialog was not used in a running window. Lists of networks kept outside the VPN, or alone
+inside it, are **done** on Linux (group `routing`, IPv6 in a virtual machine); **open:** WireGuard and Windows.
+
 One-time codes (`static-challenge`, the dynamic challenge `CRV1`, and `CR_TEXT` questions during sign-in) are **built**. On
 2026-12-31 the daemon, `vpnctl` and the engine passed a session of each kind with an OpenVPN 2.6 server, run by hand on
 Linux, and the app's dialogs were checked against a stand-in for the daemon. With `static-challenge ... concat` the code is

@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use vpnsuite_protocol::crash;
+use vpnsuite_protocol::options::{IpNet, parse_network};
 use vpnsuite_protocol::profile::inline_external_files;
 use vpnsuite_protocol::time::{human_duration, iso8601};
 use vpnsuite_protocol::transport::{self, Client};
@@ -185,6 +186,26 @@ struct Changes {
     /// DHCP and IPv6 neighbor discovery work either way
     #[arg(long, value_name = "allow|block", value_parser = parse_local)]
     local_network: Option<Local>,
+    /// Keep these networks outside the VPN, unprotected: addresses such as
+    /// 192.0.2.0/24 or 2001:db8::/32, separated by commas, or "none"
+    #[arg(long, value_name = "NETWORKS", value_delimiter = ',', value_parser = parse_listed)]
+    outside: Vec<Listed>,
+    /// Send only these networks through the VPN; everything else stays
+    /// outside, unprotected. As for --outside, or "none"
+    #[arg(long, value_name = "NETWORKS", value_delimiter = ',', value_parser = parse_listed)]
+    only: Vec<Listed>,
+}
+
+/// One entry of `--outside` or `--only`; `None` for "none".
+#[derive(Clone, Copy)]
+struct Listed(Option<IpNet>);
+
+fn parse_listed(text: &str) -> Result<Listed, String> {
+    if text.trim() == "none" {
+        return Ok(Listed(None));
+    }
+    let net = parse_network(text).ok_or_else(|| format!("\"{text}\" is not a network such as 192.0.2.0/24"))?;
+    Ok(Listed(Some(net)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -223,6 +244,14 @@ impl Changes {
         new.tls13 |= self.tls13;
         new.proxy_sign_in |= self.proxy_sign_in;
         new.keep_trying |= self.keep_trying;
+        // Given, a list takes the place of the old one.
+        let replace = |old: &mut Vec<IpNet>, given: Vec<Listed>| {
+            if !given.is_empty() {
+                *old = given.into_iter().filter_map(|listed| listed.0).collect();
+            }
+        };
+        replace(&mut new.outside_vpn, self.outside);
+        replace(&mut new.only_inside, self.only);
         if let Some(local) = self.local_network {
             new.block_local_network = local == Local::Block;
         }
@@ -250,6 +279,11 @@ fn print_options(o: &ProfileOptions) {
     show("Proxy sign-in", o.proxy_sign_in.then(|| "yes".into()));
     show("Retry", o.keep_trying.then(|| "keep trying".into()));
     show("Local net", o.block_local_network.then(|| "blocked".into()));
+    let nets = |list: &[IpNet]| {
+        (!list.is_empty()).then(|| list.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))
+    };
+    show("Outside VPN", nets(&o.outside_vpn));
+    show("Only in VPN", nets(&o.only_inside));
 }
 
 fn parse_duration(text: &str) -> Result<u64> {

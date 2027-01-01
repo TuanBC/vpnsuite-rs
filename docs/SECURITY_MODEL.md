@@ -14,7 +14,7 @@ normal network.
 | Disconnected | Normal network | Normal | Normal | `basics` |
 | Connecting, from Disconnected | Normal network until the tunnel is up | Normal | Normal | `wireguard` (wrong key leaves traffic alone) |
 | Connected, full tunnel | Into the VPN | The VPN's servers, if it supplies any; lookups past the tunnel are refused | Refused | `basics`, `filter`, `ipv6`, `wireguard` |
-| Connected, split tunnel | Its networks into the VPN | Depends on the VPN's settings; none are refused | Untouched | `basics`, `filter`, `ipv6` |
+| Connected, split tunnel | Its networks into the VPN | Depends on the VPN's settings; none are refused | Untouched | `basics`, `filter`, `ipv6`, `routing` |
 | Reconnecting | Held: not sent any other way | Still set to the VPN's | Full tunnel: still refused. Split tunnel: untouched | `network`, `wireguard` |
 | Paused | Normal network | Normal | Normal | `pause`, `filter`, `ipv6`, `wireguard` |
 | Disconnecting | As before, until the engine has ended | As before | As before | only the result is checked |
@@ -79,6 +79,8 @@ process (`crates/fetch`), not against a public one.
   set to refuse the local network; see below. The VPN's name servers, and a VPN subnet that is the same as a local
   network, go through the tunnel all the same.
 - Networks that the server or profile **excludes**. The app shows them under "Outside the VPN".
+- Networks that **you** list as outside the VPN in a profile's settings, and with "only these inside", everything that is
+  not listed; see below.
 - On Linux, private addresses of **containers and virtual machines** on this computer, and private networks that **another
   tunnel** (a tun or WireGuard interface, such as another VPN) leads to. Name lookups to the latter are refused in a full
   tunnel. [SECURITY.md](../SECURITY.md#while-connected-or-blocked) says exactly which interfaces count.
@@ -86,6 +88,22 @@ process (`crates/fetch`), not against a public one.
   local network.
 - Loopback, DHCP, IPv6 neighbor discovery, and on Linux local multicast and broadcast. On Windows a full tunnel refuses
   multicast and broadcast to the local network, so discovering and casting to devices does not work there.
+
+## Your own lists of networks
+
+A profile's settings can keep networks outside the tunnel, or send only listed ones into it. Both use what the server's
+routes use: routes with refusing ones behind them, and the packet filter.
+
+- **Outside:** a route past the tunnel and an exception in the filter, for that interface only. The server's routes for
+  parts of a listed network are dropped. It stays open while connected, reconnecting and blocked. It does not open a
+  local network that is to be refused, and the VPN's name servers stay in the tunnel.
+- **Only inside:** the server's routes, full tunnel and exclusions are ignored. The listed networks, the VPN's subnet and
+  name servers are routed into the tunnel, with refusing routes behind them, so a session that ends blocks them. Nothing
+  else is protected: there are no refusals of lookups past the tunnel, and no blocking of IPv6 outside the list.
+
+Before the first connection is up, everything is direct, as without a list. Tested on Linux, IPv4 and IPv6, including a
+change of network, a crashed engine and programs bound to the network card (`routing` in `tests/integration.sh`), with
+OpenVPN servers only. With WireGuard it is not tested, and on Windows it is built only.
 
 ## Blocking the local network
 

@@ -59,7 +59,7 @@ component Title inherits HorizontalLayout {
 
 // A warning for as long as the profile is used or offered: icon and words, not
 // color alone.
-component Weakness inherits HorizontalLayout {
+export component Weakness inherits HorizontalLayout {
     in property <string> text;
     spacing: 8px;
     VerticalLayout { alignment: start; Icon { source: Icons.alert; size: 16px; colorize: Theme.warning; } }

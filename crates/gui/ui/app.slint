@@ -2,7 +2,7 @@ import { AboutSlint, CheckBox, ComboBox, LineEdit, Palette, ScrollView, Switch }
 import { Theme, Icons, Icon, Card, ActionButton, IconButton, Selectable, Clipboard } from "theme.slint";
 import { AppState, Phase, ProfileRow, DetailRow, LogRow, TrayProfile } from "state.slint";
 import { SettingsView } from "settings.slint";
-import { ConnectionView } from "connection.slint";
+import { ConnectionView, Weakness } from "connection.slint";
 import { TelemetryView } from "telemetry.slint";
 import { DetailsView } from "details.slint";
 import { LogsView } from "logs.slint";
@@ -272,6 +272,16 @@ component ProfileSettings inherits Overlay {
     Switch { text: "Block the local network"; checked <=> AppState.option-block-local; }
     Note {
         text: "While connected, printers and other devices nearby cannot be reached, nor the router. Your computer still gets its address.";
+    }
+    Label { text: "Networks to keep outside the VPN (such as 192.0.2.0/24, separated by commas)"; }
+    LineEdit { text <=> AppState.option-outside; accessible-label: "Networks outside the VPN"; }
+    Label { text: "Or the only networks to send through the VPN"; }
+    LineEdit { text <=> AppState.option-only; accessible-label: "Only these networks in the VPN"; }
+    if AppState.option-outside != "": Weakness {
+        text: "Traffic to these networks is not protected: it goes over your normal connection.";
+    }
+    if AppState.option-only != "": Weakness {
+        text: "Only traffic to these networks is protected. Everything else goes over your normal connection.";
     }
 
     // Next to Save: at the top of the card it would be out of view.

@@ -542,7 +542,9 @@ impl<B: Backend> Controller<B> {
             return;
         }
         let new: Vec<String> = found.iter().filter(|i| !s.intrusions.contains(i)).map(intrusion).collect();
-        s.details.warnings.retain(|w| w == NO_NAME_SERVER || w == ALL_LOOKUPS || w == LOCAL_LOOKUPS);
+        s.details
+            .warnings
+            .retain(|w| w == NO_NAME_SERVER || w == ALL_LOOKUPS || w == LOCAL_LOOKUPS || w.starts_with(ROUTING));
         s.details.warnings.extend(found.iter().map(intrusion));
         s.intrusions = found;
         for message in new {
@@ -1135,6 +1137,7 @@ impl<B: Backend> Controller<B> {
                     self.answer(id, result);
                     return;
                 }
+                let routing = routing_warnings(&config, &s.profile.options);
                 if let Err(e) = adjust(&mut config, &s.profile.options) {
                     self.answer(id, Err(e));
                     return;
@@ -1177,6 +1180,11 @@ impl<B: Backend> Controller<B> {
                 }
                 let split = s.tunnel.as_ref().is_some_and(|t| !t.full_ipv4);
                 let refused = s.profile.options.block_local_network && split;
+                for warning in routing {
+                    if !s.details.warnings.contains(&warning) {
+                        s.details.warnings.push(warning);
+                    }
+                }
                 if refused && !s.details.warnings.iter().any(|w| w == LOCAL_LOOKUPS) {
                     s.details.warnings.push(LOCAL_LOOKUPS.into());
                 }
@@ -1509,28 +1517,88 @@ impl Session {
     }
 }
 
-/// Give the tunnel the name servers and MTU that the user chose for it.
+/// Give the tunnel the name servers, networks and MTU that the user chose for it.
 fn adjust(config: &mut TunnelConfig, options: &ProfileOptions) -> Result<()> {
     if let Some(mtu) = options.mtu {
         config.mtu = Some(mtu.into());
-    }
-    if options.dns.is_empty() {
-        return Ok(());
     }
     for &server in &options.dns {
         let carried = |v6: bool| config.addresses.iter().any(|a| a.addr().is_ipv6() == v6);
         if !carried(server.is_ipv6()) {
             bail!("the chosen name server {server} cannot be reached: this VPN carries no such addresses");
         }
-        // Into the tunnel. Also in a full one, where a local or excluded
-        // network with this address would otherwise be more specific.
-        if !config.routes.contains(&IpNet::from(server)) {
-            config.routes.push(IpNet::from(server));
-        }
-        config.excluded.retain(|net| net.prefix_len() < IpNet::from(server).prefix_len() || !net.contains(&server));
     }
-    config.dns.servers.clone_from(&options.dns);
+    if !options.dns.is_empty() {
+        config.dns.servers.clone_from(&options.dns);
+    }
+
+    let listed = |nets: &[IpNet], net: &IpNet| nets.iter().any(|n| n.contains(net));
+    if !options.only_inside.is_empty() {
+        // What the server routes or excludes does not count then.
+        (config.full_ipv4, config.full_ipv6) = (false, false);
+        config.routes.clone_from(&options.only_inside);
+        config.excluded.clear();
+    }
+    if !options.outside_vpn.is_empty() {
+        // A route of the server for a part of one would be more specific, and win.
+        config.routes.retain(|net| !listed(&options.outside_vpn, net));
+        config.excluded.extend_from_slice(&options.outside_vpn);
+    }
+    // Into the tunnel: the name servers that the user chose, and those of the
+    // VPN where the user's networks would send them elsewhere. Also in a full
+    // tunnel, where a local or excluded network with this address would
+    // otherwise be more specific.
+    for &server in &config.dns.servers {
+        let host = IpNet::from(server);
+        let moved = !options.only_inside.is_empty() || listed(&options.outside_vpn, &host);
+        if options.dns.is_empty() && !moved {
+            continue;
+        }
+        if !config.routes.contains(&host) {
+            config.routes.push(host);
+        }
+        config.excluded.retain(|net| net.prefix_len() < host.prefix_len() || !net.contains(&server));
+    }
     Ok(())
+}
+
+/// What the user should know about the networks they listed. `offered` is what
+/// the VPN itself asked for, before [`adjust`].
+fn routing_warnings(offered: &TunnelConfig, options: &ProfileOptions) -> Vec<String> {
+    let list = |nets: &[IpNet]| shown(nets).join(", ");
+    let mut warnings = Vec::new();
+    if !options.outside_vpn.is_empty() {
+        warnings.push(format!(
+            "{ROUTING}: {} stay outside the VPN. Traffic there is not protected.",
+            list(&options.outside_vpn)
+        ));
+    }
+    if options.only_inside.is_empty() {
+        return warnings;
+    }
+    warnings.push(format!(
+        "{ROUTING}: only {} go through the VPN. Everything else goes outside it, not protected; the local network \
+         stays direct unless you block it.",
+        list(&options.only_inside)
+    ));
+    let unreachable: Vec<IpNet> = options
+        .only_inside
+        .iter()
+        .filter(|net| {
+            let v6 = net.addr().is_ipv6();
+            let full = if v6 { offered.full_ipv6 } else { offered.full_ipv4 };
+            let carried = offered.addresses.iter().any(|a| a.addr().is_ipv6() == v6);
+            !carried || !full && !offered.routes.iter().any(|route| route.contains(*net))
+        })
+        .copied()
+        .collect();
+    if !unreachable.is_empty() {
+        warnings.push(format!(
+            "{ROUTING}: the VPN itself offers no way to {}, which may therefore not be reachable.",
+            list(&unreachable)
+        ));
+    }
+    warnings
 }
 
 /// Whether a split tunnel's name servers answer for the whole system.
@@ -1592,6 +1660,9 @@ const PORTAL: &str = "This network seems to want a sign-in on a web page first: 
 /// A split tunnel that refuses the local network, where name servers often are.
 const LOCAL_LOOKUPS: &str = "The local network is blocked, as this profile's settings ask. A name server on it \
     cannot be reached, so names that the VPN does not answer may not resolve.";
+
+/// How the warnings about the networks that the user listed begin.
+const ROUTING: &str = "By this profile's settings";
 
 /// A full tunnel refuses name lookups outside itself, so it needs a server inside.
 const NO_NAME_SERVER: &str = "The VPN sent no name server. Name servers on the local network are refused while \
