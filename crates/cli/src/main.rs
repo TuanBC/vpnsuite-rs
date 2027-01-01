@@ -37,9 +37,7 @@ enum Action {
         name: Option<String>,
     },
     /// Delete a profile
-    Remove {
-        profile: String,
-    },
+    Remove { profile: String },
     /// Connect and wait until the tunnel is up
     Connect {
         /// Profile name or id
@@ -53,6 +51,7 @@ enum Action {
         #[command(flatten)]
         how: SignIn,
     },
+    /// End the connection; traffic is then direct.
     Disconnect,
     /// Answer the server's question, such as for a one-time code, while it
     /// waits
@@ -82,13 +81,9 @@ enum Action {
     /// Check where IPv4, IPv6 and DNS traffic goes; fails if something leaks
     LeakCheck,
     /// Print a script that completes the commands of vpnctl in a shell
-    Completions {
-        shell: clap_complete::Shell,
-    },
+    Completions { shell: clap_complete::Shell },
     /// Write the manual pages of vpnctl into a folder
-    ManPages {
-        dir: PathBuf,
-    },
+    ManPages { dir: PathBuf },
 }
 
 #[derive(clap::Args)]
