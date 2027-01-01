@@ -126,8 +126,10 @@ without being listed, among them `dev`, `verb`, `persist-tun`, `setenv`, `block-
 `resolv-retry` and `route-delay`; so is the name of a password file after `auth-user-pass`, as you are asked instead.
 Commands in profiles (`up`, `PostUp`, plugins) are never run.
 
-The import also says when a profile weakens security, for example by turning encryption off or by not requiring a server
-certificate. The profile is still used.
+The import also says when a profile weakens security, for example by not requiring a server certificate or by sending an
+HTTP proxy's password unencrypted. Such a profile is used. A profile that turns off encryption (`cipher none`), message
+authentication (`auth none`) or the check of certificates' signatures (`tls-cert-profile insecure`) is imported, but does
+not connect until you allow it under [its settings](#settings-of-a-profile).
 
 ### Import from a link
 
@@ -138,8 +140,8 @@ link**, or:
 vpnctl import https://vpn.example.com/office.ovpn --name office
 ```
 
-The file is downloaded, then you are shown the host that sent it and the VPN servers it names, and it is saved only after
-you say so. Check them: whoever writes a profile decides where your traffic goes. In a script, `--yes` saves without
+The file is downloaded, then you are shown the host that sent it, every VPN server it names, and the proxy, name servers,
+routes and random choice of a server that it asks for, and it is saved only after you say so. Check them: whoever writes a profile decides where your traffic goes. In a script, `--yes` saves without
 asking; without it and without a terminal, nothing is saved.
 
 - Only `https` is downloaded, with the server's certificate checked against those your system trusts. Redirects are
@@ -173,6 +175,8 @@ line:
 vpnctl options office                                   # show them
 vpnctl options office --dns 10.0.0.53 --mtu 1400        # OpenVPN and WireGuard
 vpnctl options office --proto tcp --tls13               # OpenVPN only
+vpnctl options office --security strict                 # or "standard", or "allow-weak"; OpenVPN only
+vpnctl options office --http-sign-in                    # a sign-in page without https; OpenVPN only
 vpnctl options office --server backup.example.com:443   # one of the profile's servers
 vpnctl options office --proxy proxy.example.com:3128    # HTTP proxy, TCP only
 vpnctl options office --keep-trying                     # no one-minute limit for the first connection
@@ -188,6 +192,11 @@ vpnctl options office --reset                           # remove them all
   VPN's own subnet where it is the same as the local network's: other machines there are then not reached at those
   addresses while connected.
 - **`--mtu`** is between 1280 and 9000.
+- **`--security`** (**Security** in the app) has three values. `standard`, the default, refuses the profiles named
+  above, under import, and a connection on which the server turns encryption or message authentication off. `strict` asks for TLS 1.2 or newer, strong certificates, a server
+  certificate marked for servers and AEAD data ciphers (AES-GCM, ChaCha20-Poly1305), and never sends a proxy's password
+  unencrypted; old servers then do not connect. `allow-weak` connects with whatever the profile asks for, as far as
+  OpenVPN 3 can: it has nothing weaker than `tls-cert-profile legacy`, which is used for `insecure`.
 - **`--local-network block`** is for networks you do not trust: while connected, no other machine on the local network,
   the router included, can be reached. That also ends a remote login to this computer from the local network, such as
   over SSH. The computer still gets its address (DHCP) and IPv6 neighbor discovery works. Where the VPN's own network
@@ -274,8 +283,11 @@ server only.
 
 Some servers have you sign in on a web page (SAML, OpenID Connect and the like). The app then shows the page's host and
 address and a button, **Open the sign-in page**; `vpnctl connect` prints the address, and `vpnctl status` shows it. Nothing
-is opened by itself. The address comes from the VPN server: check the host before you type a password. Only plain `http` and
-`https` addresses are accepted. The attempt waits for up to five minutes, or as long as the server asks, at most ten.
+is opened by itself. The address comes from the VPN server: check the host before you type a password. Only plain
+`https` addresses of another computer are accepted: not this computer (`localhost`, `127.0.0.1`) and not a link-local
+address. A name is not looked up, so a name that leads to such an address is accepted. For a server whose page is not
+`https`, allow that in the profile's settings (`vpnctl options NAME --http-sign-in`); others on the way can then read and
+change the page. The attempt waits for up to five minutes, or as long as the server asks, at most ten.
 
 The page is reached over your normal network. So this does not work while traffic is **Blocked**: disconnect first, then
 connect again. This was tested with a stand-in for the web page, not with a real identity provider.

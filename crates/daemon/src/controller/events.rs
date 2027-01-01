@@ -163,9 +163,16 @@ impl<B: Backend> Controller<B> {
                 s.details.transport = Some(printable(&transport));
                 self.log(Severity::Info, &format!("Connected to {}", printable(&endpoint)));
             }
-            BackendEvent::Cipher { data, control } => {
+            BackendEvent::Cipher { data, digest, control } => {
+                // What the server decided, which the profile may not have said.
+                // It is known before the tunnel is set up.
+                let security = s.profile.options.security;
+                let refused = data.as_deref().and_then(|data| refused_cipher(security, data, digest.as_deref()));
                 s.details.data_cipher = data.or(s.details.data_cipher.take());
                 s.details.control_cipher = control.or(s.details.control_cipher.take());
+                if let Some(message) = refused {
+                    self.fail(message);
+                }
             }
             BackendEvent::Progress(step) => {
                 s.up = false;
@@ -213,10 +220,20 @@ impl<B: Backend> Controller<B> {
     pub(super) fn browser_sign_in(&mut self, url: String) {
         let Some(s) = &mut self.session else { return };
         s.asked_user = true;
-        let Some(host) = web_host(&url) else {
-            self.fail("The server asks for a sign-in on a page whose address is not a plain web address");
+        let Some(host) = sign_in_host(&url) else {
+            self.fail(
+                "The server asks for a sign-in on a page whose address is not a plain web address of another computer",
+            );
             return;
         };
+        let https = url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
+        if !https && !s.profile.options.http_sign_in {
+            self.fail(
+                "The server asks for a sign-in on a page that is not https, which others on the way could read or \
+                 change. If you trust it all the same, allow it in the profile's settings (`--http-sign-in`)",
+            );
+            return;
+        }
         // Held traffic cannot reach the page, and opening it up for that is the
         // user's decision.
         if !s.up && s.pause.is_none() && self.net.is_protecting() {
@@ -270,4 +287,21 @@ pub(super) fn detail(event: &BackendEvent) -> Option<String> {
         BackendEvent::Exit(reason) => format!("Session process ended: {reason:?}"),
         _ => return None,
     })
+}
+
+/// Why a connection with this data channel is not used at this level.
+fn refused_cipher(level: Security, cipher: &str, digest: Option<&str>) -> Option<&'static str> {
+    let none = |name: &str| name.eq_ignore_ascii_case("none");
+    let aead = ["GCM", "POLY1305"].iter().any(|mode| cipher.to_ascii_uppercase().contains(mode));
+    match level {
+        Security::AllowWeak => None,
+        _ if none(cipher) || digest.is_some_and(none) => Some(
+            "The server turned off encryption or message authentication. The connection is not used unless you \
+             allow that in the profile's settings (`--security allow-weak`)",
+        ),
+        Security::Strict if !aead => {
+            Some("The server chose a data cipher that the strict security level of this profile does not accept")
+        }
+        _ => None,
+    }
 }

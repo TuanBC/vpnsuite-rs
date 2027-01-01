@@ -147,3 +147,15 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - Passwords and keys are wiped from more of the memory they pass through, the service and its helpers write no core
   dumps on Linux, and the Windows setup tells the system to keep the service and the engine out of its error reports
   (not the portable version, which changes no such setting).
+- What the OpenVPN engine or a library of it prints to standard error is only written to the log, never read as a
+  message of the engine.
+- Inside a `<connection>` block of a profile only the settings of one server's connection are kept, and none with a
+  path.
+- A profile that turns off encryption, message authentication or the check of certificates' signatures no longer
+  connects unless you allow it for that profile (`vpnctl options NAME --security allow-weak`, or its Settings in the
+  app). The same holds where the server turns one of these off. `--security strict` asks for modern settings. A profile that may send a proxy's password unencrypted says so.
+- A server's sign-in page is offered only if it is `https`, unless you allow `http` for the profile, and never if its
+  address is this computer or a link-local one.
+- Before a profile from a link is saved, every server it names is shown, with its proxy, name servers and routes.
+- Text from a server can no longer set the priority of a line in the system journal.
+- Linux: stopping the service no longer removes `/run/wireguard` with the sockets of other programs in it.

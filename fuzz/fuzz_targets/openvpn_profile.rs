@@ -11,6 +11,21 @@ fuzz_target!(|text: &str| {
     let _ = decode_base64_profile(text);
     let Ok((profile, _)) = Profile::parse(text) else { return };
     let _ = (profile.needs_credentials(), profile.needs_key_passphrase(), profile.needs_legacy_ciphers());
-    let (again, _) = Profile::parse(&profile.render()).expect("what was kept can be read again");
+    let rendered = profile.render();
+    let (again, _) = Profile::parse(&rendered).expect("what was kept can be read again");
     assert_eq!(again, profile);
+    // No path of this computer: not in a `<connection>` block, where no directive
+    // takes one, nor after "auth-user-pass".
+    let mut connection = false;
+    for line in rendered.lines() {
+        match line {
+            "<connection>" => connection = true,
+            "</connection>" => connection = false,
+            _ => {
+                // A quotation mark in an argument is written with a backslash.
+                assert!(!connection || !line.replace("\\\"", "").contains(['/', '\\']), "{line:?}");
+                assert!(!line.starts_with("auth-user-pass "), "{line:?}");
+            }
+        }
+    }
 });
