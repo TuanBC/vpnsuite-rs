@@ -5,6 +5,6 @@ FROM docker.io/library/fedora:43@sha256:f01112b9a1f1d0504ad962d9adfa401425033f8a
 RUN dnf install -y --setopt=install_weak_deps=False \
     gcc gcc-c++ cmake ninja-build asio-devel openssl-devel lz4-devel xxhash-devel jsoncpp-devel \
     fontconfig-devel libxkbcommon-devel pkgconf-pkg-config git jq rpm-build rustup which xz \
-    systemd openvpn wireguard-tools iproute nftables iperf3 bind-utils curl openssl procps-ng util-linux \
+    systemd systemd-resolved dbus-daemon openvpn wireguard-tools iproute nftables iperf3 bind-utils curl openssl procps-ng util-linux \
     python3 iputils shadow-utils findutils libX11 libX11-xcb libXcursor libXi libxkbcommon libxkbcommon-x11 \
     && dnf clean all
