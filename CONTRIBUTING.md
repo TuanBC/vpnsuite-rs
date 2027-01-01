@@ -29,7 +29,7 @@ cargo build --release
 
 ## Test
 
-Before a pull request:
+Before a pull request (the Windows line needs `rustup target add x86_64-pc-windows-gnu` once):
 
 ```bash
 cargo fmt --check
@@ -61,8 +61,8 @@ scripts/security-scan.sh
 - **Secrets stay out of logs, errors, IPC replies and exports.** Wrap them in `protocol::Secret`.
 - **Only our own routes are deleted**, and helpers give up their privileges before they read input.
 - **The daemon runs on one thread:** the engine is killed when the thread that started it ends.
-- **No panics in the privileged parts.** The daemon, `core-net` and the backends do not build with `unwrap`, `panic!`,
-  `todo!` or `dbg!` outside tests; return an error.
+- **No panics in the privileged parts.** In the daemon, `core-net` and the backends, clippy rejects `unwrap`, `panic!`,
+  `todo!` and `dbg!` outside tests; return an error.
 - **OpenVPN means OpenVPN 3 Core.** OpenVPN 2.x is only the test server.
 - **`engine/` knows nothing about the rest** of the workspace.
 

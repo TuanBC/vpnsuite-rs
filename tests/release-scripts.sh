@@ -103,7 +103,8 @@ check "  and when all is well, the issue closes" did "close " 7 success ""
 # The ruleset requires one job of ci.yml: it has to need all the others.
 gate_needs_all() {
     local jobs needed
-    jobs="$(sed -n '/^jobs:/,$s/^  \([a-z0-9_-]*\):$/\1/p' "$root/.github/workflows/ci.yml" | grep -vx passed | sort)"
+    # Any key two spaces in, however it is spelled: a job this misses is a job nobody requires.
+    jobs="$(sed -n '/^jobs:/,$s/^  \([^ #][^:]*\):.*/\1/p' "$root/.github/workflows/ci.yml" | grep -vx passed | sort)"
     needed="$(sed -n '/^  passed:/,$s/^    needs: \[\(.*\)\]$/\1/p' "$root/.github/workflows/ci.yml" |
         tr -d ' ' | tr ',' '\n' | sort)"
     diff <(echo "$jobs") <(echo "$needed")

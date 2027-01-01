@@ -4,9 +4,10 @@
 version: 2
 updates:
   # fuzz/ has a lock file of its own and depends on crates of the product by path.
-  # Grouped by dependency, one pull request updates both lock files; one for each
-  # directory would leave the other behind, and the security scan fails on that.
-  # scripts/update-locks.sh repairs a pull request that does so nonetheless.
+  # Grouped by dependency, one pull request of a version update is meant to change
+  # both lock files; one for each directory would leave the other behind, and the
+  # security scan fails on that. scripts/update-locks.sh repairs one that does so
+  # nonetheless, for instance a security update, which is not grouped this way.
   - package-ecosystem: cargo
     directories: [/, /fuzz]
     schedule:

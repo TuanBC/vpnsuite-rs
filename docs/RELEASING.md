@@ -92,7 +92,7 @@ repo=TuanBC/vpnsuite-rs
 signer=$repo/.github/workflows/attest.yml
 gh attestation verify vpnsuite_0.2.0_amd64.deb --repo "$repo" --signer-workflow "$signer" --source-ref refs/tags/v0.2.0
 gh attestation verify vpnsuite_0.2.0_amd64.deb --repo "$repo" --signer-workflow "$signer" \
-    --predicate-type https://cyclonedx.org/bom
+    --source-ref refs/tags/v0.2.0 --predicate-type https://cyclonedx.org/bom
 ```
 
 For a nightly, use `--source-ref refs/heads/main`. Files published while the variable was not set have no statements;
@@ -124,8 +124,8 @@ It adds a comment when a check fails or the list changes, because GitHub tells n
 the issue when there is nothing left.
 
 Dependabot (`.github/dependabot.yml`) proposes updates of crates, actions, Rust, the vcpkg baseline and the scanners from
-PyPI. One pull request updates a crate in both lock files, the product's and that of `fuzz/`; if the scan says that
-`fuzz/Cargo.lock` does not fit the manifests, run `scripts/update-locks.sh` on the branch and commit the result. A failed
+PyPI. A version update of a crate is meant to come as one pull request for both lock files, the product's and that of
+`fuzz/` (security updates are not grouped this way); if the scan says that `fuzz/Cargo.lock` does not fit the manifests, run `scripts/update-locks.sh` on the branch and commit the result. A failed
 scheduled nightly opens an issue of its own. GitHub stops scheduled workflows of a public repository after
 60 days without activity; turn them on again under **Actions**.
 
