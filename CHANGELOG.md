@@ -145,3 +145,6 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
   message of the engine.
 - Inside a `<connection>` block of a profile only the settings of one server's connection are kept, and none with a
   path.
+- A profile that turns off encryption, message authentication or the check of certificates' signatures no longer
+  connects unless you allow it for that profile (`vpnctl options NAME --security allow-weak`, or its Settings in the
+  app). `--security strict` asks for modern settings. A profile that may send a proxy's password unencrypted says so.

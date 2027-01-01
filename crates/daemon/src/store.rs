@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use vpnsuite_backend_wireguard::Config as WireGuardConfig;
 use vpnsuite_core_net::write_atomic;
 use vpnsuite_protocol::profile::{MAX_PROFILE_BYTES, Profile as OpenVpnProfile};
-use vpnsuite_protocol::{Challenge, ProfileInfo, ProfileKind, ProfileOptions, SignInTo, printable};
+use vpnsuite_protocol::{Challenge, ProfileInfo, ProfileKind, ProfileOptions, Security, SignInTo, printable};
 
 const MAX_PROFILES: usize = 200;
 
@@ -191,7 +191,10 @@ impl Store {
         let (profile, _) = Profile::parse(&stored.config).context("its configuration cannot be used")?;
         let mut info = info(id, &stored.name, &profile);
         info.options = stored.options;
-        info.sign_in_proxy = with_options(&profile, &info.options);
+        if let Some(used) = with_options(&profile, &info.options) {
+            info.sign_in_proxy = sign_in_proxy(&used);
+            info.weaknesses = used.weaknesses();
+        }
         Ok((info, profile))
     }
 
@@ -231,11 +234,11 @@ impl Store {
         }
         let id = random_id()?;
         let (config, options) = (profile.render(), ProfileOptions::default());
+        let warnings = said(&warnings, &profile, options.security);
         self.write(&id, Stored { version: FORMAT, name: name.to_owned(), config, options })?;
         let info = info(&id, name, &profile);
         self.known.push(info.clone());
         self.sort();
-        let warnings = warnings.iter().map(|w| printable(w)).collect();
         Ok((info, warnings))
     }
 
@@ -245,13 +248,13 @@ impl Store {
         let mut stored = self.read(id)?;
         let (profile, warnings) = Profile::parse(config)?;
         stored.config = profile.render();
+        let warnings = said(&warnings, &profile, stored.options.security);
         suits(profile, &stored.options).context("the profile's settings do not fit the new file; remove them first")?;
         self.write(id, stored)?;
         let (info, _) = self.load(id)?;
         if let Some(known) = self.known.iter_mut().find(|p| p.id == id) {
             known.clone_from(&info);
         }
-        let warnings = warnings.iter().map(|w| printable(w)).collect();
         Ok((info, warnings))
     }
 
@@ -296,13 +299,23 @@ fn sign_in_proxy(profile: &OpenVpnProfile) -> Option<Box<str>> {
     Some(format!("{host}:{port}").into())
 }
 
-/// The same with the user's settings, which may name another proxy.
-fn with_options(profile: &Profile, options: &ProfileOptions) -> Option<Box<str>> {
+/// An OpenVPN profile with the user's settings, which may name another proxy or
+/// ask for more protection.
+fn with_options(profile: &Profile, options: &ProfileOptions) -> Option<OpenVpnProfile> {
     let Profile::OpenVpn(profile) = profile else { return None };
     let mut profile = profile.clone();
     // Settings that no longer fit are reported when connecting.
     let _ = profile.apply(options);
-    sign_in_proxy(&profile)
+    Some(profile)
+}
+
+/// What to say about a profile that is about to be saved with this setting.
+fn said(warnings: &[String], profile: &Profile, security: Security) -> Vec<String> {
+    let refused = match profile {
+        Profile::OpenVpn(openvpn) => openvpn.check_security(security).err(),
+        Profile::WireGuard(_) => None,
+    };
+    warnings.iter().map(|w| printable(w)).chain(refused.map(|e| e.0)).collect()
 }
 
 /// Whether the settings can be applied to the profile.

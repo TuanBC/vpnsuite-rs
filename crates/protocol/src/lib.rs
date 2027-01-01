@@ -12,7 +12,7 @@ pub mod same_user;
 pub mod time;
 pub mod transport;
 
-pub use options::{ProfileOptions, Transport};
+pub use options::{ProfileOptions, Security, Transport};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 

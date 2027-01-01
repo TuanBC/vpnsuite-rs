@@ -18,7 +18,7 @@ use vpnsuite_protocol::redact::Redactor;
 use vpnsuite_protocol::time::{iso8601, time_of_day};
 use vpnsuite_protocol::{
     Challenge, Command, Credentials, Egress, Event, Ipv6Mode, LeakReport, LogLine, MAX_PAUSE_SECS, ProfileInfo,
-    ProfileOptions, Sample, Secret, State, Status, Transport, web_host,
+    ProfileOptions, Sample, Secret, Security, State, Status, Transport, web_host,
 };
 
 const MAX_LOGS: usize = 5000;
@@ -573,6 +573,11 @@ impl Ui {
         });
         state.set_option_server(o.server.as_deref().unwrap_or_default().into());
         state.set_option_tls13(o.tls13);
+        state.set_option_security(match o.security {
+            Security::Standard => 0,
+            Security::Strict => 1,
+            Security::AllowWeak => 2,
+        });
         state.set_option_proxy(o.proxy.as_deref().unwrap_or_default().into());
         state.set_option_proxy_sign_in(o.proxy_sign_in);
         state.set_option_keep_trying(o.keep_trying);
@@ -603,6 +608,11 @@ impl Ui {
             },
             server: text(state.get_option_server()),
             tls13: state.get_option_tls13(),
+            security: match state.get_option_security() {
+                1 => Security::Strict,
+                2 => Security::AllowWeak,
+                _ => Security::Standard,
+            },
             proxy: text(state.get_option_proxy()),
             proxy_sign_in: state.get_option_proxy_sign_in(),
             keep_trying: state.get_option_keep_trying(),

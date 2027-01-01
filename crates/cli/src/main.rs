@@ -14,7 +14,7 @@ use vpnsuite_protocol::time::{human_duration, iso8601};
 use vpnsuite_protocol::transport::{self, Client};
 use vpnsuite_protocol::{
     Challenge, Command, Credentials, Egress, Event, LogLine, ProfileInfo, ProfileKind, ProfileOptions, Reply, Secret,
-    ServerMsg, State, Status, Transport, printable,
+    Security, ServerMsg, State, Status, Transport, printable,
 };
 
 #[derive(Parser)]
@@ -172,6 +172,11 @@ struct Changes {
     /// OpenVPN: refuse TLS below 1.3
     #[arg(long)]
     tls13: bool,
+    /// OpenVPN: "standard" refuses a profile that turns off encryption,
+    /// authentication or the check of certificates; "strict" also asks for
+    /// modern settings; "allow-weak" connects with whatever the profile asks
+    #[arg(long, value_name = "standard|strict|allow-weak", value_parser = parse_security)]
+    security: Option<Security>,
     /// OpenVPN over TCP: HTTP proxy without sign-in, as host:port
     #[arg(long, value_name = "HOST:PORT")]
     proxy: Option<String>,
@@ -222,6 +227,15 @@ fn parse_local(text: &str) -> Result<Local, String> {
     }
 }
 
+fn parse_security(text: &str) -> Result<Security, String> {
+    match text {
+        "standard" => Ok(Security::Standard),
+        "strict" => Ok(Security::Strict),
+        "allow-weak" => Ok(Security::AllowWeak),
+        _ => Err("use standard, strict or allow-weak".into()),
+    }
+}
+
 fn parse_transport(text: &str) -> Result<Transport, String> {
     match text {
         "udp" => Ok(Transport::Udp),
@@ -242,6 +256,7 @@ impl Changes {
         new.server = self.server.or(new.server);
         new.proxy = self.proxy.or(new.proxy);
         new.tls13 |= self.tls13;
+        new.security = self.security.unwrap_or(new.security);
         new.proxy_sign_in |= self.proxy_sign_in;
         new.keep_trying |= self.keep_trying;
         // Given, a list takes the place of the old one.
@@ -275,6 +290,12 @@ fn print_options(o: &ProfileOptions) {
     show("Protocol", o.transport.map(|t| format!("{t:?}").to_lowercase()));
     show("Server", o.server.clone());
     show("TLS", o.tls13.then(|| "1.3 or newer".into()));
+    let security = match o.security {
+        Security::Standard => None,
+        Security::Strict => Some("strict"),
+        Security::AllowWeak => Some("weak settings of the profile allowed"),
+    };
+    show("Security", security.map(str::to_owned));
     show("Proxy", o.proxy.clone());
     show("Proxy sign-in", o.proxy_sign_in.then(|| "yes".into()));
     show("Retry", o.keep_trying.then(|| "keep trying".into()));

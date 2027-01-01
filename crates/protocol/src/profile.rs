@@ -5,7 +5,7 @@
 //! therefore never passes a user's text on: it parses the file, keeps only
 //! directives from `ALLOWED`, and renders a fresh config with its own quoting.
 
-use crate::options::{ProfileOptions, Transport};
+use crate::options::{ProfileOptions, Security, Transport};
 use base64::Engine as _;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -678,10 +678,9 @@ impl Profile {
         list.split(':').all(outdated).then_some(list)
     }
 
-    /// What makes a connection with this profile less safe than usual, each
-    /// completing the sentence "This profile ...". The profile is still used: the
-    /// server it was made for may need these settings.
-    pub fn weaknesses(&self) -> Vec<String> {
+    /// The weaknesses that are not accepted unless the user allows them: what
+    /// would leave traffic or the server unprotected altogether.
+    fn forbidden(&self) -> Vec<&'static str> {
         let ciphers = ["cipher", "data-ciphers", "data-ciphers-fallback", "ncp-ciphers"];
         let no_cipher = ciphers
             .iter()
@@ -693,11 +692,21 @@ impl Profile {
                 self.value("auth").is_some_and(|a| a.eq_ignore_ascii_case("none")),
                 "turns off message authentication (auth none)",
             ),
-            (matches!(self.value("tls-version-min"), Some("1.0" | "1.1")), "allows the outdated TLS 1.0 or 1.1"),
             (
                 self.value("tls-cert-profile") == Some("insecure"),
                 "accepts certificates with broken signatures (tls-cert-profile insecure)",
             ),
+        ];
+        found.into_iter().filter(|(applies, _)| *applies).map(|(_, text)| text).collect()
+    }
+
+    /// What makes a connection with this profile less safe than usual, each
+    /// completing the sentence "This profile ...". See also
+    /// [`Self::check_security`].
+    pub fn weaknesses(&self) -> Vec<String> {
+        let proxy = self.directives().filter(|t| t[0] == "http-proxy").last().and_then(|t| t.get(3));
+        let found = [
+            (matches!(self.value("tls-version-min"), Some("1.0" | "1.1")), "allows the outdated TLS 1.0 or 1.1"),
             // Without a check of its own, OpenVPN 3 still refuses a certificate
             // that is marked for something else, but not an unmarked one.
             (
@@ -705,8 +714,61 @@ impl Profile {
                 "does not require the server's certificate to be marked for servers, so another certificate of this \
                  VPN that has no stated purpose could pose as the server",
             ),
+            (proxy.is_some_and(|how| how == "basic"), "sends the HTTP proxy's password unencrypted (Basic sign-in)"),
+            (
+                proxy.is_some_and(|how| how == "auto"),
+                "sends the HTTP proxy's password unencrypted if the proxy asks for that (Basic sign-in)",
+            ),
         ];
-        found.into_iter().filter(|(applies, _)| *applies).map(|(_, text)| text.to_owned()).collect()
+        let weak = found.into_iter().filter(|(applies, _)| *applies).map(|(_, text)| text);
+        self.forbidden().into_iter().chain(weak).map(str::to_owned).collect()
+    }
+
+    /// Whether the profile may be connected with at this level. To be asked
+    /// after [`Self::apply`].
+    pub fn check_security(&self, level: Security) -> Result<(), ProfileError> {
+        let forbidden = self.forbidden();
+        if level == Security::AllowWeak || forbidden.is_empty() {
+            return Ok(());
+        }
+        err(format!(
+            "this profile {}. It is not used unless you allow that for it: in the app under the profile's Settings, \
+             or with `vpnctl options NAME --security allow-weak`",
+            forbidden.join("; it ")
+        ))
+    }
+
+    /// Change the profile so that the core accepts nothing below
+    /// [`Security::Strict`].
+    fn make_strict(&mut self) {
+        let minimum = if self.value("tls-version-min") == Some("1.3") { "1.3" } else { "1.2" };
+        let certificates = if self.value("tls-cert-profile") == Some("suiteb") { "suiteb" } else { "preferred" };
+        // Without these, OpenVPN 3 offers and accepts only AEAD data ciphers.
+        let replaced = [
+            "cipher",
+            "data-ciphers",
+            "data-ciphers-fallback",
+            "ncp-ciphers",
+            "tls-cert-profile",
+            "tls-cipher",
+            "tls-version-min",
+        ];
+        self.items.retain(|i| !matches!(i, Item::Directive(t) if replaced.contains(&t[0].as_str())));
+        let mut add = |name: &str, value: &str| self.items.push(Item::Directive(vec![name.into(), value.into()]));
+        add("tls-version-min", minimum);
+        add("tls-cert-profile", certificates);
+        if !self.checks_server() {
+            self.items.push(Item::Directive(vec!["remote-cert-tls".into(), "server".into()]));
+        }
+        for item in &mut self.items {
+            if let Item::Directive(t) = item
+                && t[0] == "http-proxy"
+                && t.get(3).is_some_and(|how| how == "auto" || how == "basic")
+            {
+                // Any method but one that sends the password as it is.
+                t[3] = "auto-nct".into();
+            }
+        }
     }
 
     /// Whether the profile says how to tell the server's certificate from others.
@@ -830,6 +892,9 @@ impl Profile {
             if proxy.len() == 3 {
                 proxy.push("auto".into());
             }
+        }
+        if options.security == Security::Strict {
+            self.make_strict();
         }
         if self.proxy().is_some() && !self.remotes().iter().any(|r| r.proto.starts_with("tcp")) {
             return err("an HTTP proxy only carries TCP: the profile has no TCP server, or set the protocol to TCP");
@@ -1465,6 +1530,49 @@ mod tests {
         let all = "proto tcp\nrport 443\nconnect-timeout 5\nmssfix 1400\nnobind\nfloat\n";
         let (profile, warnings) = block(all);
         assert!(warnings.is_empty() && profile.render().contains(all), "{warnings:?}");
+    }
+
+    #[test]
+    fn what_turns_protection_off_needs_to_be_allowed() {
+        for weak in ["cipher none\n", "data-ciphers AES-256-GCM:none\n", "auth none\n", "tls-cert-profile insecure\n"] {
+            let (profile, _) = parse(weak);
+            let error = profile.check_security(Security::Standard).unwrap_err().0;
+            assert!(error.contains("--security allow-weak"), "{error}");
+            assert!(profile.check_security(Security::Strict).is_err(), "{weak}");
+            assert!(profile.check_security(Security::AllowWeak).is_ok());
+        }
+        // What is only worth a warning connects.
+        for fine in ["", "tls-version-min 1.0\n", "cipher AES-128-CBC\n", "http-proxy p.example 80 basic\n"] {
+            assert!(parse(fine).0.check_security(Security::Standard).is_ok(), "{fine}");
+        }
+    }
+
+    #[test]
+    fn strict_leaves_nothing_weak() {
+        let weak = "tls-version-min 1.0\ncipher BF-CBC\ntls-cipher DEFAULT\ntls-cert-profile insecure\n\
+                    http-proxy p.example 80 basic\nremote vpn.example.com 443 tcp\n";
+        let (mut profile, _) = parse(weak);
+        let strict = ProfileOptions { security: Security::Strict, ..Default::default() };
+        profile.apply(&strict).unwrap();
+        let rendered = profile.render();
+        for line in ["tls-version-min 1.2\n", "tls-cert-profile preferred\n", "remote-cert-tls server\n", " auto-nct\n"]
+        {
+            assert!(rendered.contains(line), "{rendered}");
+        }
+        assert!(!rendered.contains("cipher") && !profile.needs_legacy_ciphers(), "{rendered}");
+        assert!(profile.weaknesses().is_empty() && profile.check_security(Security::Strict).is_ok());
+        // Nothing that the profile asks for is lowered.
+        let (mut profile, _) = parse("tls-version-min 1.3\ntls-cert-profile suiteb\n");
+        profile.apply(&strict).unwrap();
+        assert!(profile.render().contains("tls-version-min 1.3\ntls-cert-profile suiteb\n"));
+    }
+
+    #[test]
+    fn a_proxy_password_sent_as_it_is_is_pointed_out() {
+        for (how, warned) in [("basic", true), ("auto", true), ("auto-nct", false), ("ntlm", false), ("", false)] {
+            let weak = parse(&format!("http-proxy p.example 80 {how}\n")).0.weaknesses();
+            assert_eq!(weak.iter().any(|w| w.contains("Basic")), warned, "{how}: {weak:?}");
+        }
     }
 
     #[test]

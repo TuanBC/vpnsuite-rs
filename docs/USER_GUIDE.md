@@ -126,8 +126,10 @@ without being listed, among them `dev`, `verb`, `persist-tun`, `setenv`, `block-
 `resolv-retry` and `route-delay`; so is the name of a password file after `auth-user-pass`, as you are asked instead.
 Commands in profiles (`up`, `PostUp`, plugins) are never run.
 
-The import also says when a profile weakens security, for example by turning encryption off or by not requiring a server
-certificate. The profile is still used.
+The import also says when a profile weakens security, for example by not requiring a server certificate or by sending an
+HTTP proxy's password unencrypted. Such a profile is used. A profile that turns off encryption (`cipher none`), message
+authentication (`auth none`) or the check of certificates' signatures (`tls-cert-profile insecure`) is imported, but does
+not connect until you allow it under [its settings](#settings-of-a-profile).
 
 ### Import from a link
 
@@ -173,6 +175,7 @@ line:
 vpnctl options office                                   # show them
 vpnctl options office --dns 10.0.0.53 --mtu 1400        # OpenVPN and WireGuard
 vpnctl options office --proto tcp --tls13               # OpenVPN only
+vpnctl options office --security strict                 # or "standard", or "allow-weak"; OpenVPN only
 vpnctl options office --server backup.example.com:443   # one of the profile's servers
 vpnctl options office --proxy proxy.example.com:3128    # HTTP proxy, TCP only
 vpnctl options office --keep-trying                     # no one-minute limit for the first connection
@@ -188,6 +191,10 @@ vpnctl options office --reset                           # remove them all
   VPN's own subnet where it is the same as the local network's: other machines there are then not reached at those
   addresses while connected.
 - **`--mtu`** is between 1280 and 9000.
+- **`--security`** (**Security** in the app) has three values. `standard`, the default, refuses the profiles named
+  above, under import. `strict` asks for TLS 1.2 or newer, strong certificates, a server
+  certificate marked for servers and AEAD data ciphers (AES-GCM, ChaCha20-Poly1305), and never sends a proxy's password
+  unencrypted; old servers then do not connect. `allow-weak` connects with whatever the profile asks for.
 - **`--local-network block`** is for networks you do not trust: while connected, no other machine on the local network,
   the router included, can be reached. That also ends a remote login to this computer from the local network, such as
   over SSH. The computer still gets its address (DHCP) and IPv6 neighbor discovery works. Where the VPN's own network
