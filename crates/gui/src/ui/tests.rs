@@ -101,8 +101,12 @@ fn the_sign_in_dialog_forgets_secrets_and_escape_closes_it() {
     let a = profile("a", "work", true);
     snapshot(vec![a.clone()], Status::default());
     let known = Credentials { username: "me".into(), password: Secret("hunter2".into()), ..Default::default() };
-    let ask =
-        || ToUi::AskCredentials { profile: a.clone(), known: Box::new(known.clone()), question: None, saved: false };
+    let ask = || ToUi::AskCredentials {
+        profile: Box::new(a.clone()),
+        known: Box::new(known.clone()),
+        question: None,
+        saved: false,
+    };
 
     update(ask());
     assert!(state.get_asking() && state.get_remember());
@@ -124,7 +128,7 @@ fn keys_do_not_reach_what_is_behind_a_dialog() {
     let state = window.global::<AppState>();
     let a = profile("a", "work", true);
     snapshot(vec![a.clone()], Status::default());
-    update(ToUi::AskCredentials { profile: a, known: Box::default(), question: None, saved: false });
+    update(ToUi::AskCredentials { profile: Box::new(a), known: Box::default(), question: None, saved: false });
     // Go round the dialog with Tab and press everything that takes the focus,
     // except that a press which closes the dialog ends the test of that round.
     for tabs in 0..12 {
@@ -301,7 +305,7 @@ fn shortcuts_work_again_after_the_sign_in_dialog() {
     control("2");
     assert_eq!(window.get_view(), 1);
     update(ToUi::AskCredentials {
-        profile: profile("a", "work", true),
+        profile: Box::new(profile("a", "work", true)),
         known: Box::default(),
         question: None,
         saved: false,
@@ -422,7 +426,7 @@ fn enter_goes_through_every_field_of_the_sign_in() {
     a.needs_key_passphrase = true;
     snapshot(vec![a.clone()], Status::default());
     let question = Some(Challenge { text: "Code".into(), echo: true });
-    update(ToUi::AskCredentials { profile: a, known: Box::default(), question: None, saved: false });
+    update(ToUi::AskCredentials { profile: Box::new(a), known: Box::default(), question: None, saved: false });
     with_ui(|ui| ui.ask(&ui.profiles[0].clone(), Credentials::default(), "", Asking::SignIn, question)).unwrap();
     settle();
     for typed in ["u", "p", "k", "c"] {
@@ -481,6 +485,25 @@ fn the_settings_of_a_profile_are_shown_checked_and_saved() {
     settle();
     press(&window, Key::Escape);
     assert!(!state.get_editing() && sent(&mut rx).is_empty(), "Escape leaves it");
+}
+
+#[test]
+fn a_profile_offers_its_public_key_and_another_file() {
+    let (window, mut rx) = lab(Settings::default());
+    window.window().set_size(slint::LogicalSize::new(400., 2000.));
+    let state = window.global::<AppState>();
+    let mut a = profile("a", "work", false);
+    a.public_key = Some("hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=".into());
+    snapshot(vec![a], Status::default());
+    settle();
+    sent(&mut rx);
+    state.invoke_edit_options("a".into());
+    settle();
+    assert!(labelled(&window, "Public key"));
+    assert_eq!(state.get_editing_for().public_key.len(), 44);
+    state.invoke_close_options();
+    state.invoke_replace(state.get_editing_for());
+    assert!(matches!(&sent(&mut rx)[..], [ToLink::Replace(id)] if id == "a"));
 }
 
 #[test]

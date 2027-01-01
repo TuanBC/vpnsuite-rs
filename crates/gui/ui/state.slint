@@ -9,6 +9,7 @@ export struct ProfileRow {
     needs-passphrase: bool,
     // Why the profile is less safe than usual; empty if it is not
     weakness: string,
+    public-key: string, // WireGuard only; empty otherwise
 }
 
 export struct DetailRow { label: string, value: string }
@@ -126,6 +127,7 @@ export global AppState {
     in-out property <bool> option-block-local;
     in property <string> option-error;
     in property <bool> option-saving;
+    callback replace(ProfileRow);
     callback edit-options(string); // the profile's id
     callback save-options();
     callback reset-options();

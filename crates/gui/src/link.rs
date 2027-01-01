@@ -49,6 +49,12 @@ pub enum ToLink {
     },
     /// Import files; with none, let the user choose.
     Import(Vec<PathBuf>),
+    /// Ask for a file to take this profile's configuration from.
+    Replace(String),
+    Replacement {
+        profile_id: String,
+        config: String,
+    },
     ExportLogs(String),
     SaveDiagnostics,
     LeakCheck,
@@ -85,7 +91,7 @@ pub enum ToUi {
     Message(Kind, String),
     Notice(String),
     AskCredentials {
-        profile: ProfileInfo,
+        profile: Box<ProfileInfo>,
         known: Box<Credentials>,
         question: Option<Challenge>,
         /// A sign-in is remembered, though it is not filled in.
@@ -251,6 +257,7 @@ struct Session {
     imports: HashMap<u64, Importing>,
     leak: Option<u64>,
     options: Option<u64>,
+    replacing: Option<u64>,
     profiles: HashSet<String>,
 }
 
@@ -393,7 +400,7 @@ async fn session(
                                 known => {
                                     let known = known.ok().flatten().unwrap_or_default();
                                     let known = Box::new(known);
-                                    deliver(ToUi::AskCredentials { profile, known, question: None, saved: false });
+                                    deliver(ToUi::AskCredentials { profile: Box::new(profile), known, question: None, saved: false });
                                 }
                             }
                         });
@@ -402,11 +409,11 @@ async fn session(
                         let saved = keychain::load(&profile.id).await.ok().flatten().is_some();
                         let username = state.known(&profile.id).await.username.clone();
                         let known = Box::new(Credentials { username, ..Default::default() });
-                        deliver(ToUi::AskCredentials { profile, known, question: None, saved });
+                        deliver(ToUi::AskCredentials { profile: Box::new(profile), known, question: None, saved });
                     }
                     ToLink::Ask { profile, question } => {
                         let known = Box::new(state.known(&profile.id).await);
-                        deliver(ToUi::AskCredentials { profile, known, question: Some(question), saved: false });
+                        deliver(ToUi::AskCredentials { profile: Box::new(profile), known, question: Some(question), saved: false });
                     }
                     ToLink::SignIn { profile, credentials, remember } => {
                         let command = Command::Connect {
@@ -446,6 +453,11 @@ async fn session(
                         });
                     }
                     ToLink::Import(files) => import(files, tx.clone(), deliver.clone()),
+                    ToLink::Replace(profile_id) => replace(profile_id, tx.clone(), deliver.clone()),
+                    ToLink::Replacement { profile_id, config } => {
+                        let command = Command::ReplaceProfile { profile_id, config };
+                        state.replacing = Some(client.send(command).await.map_err(lost)?);
+                    }
                     ToLink::ExportLogs(text) => export(text, deliver.clone()),
                     ToLink::SaveDiagnostics => diagnostics(deliver.clone()),
                     ToLink::LeakCheck => state.leak = Some(client.send(Command::LeakCheck).await.map_err(lost)?),
@@ -474,7 +486,10 @@ async fn answered(
             if state.pending.as_ref().is_some_and(|p| p.request == id) {
                 state.pending = None;
             }
-            if state.options == Some(id) {
+            if state.replacing == Some(id) {
+                state.replacing = None;
+                deliver(ToUi::Message(Kind::Error, capitalize(&e)));
+            } else if state.options == Some(id) {
                 state.options = None;
                 deliver(ToUi::OptionsSaved(Err(capitalize(&e))));
             } else if state.leak == Some(id) {
@@ -495,6 +510,11 @@ async fn answered(
             } else {
                 deliver(ToUi::Message(Kind::Error, capitalize(&e)));
             }
+        }
+        Reply::Imported { profile, warnings } if state.replacing == Some(id) => {
+            state.replacing = None;
+            let (kind, text) = import_notes(&profile, &warnings, None);
+            deliver(ToUi::Message(kind, text.replacen("was imported", "was replaced", 1)));
         }
         Reply::Imported { profile, warnings } => {
             let renamed = importing.filter(|i| i.attempt > 1).map(|i| i.name);
@@ -533,6 +553,24 @@ fn import(files: Vec<PathBuf>, tx: Sender, deliver: Deliver) {
                 Err(e) => {
                     deliver(ToUi::Message(Kind::Error, format!("Cannot import {}: {e}", path.display())));
                 }
+            }
+        }
+    });
+}
+
+fn replace(profile_id: String, tx: Sender, deliver: Deliver) {
+    tokio::spawn(async move {
+        let dialog = rfd::AsyncFileDialog::new().set_title("Replace the profile's file");
+        let dialog = dialog.add_filter("VPN profiles", &["ovpn", "conf"]).add_filter("All files", &["*"]);
+        let Some(chosen) = dialog.pick_file().await else { return };
+        match read_profile(chosen.path()) {
+            Ok(Command::ImportProfile { config, .. }) => {
+                drop(tx.send(ToLink::Replacement { profile_id, config }));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let path = chosen.path().display();
+                deliver(ToUi::Message(Kind::Error, format!("Cannot read {path}: {e}")));
             }
         }
     });

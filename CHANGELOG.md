@@ -21,6 +21,10 @@ Versions follow [Semantic Versioning](https://semver.org/). Fixes of security pr
 - A setting per profile to block the local network while connected (`vpnctl options NAME --local-network block`).
   DHCP and IPv6 neighbor discovery keep working; by default the local network stays reachable, as before. Tested on
   Linux (IPv4); on Windows it is built only.
+- **Replace from file** in the app, and `vpnctl replace NAME FILE`: another configuration for a profile, which keeps its
+  name, settings and saved sign-in.
+- The public key of a WireGuard profile is shown, in `vpnctl profiles` and in the app (the profile's Settings, and
+  Details while connected).
 - HTTP proxy for OpenVPN over TCP, from the profile's `http-proxy` or the setting. Proxies that need a sign-in are refused,
   and SOCKS proxies are not supported.
 - WireGuard tries the next address of a server name that has several, when one does not answer.

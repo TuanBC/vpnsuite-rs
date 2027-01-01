@@ -207,6 +207,12 @@ component ProfileSettings inherits Overlay {
     Text { text: AppState.editing-for.name; color: Theme.text-soft; font-size: 13px; overflow: elide; }
     Note { text: "Left empty, the profile and the server decide. Changes apply from the next connect."; }
 
+    if AppState.editing-for.public-key != "": VerticalLayout {
+        spacing: 8px;
+        Label { text: "Public key of this computer, for the server's owner"; }
+        LineEdit { text: AppState.editing-for.public-key; read-only: true; accessible-label: "Public key"; }
+    }
+
     if AppState.option-error != "": HorizontalLayout {
         spacing: 8px;
         VerticalLayout { alignment: center; Icon { source: Icons.alert; colorize: Theme.critical; size: 18px; } }

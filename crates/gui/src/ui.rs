@@ -86,6 +86,7 @@ fn row(p: &ProfileInfo) -> ProfileRow {
         id: p.id.as_str().into(),
         name: p.name.as_str().into(),
         kind: p.kind.label().into(),
+        public_key: p.public_key.as_deref().unwrap_or_default().into(),
         server: format!("{} · {}", p.server, p.transport).into(),
         needs_credentials: p.needs_credentials,
         needs_passphrase: p.needs_key_passphrase,
@@ -641,7 +642,11 @@ impl Ui {
 
     fn show_details(&self) {
         let handshake = self.samples.back().and_then(|s| s.last_handshake_secs);
-        let rows = details(&self.status, handshake);
+        let mut rows = details(&self.status, handshake);
+        let key = self.profiles.iter().find(|p| Some(&p.id) == self.status.profile_id.as_ref());
+        if let Some(key) = key.and_then(|p| p.public_key.as_deref()).filter(|_| !rows.is_empty()) {
+            rows.push(DetailRow { label: "Public key".into(), value: key.into() });
+        }
         let state = self.state();
         // Replacing the model would scroll the view back to the top.
         let shown = state.get_details();
@@ -865,6 +870,7 @@ pub fn wire(window: &AppWindow) {
     state.on_pause_custom(|text| act(|ui| ui.pause_custom(&text)));
     state.on_resume(|| act(|ui| ui.send(Command::Resume)));
     state.on_import(|| act(|ui| ui.request(ToLink::Import(vec![]))));
+    state.on_replace(|p| act(|ui| ui.request(ToLink::Replace(p.id.to_string()))));
     // The saved sign-in goes once the service reports the profile gone.
     state.on_remove(|p| act(|ui| ui.send(Command::RemoveProfile { profile_id: p.id.to_string() })));
     state.on_rename(|p, name| {

@@ -563,6 +563,20 @@ impl<B: Backend> Controller<B> {
                 self.profiles_changed();
                 Reply::Imported { profile: Box::new(profile), warnings }
             }
+            Command::ReplaceProfile { profile_id, config } => {
+                if self.session.as_ref().is_some_and(|s| s.profile.id == profile_id)
+                    || self.next.as_ref().is_some_and(|n| n.profile.id == profile_id)
+                {
+                    bail!("this profile is in use; disconnect first");
+                }
+                let (profile, warnings) = self.store.replace(&profile_id, &config)?;
+                self.log(Severity::Info, &format!("Replaced the file of profile \"{}\"", profile.name));
+                // Both were about the configuration that is gone.
+                self.retry.take_if(|r| r.profile.id == profile_id);
+                self.question.take_if(|q| q.profile_id() == profile_id);
+                self.profiles_changed();
+                Reply::Imported { profile: Box::new(profile), warnings }
+            }
             Command::RemoveProfile { profile_id } => {
                 if self.session.as_ref().is_some_and(|s| s.profile.id == profile_id) {
                     bail!("this profile is in use; disconnect first");
@@ -1547,6 +1561,7 @@ fn command_name(command: &Command) -> Option<&'static str> {
         | Command::TelemetryHistory => return None,
         Command::ImportProfile { .. } => "ImportProfile",
         Command::RemoveProfile { .. } => "RemoveProfile",
+        Command::ReplaceProfile { .. } => "ReplaceProfile",
         Command::RenameProfile { .. } => "RenameProfile",
         Command::Connect { .. } => "Connect",
         Command::Disconnect => "Disconnect",

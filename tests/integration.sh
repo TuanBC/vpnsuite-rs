@@ -1342,6 +1342,17 @@ test_options() {
     check "  which can be undone" bash -c "ip netns exec ovl-client '$bin/vpnctl' options full --local-network allow &&
         ip netns exec ovl-client '$bin/vpnctl' options full | grep -q 'No settings'"
 
+    # Another file in a profile's place: the same id and settings.
+    local id
+    id="$(ctl --json profiles | jq -r '.[] | select(.name == "full").id')"
+    check "a profile's file can be replaced" ctl replace full "$lab_dir/profiles/split.ovpn"
+    check "  it is still the same profile" equal "$(ctl --json profiles | jq -r '.[] | select(.name == "full").id')" "$id"
+    check "  that connects with the new file" connect full
+    check "    as a split tunnel" bash -c "[[ '$(web)' == 10.8.2.* ]]"
+    check "  not while it is in use" not ctl replace full "$lab_dir/profiles/full.ovpn"
+    ctl disconnect >/dev/null
+    check "  and back" ctl replace full "$lab_dir/profiles/full.ovpn"
+
     # The same from the profile itself, by name.
     echo "proxy.test 198.51.100.13" >"$lab_dir/records"
     (cat "$lab_dir/profiles/legacy.ovpn"; echo "http-proxy proxy.test 3128") >"$work/proxied.ovpn"

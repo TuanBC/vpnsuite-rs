@@ -124,6 +124,16 @@ Commands in profiles (`up`, `PostUp`, plugins) are never run.
 The import also says when a profile weakens security, for example by turning encryption off or by not requiring a server
 certificate. The profile is still used.
 
+### A new file for a profile
+
+When you are sent a new configuration, choose **Replace from file** under the profile's **…** button, or run
+`vpnctl replace NAME FILE`. The profile keeps its name, its settings and the sign-in saved in the keychain. Disconnect
+first. The saved sign-in is then used with the server that the new file names, so replace only with a file you trust, as
+when importing.
+
+**WireGuard:** the server's owner needs this computer's public key. `vpnctl profiles` shows it, and so do the profile's
+**Settings** in the app.
+
 ### Settings of a profile
 
 A profile can have settings of its own, on top of what it says itself. In the app, choose **Settings** under the profile's

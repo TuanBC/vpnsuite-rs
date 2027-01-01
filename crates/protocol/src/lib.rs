@@ -140,6 +140,12 @@ pub enum Command {
     RemoveProfile {
         profile_id: String,
     },
+    /// Put another configuration in a profile's place. Its id, name and
+    /// settings stay, and so does what clients remember under the id.
+    ReplaceProfile {
+        profile_id: String,
+        config: String,
+    },
     /// Replace the settings of a profile. They apply from the next connect.
     SetProfileOptions {
         profile_id: String,
@@ -376,6 +382,10 @@ pub struct ProfileInfo {
     pub weaknesses: Vec<String>,
     #[serde(default)]
     pub options: ProfileOptions,
+    /// WireGuard: the public key of this computer, which the server has to
+    /// know. Nothing secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]

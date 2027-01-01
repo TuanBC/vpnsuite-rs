@@ -39,6 +39,13 @@ enum Action {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Take a profile's configuration from another file. Its name, settings and
+    /// the sign-in that the app saved stay
+    Replace {
+        /// Profile name or id
+        profile: String,
+        file: PathBuf,
+    },
     /// Give a profile another name
     Rename { profile: String, name: String },
     /// Delete a profile
@@ -282,6 +289,17 @@ async fn profiles(client: &mut Client) -> Result<Vec<ProfileInfo>> {
         Reply::Profiles(p) => Ok(p),
         _ => bail!("unexpected reply"),
     }
+}
+
+/// A profile file as the service takes it: with the files it refers to inside.
+fn read_config(file: &std::path::Path) -> Result<String> {
+    let bytes = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+    let text = String::from_utf8(bytes).context("the file is not text")?;
+    let base = file.parent().unwrap_or(std::path::Path::new("."));
+    Ok(match ProfileKind::detect(&text) {
+        ProfileKind::OpenVpn => inline_external_files(&text, base)?,
+        ProfileKind::WireGuard => text,
+    })
 }
 
 /// One line without its end, or `None` at the end of the input.
@@ -623,19 +641,19 @@ async fn run(cli: Cli) -> Result<()> {
             eprintln!("vpnctl: warning: {message}");
         }
     }
+    let replaced = matches!(cli.action, Action::Replace { .. });
     let reply = match cli.action {
         Action::Status => call(&mut client, Command::Status).await?,
         Action::Profiles => call(&mut client, Command::ListProfiles).await?,
         Action::Import { file, name } => {
-            let bytes = std::fs::read(&file).with_context(|| format!("cannot read {}", file.display()))?;
-            let text = String::from_utf8(bytes).context("the file is not text")?;
-            let base = file.parent().unwrap_or(std::path::Path::new("."));
-            let config = match ProfileKind::detect(&text) {
-                ProfileKind::OpenVpn => inline_external_files(&text, base)?,
-                ProfileKind::WireGuard => text,
-            };
+            let config = read_config(&file)?;
             let name = name.or_else(|| Some(file.file_stem()?.to_string_lossy().into_owned())).unwrap_or_default();
             call(&mut client, Command::ImportProfile { name, config }).await?
+        }
+        Action::Replace { profile, file } => {
+            let profile_id = find(&profiles(&mut client).await?, &profile)?.id.clone();
+            let config = read_config(&file)?;
+            call(&mut client, Command::ReplaceProfile { profile_id, config }).await?
         }
         Action::Rename { profile, name } => {
             let profile_id = find(&profiles(&mut client).await?, &profile)?.id.clone();
@@ -791,13 +809,19 @@ async fn run(cli: Cli) -> Result<()> {
                 if let Some(text) = weak_security(p) {
                     println!("{:18}{text}", "");
                 }
+                if let Some(key) = &p.public_key {
+                    println!("{:18}Public key: {key}", "");
+                }
             }
         }
         Reply::Imported { profile, warnings } => {
-            println!("Imported \"{}\" ({})", profile.name, profile.server);
+            println!("{} \"{}\" ({})", if replaced { "Replaced" } else { "Imported" }, profile.name, profile.server);
             warnings.iter().for_each(|w| eprintln!("  {w}"));
             if let Some(text) = weak_security(profile) {
                 eprintln!("  {text}");
+            }
+            if let Some(key) = &profile.public_key {
+                println!("Public key: {key}");
             }
         }
         Reply::Logs(lines) => print_logs(lines),
