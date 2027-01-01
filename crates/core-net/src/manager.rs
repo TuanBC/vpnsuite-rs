@@ -192,9 +192,9 @@ impl<B: Backend> NetManager<B> {
             refused.extend(halves(true).into_iter().filter(|half| !tunnel.iter().any(|r| r.dest == *half)));
         }
         // Not knowing them leaves the refusing routes, and the ranges below.
-        let mut local_refused = self.local_nets().unwrap_or_default();
-        let apart = local_refused.clone();
-        let in_local = |net: &IpNet| apart.iter().any(|l| l.contains(net));
+        let local_nets = self.local_nets();
+        let known = local_nets.is_ok();
+        let mut local_refused = local_nets.unwrap_or_default();
         if !self.allow_local {
             local_refused.extend(LINK.iter().map(|n| n.parse::<IpNet>().expect("constant")));
         }
@@ -202,14 +202,21 @@ impl<B: Backend> NetManager<B> {
             Target::Dev { dev, .. } if *dev != self.dev => Some((r.dest, dev.clone())),
             _ => None,
         });
+        // A blocked local network must not be opened again, neither by a wider
+        // exception nor by the addresses on the links. Where it is not known,
+        // no exception is safe.
+        let excluded = excluded
+            .filter(|_| known)
+            .flat_map(|(net, dev)| without(net, &local_refused).into_iter().map(move |part| (part, dev.clone())));
         // Not knowing them must not leave the filter out: it only refuses more.
-        let local = self.backend.local_networks().unwrap_or_default();
+        // With the local network blocked, containers and other tunnels, which
+        // are not part of it, have rules of their own.
+        let local = if self.allow_local { self.backend.local_networks().unwrap_or_default() } else { Vec::new() };
         let local = local.into_iter().filter(|(net, dev)| *dev != self.dev && is_local(net));
         let mut others = self.backend.neighbors(&self.dev).unwrap_or_default();
         others.inside.sort();
         others.bridges.sort();
-        let open = excluded.chain(local).filter(|(net, _)| !in_local(net) && (self.allow_local || !link_local(net)));
-        let mut direct: Vec<(IpNet, String)> = open.chain(others.routed).collect();
+        let mut direct: Vec<(IpNet, String)> = excluded.chain(local).chain(others.routed).collect();
         direct.sort();
         direct.dedup();
         let mut servers: Vec<Server> = self
@@ -952,6 +959,18 @@ fn around(net: IpNet, keep: &[IpAddr]) -> Vec<IpNet> {
     parts
 }
 
+/// What is in `net` but in none of the `holes`.
+fn without(net: IpNet, holes: &[IpNet]) -> Vec<IpNet> {
+    if holes.iter().any(|hole| hole.contains(&net)) {
+        return Vec::new();
+    }
+    if !holes.iter().any(|hole| net.contains(hole)) {
+        return vec![net];
+    }
+    let halves = net.subnets(net.prefix_len() + 1).into_iter().flatten();
+    halves.flat_map(|half| without(half, holes)).collect()
+}
+
 /// Two halves that together cover everything, and beat a default route.
 fn halves(v6: bool) -> [IpNet; 2] {
     let halves = if v6 { ["::/1", "8000::/1"] } else { ["0.0.0.0/1", "128.0.0.0/1"] };
@@ -1283,6 +1302,28 @@ mod tests {
 
         m.teardown().unwrap();
         assert!(s.ours().is_empty() && s.fake.0.lock().unwrap().firewall.is_none());
+    }
+
+    #[test]
+    fn a_wider_exception_does_not_open_a_blocked_local_network_in_the_filter() {
+        let s = Setup::new();
+        let lan = KernelRoute { gateway: None, ..kernel("10.0.0.0/24", "eth0", "10.0.0.1", 100) };
+        {
+            let mut w = s.fake.0.lock().unwrap();
+            w.routes.push(lan);
+            w.local = vec![("10.0.0.0/24".parse().unwrap(), "eth0".into())];
+        }
+        let mut m = s.manager();
+        m.set_local_access(false);
+        let mut config = full();
+        // Both hold addresses that the block is about.
+        config.excluded = vec!["10.0.0.0/8".parse().unwrap(), "128.0.0.0/1".parse().unwrap()];
+        m.activate(&config).unwrap();
+
+        let filter = s.fake.0.lock().unwrap().firewall.clone().unwrap();
+        let open = |address: &str| filter.direct.iter().any(|(net, _)| net.contains(&ip(address)));
+        assert!(!open("10.0.0.5") && !open("224.0.0.251") && !open("169.254.1.1"), "{:?}", filter.direct);
+        assert!(open("10.0.1.5") && open("10.200.0.1") && open("192.0.2.1"), "{:?}", filter.direct);
     }
 
     #[test]

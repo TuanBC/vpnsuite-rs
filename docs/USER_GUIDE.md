@@ -155,9 +155,9 @@ vpnctl options office --reset                           # remove them all
   tunnel, so they must be reachable over the VPN. With WireGuard their addresses must be within `AllowedIPs`.
 - **`--mtu`** is between 1280 and 9000.
 - **`--local-network block`** is for networks you do not trust: while connected, no other machine on the local network,
-  the router included, can be reached. The computer still gets its address (DHCP) and IPv6 neighbor discovery works. In a
-  split tunnel, a name server on the local network is refused as well, so names may not resolve. Pause or disconnect to
-  reach local devices.
+  the router included, can be reached. That also ends a remote login to this computer from the local network, such as
+  over SSH. The computer still gets its address (DHCP) and IPv6 neighbor discovery works. In a split tunnel, a name
+  server on the local network is refused as well, so names may not resolve. Pause or disconnect to reach local devices.
 - **`--proto`** uses this protocol for every server of the profile, on the same ports. The server has to offer it.
 
 ### HTTP proxies

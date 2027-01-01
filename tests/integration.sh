@@ -1346,6 +1346,16 @@ test_options() {
         printf 'vpn\ns3cret-pr0xy\n' | ip netns exec ovl-client '$bin/vpnctl' connect guarded -u vpn --proxy-username puser --password-stdin"
     ctl disconnect >/dev/null
     ctl remove guarded >/dev/null
+    # With a certificate only (autologin), the proxy's is the one sign-in. No
+    # lab server takes such a client, so the proxy's log is what tells.
+    (grep -v '^auth-user-pass' "$work/guarded.ovpn") >"$work/certonly.ovpn"
+    ctl import "$work/certonly.ovpn" >/dev/null
+    : >"$work/guarded.log"
+    printf 's3cret-pr0xy\n' | ip netns exec ovl-client timeout 30 "$bin/vpnctl" connect certonly \
+        --proxy-username puser --password-stdin >/dev/null 2>&1
+    check "  also where the proxy's is the only sign-in" grep -q "CONNECT 198.51.100.11:443" "$work/guarded.log"
+    ctl disconnect >/dev/null 2>&1
+    ctl remove certonly >/dev/null
     kill "$guarded"
     wait "$guarded" 2>/dev/null
 
@@ -1375,6 +1385,16 @@ test_options() {
     check "    and still lets DHCP out" dhcp_passes
     ctl disconnect >/dev/null
     check "  disconnect restores everything" clean
+    # An exception wider than the local network must not open it in the filter,
+    # which is what holds a program that picks the adapter.
+    (cat "$lab_dir/profiles/full.ovpn"; echo "route 10.80.0.0 255.255.0.0 net_gateway") >"$work/wider.ovpn"
+    ctl import "$work/wider.ovpn" >/dev/null
+    ctl options wider --local-network block >/dev/null
+    check "  a wider exception of the VPN connects" connect wider
+    check "    and does not open it" not lan_ping 10.80.1.50
+    check "    not for the adapter either" not lan_ping 10.80.1.50 -I eth0
+    ctl disconnect >/dev/null
+    ctl remove wider >/dev/null
     check "  which can be undone" bash -c "ip netns exec ovl-client '$bin/vpnctl' options full --local-network allow &&
         ip netns exec ovl-client '$bin/vpnctl' options full | grep -q 'No settings'"
 
