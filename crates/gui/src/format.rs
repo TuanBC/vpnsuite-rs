@@ -1,5 +1,23 @@
 //! Numbers and times as people read them.
 
+/// Minutes, or hours and minutes, as typed for a pause: `45`, `90m`, `2h`,
+/// `1h 30m`. In seconds, from one minute to a day.
+pub fn pause_length(text: &str) -> Option<u64> {
+    let text: String = text.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
+    let (hours, minutes) = match text.split_once('h') {
+        Some((h, rest)) => (h.parse::<u64>().ok()?, rest),
+        None => (0, text.as_str()),
+    };
+    let minutes = minutes.strip_suffix("min").or_else(|| minutes.strip_suffix('m')).unwrap_or(minutes);
+    let minutes = match minutes {
+        "" if text.contains('h') => 0,
+        m if m.bytes().all(|b| b.is_ascii_digit()) => m.parse().ok()?,
+        _ => return None,
+    };
+    let secs = hours.checked_mul(60)?.checked_add(minutes)?.checked_mul(60)?;
+    (60..=vpnsuite_protocol::MAX_PAUSE_SECS).contains(&secs).then_some(secs)
+}
+
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn bytes(value: f64) -> String {
@@ -28,40 +46,6 @@ pub fn clock(secs: u64) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
-/// Time of day in the local time zone.
-pub fn time_of_day(unix_ms: u64) -> String {
-    let (h, m, s) = local_time(unix_ms / 1000);
-    format!("{h:02}:{m:02}:{s:02}")
-}
-
-#[cfg(unix)]
-fn local_time(secs: u64) -> (i32, i32, i32) {
-    let time = secs as libc::time_t;
-    // SAFETY: both pointers are valid; localtime_r is the thread-safe variant.
-    let tm = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&time, &mut tm);
-        tm
-    };
-    (tm.tm_hour, tm.tm_min, tm.tm_sec)
-}
-
-#[cfg(windows)]
-fn local_time(secs: u64) -> (i32, i32, i32) {
-    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-    let ticks = (secs + 11_644_473_600) * 10_000_000; // 100 ns since 1601
-    let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
-    // SAFETY: all pointers are valid; a null time zone means the current one.
-    let local = unsafe {
-        let (mut utc, mut local): (SYSTEMTIME, SYSTEMTIME) = std::mem::zeroed();
-        FileTimeToSystemTime(&file, &mut utc);
-        SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local);
-        local
-    };
-    (local.wHour.into(), local.wMinute.into(), local.wSecond.into())
-}
-
 pub fn unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_millis() as u64
 }
@@ -86,5 +70,17 @@ mod tests {
         }
         assert_eq!(clock(299), "4:59");
         assert_eq!(clock(3899), "1:04:59");
+    }
+
+    #[test]
+    fn typed_pause_lengths() {
+        for (text, want) in
+            [("45", 2700), (" 90 m ", 5400), ("2h", 7200), ("1h30", 5400), ("1H 30min", 5400), ("24h", 86_400)]
+        {
+            assert_eq!(pause_length(text), Some(want), "{text}");
+        }
+        for bad in ["", "0", "0h", "25h", "-5", "1.5h", "h", "10s", "99999999999999999999"] {
+            assert_eq!(pause_length(bad), None, "{bad}");
+        }
     }
 }

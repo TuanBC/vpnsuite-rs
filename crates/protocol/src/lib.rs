@@ -8,6 +8,7 @@ pub mod crash;
 pub mod options;
 pub mod profile;
 pub mod redact;
+pub mod time;
 pub mod transport;
 
 pub use options::{ProfileOptions, Transport};
@@ -142,6 +143,11 @@ pub enum Command {
     SetProfileOptions {
         profile_id: String,
         options: ProfileOptions,
+    },
+    /// Give a profile another name; everything else, its id included, stays.
+    RenameProfile {
+        profile_id: String,
+        name: String,
     },
     Connect {
         profile_id: String,

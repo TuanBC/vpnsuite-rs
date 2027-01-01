@@ -504,6 +504,16 @@ impl<B: Backend> Controller<B> {
                 self.profiles_changed();
                 Reply::Ok
             }
+            Command::RenameProfile { profile_id, name } => {
+                self.store.rename(&profile_id, &name)?;
+                if let Some(s) = self.session.as_mut().filter(|s| s.profile.id == profile_id)
+                    && let Some(info) = self.store.info(&profile_id)
+                {
+                    s.profile.name.clone_from(&info.name);
+                }
+                self.profiles_changed();
+                Reply::Ok
+            }
             Command::Connect { profile_id, credentials } => {
                 self.connect(&profile_id, credentials)?;
                 Reply::Ok
@@ -1249,6 +1259,7 @@ fn command_name(command: &Command) -> Option<&'static str> {
         | Command::TelemetryHistory => return None,
         Command::ImportProfile { .. } => "ImportProfile",
         Command::RemoveProfile { .. } => "RemoveProfile",
+        Command::RenameProfile { .. } => "RenameProfile",
         Command::Connect { .. } => "Connect",
         Command::Disconnect => "Disconnect",
         Command::Cancel => "Cancel",

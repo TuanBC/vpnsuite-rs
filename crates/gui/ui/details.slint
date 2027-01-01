@@ -1,22 +1,52 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Card } from "theme.slint";
+import { Theme, Card, ActionButton, Selectable, Clipboard } from "theme.slint";
 import { AppState } from "state.slint";
+
+component LeakTest inherits Card {
+    VerticalLayout {
+        padding: 14px;
+        spacing: 8px;
+        Text { text: "Leak test"; color: Theme.text; font-size: 15px; font-weight: 600; }
+        Text {
+            text: "Shows where IPv4, IPv6 and name lookups go right now. It asks this computer's routing only; nothing is sent.";
+            color: Theme.text-soft;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        ActionButton {
+            text: AppState.leak-running ? "Testing…" : "Run leak test";
+            height: 36px;
+            enabled: AppState.service-available && !AppState.leak-running;
+            clicked => { AppState.leak-check(); }
+        }
+        if AppState.leak-summary != "": Text {
+            text: AppState.leak-summary;
+            color: AppState.leak-bad ? Theme.critical : Theme.text;
+            font-size: 14px;
+            font-weight: 600;
+            wrap: word-wrap;
+            accessible-role: text;
+        }
+        if AppState.leak-report != "": Selectable { text: AppState.leak-report; accessible-label: "Leak test results"; }
+    }
+}
 
 export component DetailsView inherits VerticalLayout {
     padding: 16px;
 
-    if AppState.details.length == 0: Text {
-        text: "Connect to see session details.";
-        color: Theme.text-soft;
-        font-size: 14px;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-    if AppState.details.length > 0: ScrollView {
+    ScrollView {
         horizontal-scrollbar-policy: always-off;
         VerticalLayout {
             alignment: start;
-            Card {
+            spacing: Theme.gap;
+            LeakTest { }
+            if AppState.details.length == 0: Text {
+                text: "Connect to see session details.";
+                color: Theme.text-soft;
+                font-size: 14px;
+                horizontal-alignment: center;
+            }
+            if AppState.details.length > 0: Card {
                 VerticalLayout {
                     padding-left: 16px;
                     padding-right: 16px;
@@ -29,11 +59,17 @@ export component DetailsView inherits VerticalLayout {
                             padding-bottom: 11px;
                             spacing: Theme.gap;
                             Text { text: row.label; width: 104px; color: Theme.text-soft; font-size: 13px; wrap: word-wrap; }
-                            Text { text: row.value; horizontal-stretch: 1; color: Theme.text; font-size: 13px; wrap: word-wrap; }
+                            Selectable { horizontal-stretch: 1; text: row.value; accessible-label: row.label; }
                         }
                     }
                 }
             }
+            if AppState.details.length > 0: ActionButton {
+                text: "Copy details";
+                height: 36px;
+                clicked => { clipboard.copy(AppState.details-text()); }
+            }
         }
     }
+    clipboard := Clipboard { }
 }

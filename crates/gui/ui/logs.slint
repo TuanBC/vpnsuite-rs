@@ -1,5 +1,5 @@
-import { ListView, ComboBox, Switch } from "std-widgets.slint";
-import { Theme, Card, ActionButton } from "theme.slint";
+import { ListView, ComboBox, Switch, LineEdit } from "std-widgets.slint";
+import { Theme, Card, ActionButton, Selectable, Clipboard } from "theme.slint";
 import { AppState } from "state.slint";
 
 export component LogsView inherits VerticalLayout {
@@ -15,14 +15,22 @@ export component LogsView inherits VerticalLayout {
             current-index: AppState.log-level - 1;
             selected => { AppState.log-level = self.current-index + 1; AppState.log-level-changed(); }
         }
+        ActionButton { text: "Copy"; height: 34px; clicked => { clipboard.copy(AppState.log-text()); } }
         ActionButton { text: "Export"; height: 34px; clicked => { AppState.export-logs(); } }
         ActionButton { text: "Diagnostics"; height: 34px; clicked => { AppState.save-diagnostics(); } }
+    }
+    clipboard := Clipboard { }
+    LineEdit {
+        placeholder-text: "Search the log";
+        accessible-label: "Search the log";
+        text <=> AppState.log-search;
+        edited => { AppState.log-search-changed(); }
     }
 
     Card {
         vertical-stretch: 1;
         clip: true;
-        if AppState.logs.length == 0: Text { text: "Nothing logged yet."; color: Theme.text-soft; font-size: 13px; }
+        if AppState.logs.length == 0: Text { text: AppState.log-search == "" ? "Nothing logged yet." : "No line matches."; color: Theme.text-soft; font-size: 13px; }
         list := ListView {
             x: 1px;
             y: 1px;
@@ -44,7 +52,7 @@ export component LogsView inherits VerticalLayout {
                 padding-bottom: 3px;
                 spacing: 8px;
                 Text { text: row.time; width: 54px; color: Theme.text-soft; font-size: 12px; }
-                Text {
+                Selectable {
                     horizontal-stretch: 1;
                     text: (row.severity == 3 ? "Error: " : row.severity == 2 ? "Warning: " : "") + row.message;
                     color: row.severity == 3 ? Theme.critical : row.severity == 2 ? Theme.warning : Theme.text;

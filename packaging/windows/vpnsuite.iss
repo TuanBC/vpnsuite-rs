@@ -55,6 +55,9 @@ WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes
 
+[Tasks]
+Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
+
 [Files]
 Source: "{#BinDir}\vpn-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\vpnctl.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -71,6 +74,10 @@ Source: "{#PartsDir}\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreve
 
 [Icons]
 Name: "{autoprograms}\VPN Suite"; Filename: "{app}\vpn-gui.exe"
+Name: "{autodesktop}\VPN Suite"; Filename: "{app}\vpn-gui.exe"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\vpn-gui.exe"; Description: "Start VPN Suite"; Flags: postinstall nowait skipifsilent runasoriginaluser
 
 [Registry]
 ; Lets the event log show why the service failed. EventCreate.exe holds the
@@ -78,6 +85,18 @@ Name: "{autoprograms}\VPN Suite"; Filename: "{app}\vpn-gui.exe"
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\EventLog\Application\VPN Suite"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\EventLog\Application\VPN Suite"; ValueType: expandsz; ValueName: "EventMessageFile"; ValueData: "%SystemRoot%\System32\EventCreate.exe"
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Services\EventLog\Application\VPN Suite"; ValueType: dword; ValueName: "TypesSupported"; ValueData: "7"
+
+; Profiles can be opened with VPN Suite. It only offers itself under "Open with": what
+; opens a file by default stays the user's choice.
+Root: HKLM; Subkey: "Software\Classes\VPNSuite.Profile"; ValueType: string; ValueData: "VPN profile"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\VPNSuite.Profile\DefaultIcon"; ValueType: string; ValueData: "{app}\vpn-gui.exe,0"
+Root: HKLM; Subkey: "Software\Classes\VPNSuite.Profile\shell\open\command"; ValueType: string; ValueData: """{app}\vpn-gui.exe"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\.ovpn\OpenWithProgids"; ValueType: string; ValueName: "VPNSuite.Profile"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\.conf\OpenWithProgids"; ValueType: string; ValueName: "VPNSuite.Profile"; ValueData: ""; Flags: uninsdeletevalue
+; What the program writes for the user who runs it: starting at sign-in, and its name in
+; notifications. Removed for the user who uninstalls.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "VPN Suite"; Flags: dontcreatekey uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\VPNSuite.Gui"; Flags: dontcreatekey uninsdeletekey
 
 [Code]
 var

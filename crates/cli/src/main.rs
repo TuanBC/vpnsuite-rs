@@ -8,6 +8,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use vpnsuite_protocol::crash;
 use vpnsuite_protocol::profile::inline_external_files;
+use vpnsuite_protocol::time::{human_duration, iso8601};
 use vpnsuite_protocol::transport::{self, Client};
 use vpnsuite_protocol::{
     Challenge, Command, Credentials, Egress, Event, LogLine, ProfileInfo, ProfileKind, ProfileOptions, Reply, Secret,
@@ -36,6 +37,11 @@ enum Action {
         /// Defaults to the file name
         #[arg(long)]
         name: Option<String>,
+    },
+    /// Give a profile another name
+    Rename {
+        profile: String,
+        name: String,
     },
     /// Delete a profile
     Remove {
@@ -193,6 +199,27 @@ fn parse_duration(text: &str) -> Result<u64> {
     number.checked_mul(factor).context("duration too long")
 }
 
+/// Why the service cannot be reached, and what to do about it.
+fn unreachable_advice(kind: std::io::ErrorKind, address: &str, error: &std::io::Error) -> String {
+    let advice = if kind == std::io::ErrorKind::PermissionDenied {
+        if cfg!(windows) {
+            "your account may not control the VPN. An administrator can run `net localgroup vpnsuite NAME /add`; \
+             then sign out and in again. The portable version needs an administrator."
+        } else {
+            "your account may not control the VPN. Run `sudo usermod -aG vpnsuite \"$USER\"`, then sign out and in \
+             again."
+        }
+    } else if cfg!(windows) {
+        "the VPN service is not running. Check it with `sc query vpnsuite` and start it with `net start vpnsuite` \
+         as administrator; the portable version is started with \"Start VPN Suite.cmd\". The Windows event log says \
+         why it failed."
+    } else {
+        "the VPN service is not running. Check it with `systemctl status vpnsuite`, start it with \
+         `sudo systemctl start vpnsuite`, and see `journalctl -u vpnsuite` if it fails."
+    };
+    format!("cannot reach the VPN service: {advice}\n(address {address}: {error})")
+}
+
 /// Turn the daemon's error replies into errors.
 async fn call(client: &mut Client, command: Command) -> Result<Reply> {
     match client.call(command).await? {
@@ -329,12 +356,16 @@ fn print_status(s: &Status) {
         }
     };
     show("Profile", s.profile_name.clone());
-    show("Connected", s.connected_secs.map(|t| format!("{t} s")));
+    show("Connected", s.connected_secs.map(human_duration));
     if s.state == State::Paused {
         show(
             "Resumes",
-            Some(s.pause_remaining_secs.map_or("when you run `vpnctl resume`".into(), |t| format!("in {t} s"))),
+            Some(
+                s.pause_remaining_secs
+                    .map_or("when you run `vpnctl resume`".into(), |t| format!("in {}", human_duration(t))),
+            ),
         );
+        show("Traffic", Some("not protected while paused".into()));
     }
     if let Some(c) = &s.challenge {
         let how = match s.state {
@@ -367,17 +398,14 @@ fn weak_security(p: &ProfileInfo) -> Option<String> {
     (!p.weaknesses.is_empty()).then(|| format!("Weak security: this profile {}", p.weaknesses.join("; it ")))
 }
 
-/// With the time of day in UTC.
-fn format_log(l: &LogLine) -> String {
-    let time = l.unix_ms / 1000 % 86400;
-    let severity = format!("{:?}", l.severity);
-    format!("{:02}:{:02}:{:02} {severity:<7} {}", time / 3600, time / 60 % 60, time % 60, l.message)
+fn log_line(l: &LogLine) -> String {
+    format!("{} {:<7} {}", iso8601(l.unix_ms), format!("{:?}", l.severity), l.message)
 }
 
 fn print_logs(lines: &[LogLine]) {
     let mut out = std::io::stdout().lock();
     for l in lines {
-        let _ = writeln!(out, "{}", format_log(l));
+        let _ = writeln!(out, "{}", log_line(l));
     }
 }
 
@@ -491,13 +519,8 @@ async fn run(cli: Cli) -> Result<()> {
         return diagnose::run(output, !no_redact).await;
     }
     let address = transport::address();
-    let mut client = Client::connect(&address).await.map_err(|e| match e.kind() {
-        std::io::ErrorKind::PermissionDenied => {
-            let how = if cfg!(unix) { " (sudo usermod -aG vpnsuite \"$USER\")" } else { "" };
-            anyhow::anyhow!("not allowed to control the VPN; join the \"vpnsuite\" group{how} and sign in again")
-        }
-        _ => anyhow::anyhow!("cannot reach the VPN service at {address}: {e}"),
-    })?;
+    let mut client =
+        Client::connect(&address).await.map_err(|e| anyhow::anyhow!(unreachable_advice(e.kind(), &address, &e)))?;
     // Only a warning: disconnecting must work all the same.
     if let Some(message) = version_mismatch(&mut client).await {
         eprintln!("vpnctl: warning: {message}");
@@ -515,6 +538,10 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let name = name.or_else(|| Some(file.file_stem()?.to_string_lossy().into_owned())).unwrap_or_default();
             call(&mut client, Command::ImportProfile { name, config }).await?
+        }
+        Action::Rename { profile, name } => {
+            let profile_id = find(&profiles(&mut client).await?, &profile)?.id.clone();
+            call(&mut client, Command::RenameProfile { profile_id, name }).await?
         }
         Action::Remove { profile } => {
             let profile_id = find(&profiles(&mut client).await?, &profile)?.id.clone();
@@ -704,6 +731,28 @@ async fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_lines_carry_date_and_offset() {
+        let line = LogLine {
+            seq: 1,
+            unix_ms: 1_772_370_309_000,
+            severity: vpnsuite_protocol::Severity::Warning,
+            message: "m".into(),
+        };
+        let text = log_line(&line);
+        assert!(text.starts_with("2026-0") && text.ends_with(" Warning m"), "{text}");
+        assert!(text.as_bytes()[10] == b'T' && matches!(text.as_bytes()[19], b'+' | b'-'), "{text}");
+    }
+
+    #[test]
+    fn unreachable_service_says_what_to_do() {
+        let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let text = unreachable_advice(std::io::ErrorKind::NotFound, "/x", &error);
+        assert!(text.contains("not running") && text.contains("/x"), "{text}");
+        let text = unreachable_advice(std::io::ErrorKind::PermissionDenied, "/x", &error);
+        assert!(text.contains("may not control") && text.contains("vpnsuite"), "{text}");
+    }
 
     #[test]
     fn durations() {

@@ -1,0 +1,85 @@
+import { ScrollView, Switch, ComboBox } from "std-widgets.slint";
+import { Theme, Card, ActionButton } from "theme.slint";
+import { AppState } from "state.slint";
+
+component Hint inherits Text {
+    color: Theme.text-soft;
+    font-size: 12px;
+    wrap: word-wrap;
+}
+
+export component SettingsView inherits VerticalLayout {
+    padding: 16px;
+
+    ScrollView {
+        horizontal-scrollbar-policy: always-off;
+        VerticalLayout {
+            alignment: start;
+            spacing: Theme.gap;
+            Card {
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+                    Text { text: "Appearance"; color: Theme.text; font-size: 15px; font-weight: 600; }
+                    ComboBox {
+                        accessible-label: "Theme";
+                        model: ["As the system", "Light", "Dark"];
+                        current-index: AppState.theme;
+                        selected => { AppState.theme = self.current-index; AppState.settings-changed(); }
+                    }
+                }
+            }
+            Card {
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+                    Text { text: "The Pause button pauses"; color: Theme.text; font-size: 15px; font-weight: 600; }
+                    ComboBox {
+                        accessible-label: "Length of a pause started with the Pause button";
+                        model: ["Until I resume", "For 5 minutes", "For 15 minutes", "For 1 hour", "For 4 hours"];
+                        current-index: AppState.pause-choice;
+                        selected => { AppState.pause-choice = self.current-index; AppState.settings-changed(); }
+                    }
+                }
+            }
+            Card {
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+                    Text { text: "This program"; color: Theme.text; font-size: 15px; font-weight: 600; }
+                    Switch {
+                        text: "Notifications";
+                        checked <=> AppState.notifications;
+                        toggled => { AppState.settings-changed(); }
+                    }
+                    Hint { text: "When the connection is lost or comes back, and about pauses."; }
+                    Switch {
+                        text: "Stay in the tray when closed";
+                        enabled: AppState.tray-available;
+                        checked <=> AppState.close-to-tray;
+                        toggled => { AppState.settings-changed(); }
+                    }
+                    if !AppState.tray-available: Hint {
+                        text: "This desktop shows no tray icon, so closing the window ends the program.";
+                    }
+                    Switch {
+                        text: "Start when I sign in";
+                        enabled: AppState.autostart-available;
+                        checked <=> AppState.start-at-login;
+                        toggled => { AppState.settings-changed(); }
+                    }
+                    Switch {
+                        text: "Connect the last profile on start";
+                        checked <=> AppState.connect-on-launch;
+                        toggled => { AppState.settings-changed(); }
+                    }
+                }
+            }
+            ActionButton { text: "Quit VPN Suite"; clicked => { AppState.quit(); } }
+            Hint {
+                text: "Quitting closes this program only: the VPN stays as it is. To end it, disconnect first.";
+                horizontal-alignment: center;
+            }
+        }
+    }
+}

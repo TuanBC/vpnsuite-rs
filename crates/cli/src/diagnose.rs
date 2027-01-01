@@ -2,7 +2,7 @@
 //! on this computer. Nothing is sent anywhere. It must work when the service
 //! does not.
 
-use crate::{all_logs, call, format_log};
+use crate::{all_logs, call, log_line};
 use anyhow::{Context, Result};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -130,7 +130,7 @@ async fn service(report: &mut Report, redactor: &mut Redactor) {
         report.add(title, &body);
     }
     match all_logs(&mut client).await {
-        Ok(lines) => report.add("Service log", &lines.iter().map(format_log).collect::<Vec<_>>().join("\n")),
+        Ok(lines) => report.add("Service log", &lines.iter().map(log_line).collect::<Vec<_>>().join("\n")),
         Err(e) => report.add("Service log", &format!("{e:#}")),
     }
 }

@@ -37,11 +37,21 @@ component RangeButton inherits Rectangle {
     accessible-label: "Show the last " + root.text;
     accessible-checkable: true;
     accessible-checked: root.selected;
-    accessible-action-default => { touch.clicked(); }
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+    accessible-action-default => { root.choose(); }
+    function choose() { AppState.window-secs = root.secs; AppState.window-changed(); }
     Text { text: root.text; font-size: 12px; font-weight: 600; color: root.selected ? Theme.card : Theme.text-soft; }
     touch := TouchArea {
         mouse-cursor: pointer;
-        clicked => { AppState.window-secs = root.secs; AppState.window-changed(); }
+        clicked => { root.choose(); }
+    }
+    focus := FocusScope {
+        width: 0px;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.choose(); return accept; }
+            reject
+        }
     }
 }
 
@@ -126,6 +136,8 @@ export component TelemetryView inherits VerticalLayout {
                     }
                 }
             }
+
+            Text { text: "Scale up to " + AppState.scale-top; color: Theme.text-soft; font-size: 11px; horizontal-alignment: right; }
 
             HorizontalLayout {
                 Text { text: AppState.window-secs == 60 ? "1 min ago" : "5 min ago"; color: Theme.text-soft; font-size: 11px; horizontal-stretch: 1; }
