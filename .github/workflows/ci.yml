@@ -69,12 +69,118 @@ jobs:
           path: fuzz/artifacts
           if-no-files-found: ignore
 
+  # The VPN servers of the Windows end-to-end test: a small Linux machine that the
+  # job below runs under QEMU. See tests/windows-e2e/build-server.sh.
+  windows-e2e-server:
+    name: Server for the Windows end-to-end test
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - name: Install packages
+        timeout-minutes: 8
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            busybox-static cpio zstd openssl openvpn wireguard-tools dnsmasq-base iproute2
+      - name: Build the server machine
+        timeout-minutes: 5
+        run: |
+          scripts/fetch-test-kernel.sh "$RUNNER_TEMP/kernel"
+          KERNEL_DIR="$RUNNER_TEMP/kernel" tests/windows-e2e/build-server.sh dist/e2e-server
+      # Its keys are new each time and open nothing but this machine.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 5
+        with:
+          name: e2e-server
+          path: dist/e2e-server
+          if-no-files-found: error
+          retention-days: 1
+
+  # The installed Windows package connects to real servers; see tests/windows-e2e.ps1.
+  windows-e2e:
+    name: Windows end to end
+    needs: [package, windows-e2e-server]
+    permissions:
+      contents: read
+    runs-on: windows-2025
+    timeout-minutes: 50
+    env:
+      OPENVPN_MSI: https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.10-I001-amd64.msi
+      OPENVPN_MSI_SHA256: 77b20c83628280422ca04d8979ff61e5871592283231b258eec63afd1e8f3bc3
+      QEMU_SETUP: https://qemu.weilnetz.de/w64/2026/qemu-w64-setup-20261218.exe
+      QEMU_SETUP_SHA256: 43314f79211c787b33cbee2647fd7dadeb95d805643c34613279663177a1e64a
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      # The very files that the Windows job of the package built and tested.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 5
+        with:
+          name: windows
+          path: dist/release-windows
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 5
+        with:
+          name: e2e-server
+          path: dist/e2e-server
+      # OpenVPN's installer for its TAP adapter, and QEMU, which runs the servers.
+      - name: Get OpenVPN and QEMU
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          get() { # FILE URL SHA256
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors \
+              --max-time 240 -o "$RUNNER_TEMP/$1" "$2"
+            echo "$3 *$RUNNER_TEMP/$1" | sha256sum -c -
+          }
+          get openvpn.msi "$OPENVPN_MSI" "$OPENVPN_MSI_SHA256"
+          get qemu-setup.exe "$QEMU_SETUP" "$QEMU_SETUP_SHA256"
+      - name: Install the TAP adapter, QEMU and VPN Suite
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          tests/windows-e2e.ps1 Install -Setup (Get-ChildItem dist/release-windows/*-setup.exe).FullName `
+              -OpenVpnMsi "$env:RUNNER_TEMP\openvpn.msi" -QemuSetup "$env:RUNNER_TEMP\qemu-setup.exe"
+      - name: Start the VPN servers
+        id: server
+        timeout-minutes: 8
+        shell: pwsh
+        run: tests/windows-e2e.ps1 Server -ServerDir dist/e2e-server
+      - name: OpenVPN through the installed service
+        timeout-minutes: 10
+        shell: pwsh
+        run: tests/windows-e2e.ps1 OpenVpn -ServerDir dist/e2e-server
+      # Also after OpenVPN failed: it says whether the problem is one of the protocol.
+      - name: WireGuard through the installed service
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        timeout-minutes: 10
+        shell: pwsh
+        run: tests/windows-e2e.ps1 WireGuard -ServerDir dist/e2e-server
+      - name: What was going on
+        if: ${{ failure() || cancelled() }}
+        timeout-minutes: 5
+        shell: pwsh
+        run: tests/windows-e2e.ps1 Diagnose
+      - name: Restore the network
+        if: ${{ always() }}
+        timeout-minutes: 8
+        shell: pwsh
+        run: tests/windows-e2e.ps1 Restore
+
   # The one check of CI that the ruleset requires (.github/rulesets/protect-main.json),
   # so that a new job cannot be forgotten there; tests/release-scripts.sh checks that
   # it needs every other job. It must always run: a skipped required check passes.
   passed:
     name: CI passed
-    needs: [package, coverage, fuzz]
+    needs: [package, coverage, fuzz, windows-e2e-server, windows-e2e]
     if: ${{ always() }}
     permissions: {}
     runs-on: ubuntu-24.04
